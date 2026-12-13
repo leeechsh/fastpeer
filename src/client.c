@@ -549,6 +549,9 @@ typedef struct {
     op_socket hm_listen_fd[2];
     uint64_t alternate_deadline;
     uint64_t id, peer_id, deadline, at, last_rx, last_hb, punch_next, punch_started;
+    uint64_t ping_sent, ping_manual, rtt_ns;
+    unsigned ping_outstanding;
+    int ping_timeout;
     uint64_t last_session_push, silent_logged, last_payload, active_since, detached_at;
 
     uint64_t release_sent;
@@ -2739,6 +2742,29 @@ static int tunnel_ready(const tunnel *t) {
     return t->keyed && t->key_acked &&
            (t->transport != FASTP2P_TRANSPORT_QUIC || t->cert_checked);
 }
+/* Legacy ACKs contain only the responder ID. Heartbeats travel on the
+ * ordered control stream. Only the last outstanding ACK times the latest send. */
+#define PING_TIMEOUT (2 * NS)
+static int send_tunnel_heartbeat(fastp2p_client *c, tunnel *t, uint64_t now) {
+    if (tframe(t, TUN_KEEPALIVE, NULL, 0))
+        return -1;
+    c->tunnel_dirty_tx = 1;
+    t->last_hb = now;
+    if (!t->relay_wait && t->relay_link < 0) {
+        t->ping_sent = now;
+        ++t->ping_outstanding;
+    }
+    return 0;
+}
+
+static void expire_ping(tunnel *t, uint64_t now) {
+    if (t->ping_sent && now >= t->ping_sent + PING_TIMEOUT) {
+        t->ping_sent = 0;
+        t->rtt_ns = 0;
+        t->ping_timeout = 1;
+    }
+}
+
 static int tunnel_matches_rule(const tunnel *t, const app *a) {
     const char *peer = t->relay_wait ? t->relay_peer : t->peer;
     int transport_ok = (a->transport == t->transport) || (a->sdwan && !t->relay_wait);
@@ -16819,8 +16845,17 @@ static void tunnel_message(fastp2p_client *c, int ti, uint16_t sub, const uint8_
         tframe(t, TUN_KEEPALIVE_ACK, id, sizeof(id));
         return;
     }
-    if (sub == TUN_KEEPALIVE_ACK)
+    if (sub == TUN_KEEPALIVE_ACK) {
+        if (len != 8 || op_u64(data) != t->peer_id || !t->ping_outstanding)
+            return;
+        expire_ping(t, t->last_rx);
+        if (--t->ping_outstanding == 0 && t->ping_sent) {
+            t->rtt_ns = t->last_rx - t->ping_sent;
+            t->ping_sent = 0;
+            t->ping_timeout = 0;
+        }
         return;
+    }
     if (sub == TUN_RELEASE && len == 8 && op_u64(data) == t->id) {
         if (!tunnel_has_users(c, ti) && t->relay_link < 0) {
             uint8_t id[8];
@@ -22562,6 +22597,7 @@ static void tick_tunnel(fastp2p_client *c, int ti, uint64_t now) {
                 c->tunnel_dirty_tx = 1;
             }
         }
+        expire_ping(t, now);
         uint64_t ka_ms = TCP_KEEPALIVE_MS;
         if (c->cgn_hint_keepalive_s >= 1u && (uint64_t)c->cgn_hint_keepalive_s * 1000ull < ka_ms) {
             ka_ms = (uint64_t)c->cgn_hint_keepalive_s * 1000ull;
@@ -22569,9 +22605,8 @@ static void tick_tunnel(fastp2p_client *c, int ti, uint64_t now) {
                 ka_ms = 1000ull;
         }
         if (now >= t->last_hb && now - t->last_hb >= ka_ms * MS) {
-            if (!tframe(t, TUN_KEEPALIVE, NULL, 0))
-                c->tunnel_dirty_tx = 1;
-            t->last_hb = now;
+            if (!t->ping_sent && send_tunnel_heartbeat(c, t, now))
+                t->last_hb = now;
             if (now >= t->last_rx && now - t->last_rx >= 15 * NS &&
                 (!t->silent_logged || now - t->silent_logged >= 15 * NS)) {
                 char note[96];
@@ -28884,6 +28919,30 @@ const char *fastp2p_client_last_error(const fastp2p_client *c) {
 }
 
 #ifdef FASTP2P_GITHUB_UPDATE
+/* Only probe existing direct tunnels. A relay answers heartbeats itself. */
+const char *fp_ui_ping(fastp2p_client *c, const char *peer) {
+    uint64_t now = mono();
+    int found = 0, failed = 0;
+    for (int i = 0; c && i < NT; ++i) {
+        tunnel *t = &c->tunnels[i];
+        if (!tunnel_ready(t) || t->relay_wait || (*peer && strcmp(t->peer, peer)))
+            continue;
+        found = 1;
+        expire_ping(t, now);
+        if (!t->ping_sent && (!t->ping_manual || now >= t->ping_manual + 500 * MS)) {
+            if (send_tunnel_heartbeat(c, t, now)) {
+                failed = 1;
+                continue;
+            }
+        }
+        if (t->ping_sent)
+            t->ping_manual = t->ping_sent;
+    }
+    if (!found)
+        return "没有可测试的直连隧道";
+    return failed ? "部分延迟测试发送失败" : NULL;
+}
+
 /* Snapshot the local view only. A gateway login never proves a peer is ready. */
 static json_object *ui_peer(json_object *index, const char *name) {
     if (!name || !*name)
@@ -28930,6 +28989,14 @@ json_object *fp_ui_peers(const fastp2p_client *c) {
         if (!strcmp(old, "direct") || (!strcmp(old, "relay") && !strcmp(next, "pending")))
             continue;
         json_object_object_add(p, "link", json_object_new_string(next));
+        if (!strcmp(next, "direct")) {
+            if (t->ping_sent && t->ping_sent == t->ping_manual)
+                json_object_object_add(p, "testing", json_object_new_boolean(1));
+            else if (t->ping_timeout)
+                json_object_object_add(p, "timedOut", json_object_new_boolean(1));
+            else if (t->rtt_ns)
+                json_object_object_add(p, "rttUs", json_object_new_int64((t->rtt_ns + 999) / 1000));
+        }
     }
     json_object_object_foreach(index, name, peer) {
         (void)name;

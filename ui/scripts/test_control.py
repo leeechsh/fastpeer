@@ -34,6 +34,7 @@ def stop(p):
 def main():
     ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('--core',required=True,type=Path)
     ap.add_argument('--gateway',type=Path,help='optional real gateway binary')
+    ap.add_argument("--peer-core",type=Path,help="older client for compatibility checks")
     a=ap.parse_args();core=a.core.resolve()
     with tempfile.TemporaryDirectory(prefix='fpui-',dir=None if os.name=='nt' else '/tmp') as d, ExitStack() as cleanup:
         d=Path(d);path=d/'control.sock';profile=d/'profile'
@@ -86,7 +87,7 @@ def main():
                 except OSError:return
         threading.Thread(target=echo_one,daemon=True).start()
         src=free_port();peer=d/'bravo';base['network']['Node']='uiTestBravo'
-        peer.write_text(json.dumps(base));peer.chmod(0o600);start([core,'run','--config',peer])
+        peer.write_text(json.dumps(base));peer.chmod(0o600);start([(a.peer_core or core).resolve(),'run','--config',peer])
         stop(service);base['network']['Node']='uiTestAlpha'
         base['apps']=[dict(AppName='ui-echo',Protocol='tcp',BindIP='127.0.0.1',SrcPort=src,PeerNode='uiTestBravo',
                       DstHost='127.0.0.1',DstPort=echo.getsockname()[1],UnderlayProtocol='tcp')]
@@ -105,6 +106,16 @@ def main():
                 c.sendall(b'ui-echo');return c.recv(32)==b'ui-echo'
         wait(transfer,'forwarded echo',50)
         wait(lambda:any(p['name']=='uiTestBravo' and p['link']=='direct' for p in status()['peers']),'direct peer')
+        def measured():
+            return any(p['name']=='uiTestBravo' and p.get('rttUs',0)>0 for p in status()['peers'])
+        wait(measured,'periodic heartbeat RTT',10)
+        assert not req('ping',peer='unknown')['ok']
+        assert not req('ping')['ok']
+        for target in (dict(peer='uiTestBravo'),dict(all=True)):
+            time.sleep(.55)
+            assert req('ping',**target)['ok']
+            wait(measured,'manual heartbeat RTT',3)
+            assert transfer()
         assert req('disconnect')['ok']
         wait(lambda:status()['state']=='stopped' and not status()['peers'],'disconnect')
         assert service.poll() is None

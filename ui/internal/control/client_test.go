@@ -100,6 +100,10 @@ func TestViewerFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	expect(c.statusPath, Request{Op: "status"})
+	if err := c.Do(ctx, Request{Op: "ping", Peer: "visible", Token: "sentinel"}); err != nil {
+		t.Fatal(err)
+	}
+	expect(c.statusPath, Request{Op: "ping", Peer: "visible"})
 	var seen []Status
 	watch, stop := context.WithCancel(ctx)
 	defer stop()

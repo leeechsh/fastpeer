@@ -47,7 +47,14 @@ func fakeControl(t *testing.T, readOnly bool) *[]control.Request {
 					} else {
 						state.Host, state.Port, state.Configured = r.Host, r.Port, true
 					}
+				case "ping":
+					for i := range state.Peers {
+						if r.All || state.Peers[i].Name == r.Peer {
+							state.Peers[i].RTTUs = 4250
+						}
+					}
 				case "connect":
+					state.CanPing = true
 					state.State, state.Wanted, state.Node = "online", true, "lab-node"
 					state.Peers = []control.Peer{{Name: "peer-a", IP: "10.1.1.2", Link: "direct"}}
 				}
@@ -150,5 +157,28 @@ func TestReadOnlyCLI(t *testing.T) {
 	}
 	if len(*got) != 2 || (*got)[1].Op != "status" {
 		t.Fatal("unexpected write request")
+	}
+}
+
+func TestPingCLI(t *testing.T) {
+	got := fakeControl(t, false)
+	if code, _, _ := run(t, "", "ping", "--all"); code == 0 {
+		t.Fatal("old service accepted ping")
+	}
+	if code, _, err := run(t, "", "connect"); code != 0 {
+		t.Fatal(err)
+	}
+	for _, target := range []string{"peer-a", "10.1.1.2", "--all"} {
+		code, out, err := run(t, "", "ping", target)
+		if code != 0 || !strings.Contains(out, "4.25 ms") {
+			t.Fatalf("%s: %q %q", target, out, err)
+		}
+		req := (*got)[len(*got)-2]
+		if req.Op != "ping" || req.All != (target == "--all") || (!req.All && req.Peer != "peer-a") {
+			t.Fatalf("bad ping: %+v", req)
+		}
+	}
+	if code, _, _ := run(t, "", "ping", "unknown"); code == 0 {
+		t.Fatal("unknown peer accepted")
 	}
 }

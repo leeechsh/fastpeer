@@ -9,5 +9,6 @@ void fp_ui_failed(void);
 void fp_ui_login_result(int denied);
 void fp_ui_tick(fastp2p_client *client, int wait);
 void fp_ui_close(void);
+const char *fp_ui_ping(fastp2p_client *client, const char *peer);
 json_object *fp_ui_peers(const fastp2p_client *client);
 #endif

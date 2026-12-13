@@ -214,6 +214,7 @@ static void sample(fastp2p_client *c) {
     json_object_object_add(v, "wanted", json_object_new_boolean(wanted));
     if (c)
         json_object_object_add(v, "node", json_object_new_string(fastp2p_client_node(c)));
+    json_object_object_add(v, "canPing", json_object_new_boolean(1));
     json_object_object_add(v, "peers", fp_ui_peers(c));
     /* Serialize the public view before adding any operator-only metadata. */
     json_object_object_add(v, "readOnly", json_object_new_boolean(1));
@@ -258,6 +259,12 @@ static void request(session *s, fastp2p_client *c) {
     const char *cmd = str(q, "op"), *err = NULL;
     if (!strcmp(cmd, "watch")) {
         s->watch = 1;
+        next_sample = 0;
+    } else if (!strcmp(cmd, "ping")) {
+        const char *peer = str(q, "peer");
+        int all = json_object_is_type(get(q, "all"), json_type_boolean) &&
+                  json_object_get_boolean(get(q, "all"));
+        err = (all == !!*peer) ? "请选择单个节点或全部节点" : fp_ui_ping(c, peer);
         next_sample = 0;
     } else if (!strcmp(cmd, "status")) {
         sample(c);

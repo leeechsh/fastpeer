@@ -190,6 +190,16 @@ func stateText(s control.Status, v service.State) string {
 }
 func linkText(p control.Peer) string {
 	v := map[string]string{"direct": "直连", "relay": "中继", "pending": "建链中", "none": "未建链"}[p.Link]
+	if p.Link == "direct" {
+		switch {
+		case p.Testing:
+			v += " · 测试中…"
+		case p.TimedOut:
+			v += " · 超时"
+		case p.RTTUs > 0:
+			v += " · " + strconv.FormatFloat(float64(p.RTTUs)/1000, 'f', 2, 64) + " ms"
+		}
+	}
 	return strings.TrimSpace(p.Name+"  "+p.IP) + "  ·  " + v
 }
 func action(s control.Status) (string, string) {
@@ -279,17 +289,22 @@ func screen(cx *core.Scope, m *model) core.Node {
 			}, m.installUpdate)
 		}},
 		core.Text{Content: "本机可见的对端", Class: "font-semibold"},
-		core.Text{ContentFunc: func() string {
-			s := m.state.Get()
-			rows := make([]string, 0, len(s.Peers))
-			for _, p := range s.Peers {
-				rows = append(rows, linkText(p))
-			}
-			if len(rows) == 0 {
-				return "暂无节点"
-			}
-			return strings.Join(rows, "\n")
+		core.Show{When: func() bool { return canPingAll(m.state.Get()) }, Then: func(*core.Scope) core.Node {
+			return button("ping-all", func() string { return "测试全部直连节点延迟" }, func() { m.ping("") })
 		}},
+		core.Show{When: func() bool { return len(m.state.Get().Peers) == 0 }, Then: func(*core.Scope) core.Node {
+			return core.Text{Content: "暂无节点"}
+		}},
+		core.Each(func() []control.Peer { return m.state.Get().Peers }, func(p control.Peer) string { return p.Name },
+			func(_ *core.Scope, peer func() control.Peer, _ func() int) core.Node {
+				label := func() string { return linkText(peer()) }
+				return core.View{Class: "flex-row gap-2", Children: []core.Node{
+					core.Text{ContentFunc: label},
+					core.Show{When: func() bool { return m.state.Get().CanPing && peer().Link == "direct" }, Then: func(*core.Scope) core.Node {
+						return button("ping-"+peer().Name, func() string { return "测延迟" }, func() { m.ping(peer().Name) })
+					}},
+				}}
+			}),
 		core.Text{ContentFunc: func() string {
 			if v := m.svc.Get().InstalledVersion; v != "" {
 				return "后台服务 · " + v

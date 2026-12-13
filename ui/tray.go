@@ -69,7 +69,15 @@ func trayApp(cx *core.Scope) {
 		}
 		var peers []desktop.MenuItem
 		for _, p := range s.Peers {
-			peers = append(peers, desktop.MenuItem{Label: linkText(p), Disabled: true})
+			item := desktop.MenuItem{Label: linkText(p), Disabled: true}
+			if s.CanPing && p.Link == "direct" {
+				item.Disabled = busy || p.Testing
+				item.OnSelect = func() { m.ping(p.Name) }
+			}
+			peers = append(peers, item)
+		}
+		if canPingAll(s) {
+			peers = append(peers, desktop.MenuItem{Separator: true}, desktop.MenuItem{Label: "测试全部直连节点延迟", Disabled: busy, OnSelect: func() { m.ping("") }})
 		}
 		nodes := desktop.MenuItem{Label: "节点", Items: peers, Disabled: len(peers) == 0}
 		if s.ReadOnly {

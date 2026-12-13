@@ -89,9 +89,11 @@ func TestFormActions(t *testing.T) {
 	app.Press("id:toggle")
 	take("connect")
 	mu.Lock()
-	json.NewEncoder(subscriber).Encode(map[string]any{"ok": true, "status": control.Status{State: "online", Wanted: true, Configured: true, Host: "localhost", Port: 27183, Peers: []control.Peer{{Name: "sample-peer", Link: "direct"}}}})
+	json.NewEncoder(subscriber).Encode(map[string]any{"ok": true, "status": control.Status{State: "online", Wanted: true, Configured: true, Host: "localhost", Port: 27183, CanPing: true, Peers: []control.Peer{{Name: "sample-peer", Link: "direct", RTTUs: 4250}}}})
 	mu.Unlock()
-	app.WaitUntil(time.Second, func() bool { return app.Exists("text:已登录网关") && app.Exists("text:断开连接") })
+	app.WaitUntil(time.Second, func() bool {
+		return app.Exists("text:已登录网关") && app.Exists("text:断开连接") && app.Exists("id:ping-all") && app.Exists("id:ping-sample-peer") && app.Exists("text:sample-peer  ·  直连 · 4.25 ms")
+	})
 	app.WaitUntil(time.Second, func() bool { return app.Exists("text:操作已提交") })
 	app.Press("id:toggle")
 	take("disconnect")

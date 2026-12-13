@@ -15,8 +15,13 @@ import (
 	"time"
 )
 
-type Peer struct{ Name, IP, Link string }
+type Peer struct {
+	Name, IP, Link    string
+	RTTUs             int64 `json:"rttUs,omitempty"`
+	Testing, TimedOut bool
+}
 type Status struct {
+	CanPing                              bool
 	State, Host, Node, Error, ReleaseTag string
 	Port                                 int
 	Configured, Wanted                   bool
@@ -27,6 +32,8 @@ type Status struct {
 	Peers     []Peer
 }
 type Request struct {
+	Peer  string `json:"peer,omitempty"`
+	All   bool   `json:"all,omitempty"`
 	Op    string `json:"op"`
 	Host  string `json:"host,omitempty"`
 	Port  int    `json:"port,omitempty"`
@@ -76,11 +83,15 @@ func (c Client) stream(ctx context.Context, req Request, consume func(Status) bo
 	var dial net.Dialer
 	conn, err := dial.DialContext(ctx, "unix", c.Path)
 	view := false
-	if err != nil && c.statusPath != "" && (req.Op == "status" || req.Op == "watch") {
+	if err != nil && c.statusPath != "" && (req.Op == "status" || req.Op == "watch" || req.Op == "ping") {
 		// Preserve the primary diagnostic for older services without status.sock.
 		if viewer, fallbackErr := dial.DialContext(ctx, "unix", c.statusPath); fallbackErr == nil {
 			conn, err, view = viewer, nil, true
-			req = Request{Op: req.Op}
+			if req.Op == "ping" {
+				req = Request{Op: "ping", Peer: req.Peer, All: req.All}
+			} else {
+				req = Request{Op: req.Op}
+			}
 		}
 	}
 	if err != nil {

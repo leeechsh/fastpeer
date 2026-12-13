@@ -21,6 +21,7 @@ import (
 var cliCommands = [][2]string{
 	{"--version", "显示 FastPeer 版本"},
 	{"status", "查看后台服务状态"},
+	{"ping <节点名 | 组网 IP | --all>", "测试单个或全部直连节点的隧道延迟"},
 	{"update [--check | [--rollback] [--yes]]", "检查或更新核心和界面，或恢复上一版"},
 	{"configure --server 主机[:端口] [--token-stdin]", "设置网关和 Token。默认端口 27183；Token 从标准输入读取，或在终端中输入（不回显）；同一服务器可留空，沿用已保存的 Token"},
 	{"connect [--wait 秒]", "连接并等待登录网关，默认最多 30 秒"},
@@ -59,6 +60,27 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) (bool, int
 		return true, 0
 	case "update":
 		return true, updateCLI(args[1:], stdin, stdout, stderr)
+	case "ping":
+		if len(args) != 2 || args[1] == "" {
+			fmt.Fprintln(stderr, "用法："+cliName()+" ping <节点名 | 组网 IP | --all>")
+			return true, 2
+		}
+		target := args[1]
+		if target == "--all" {
+			target = ""
+		}
+		results, err := pingPeers(ctx, c, target)
+		if err != nil {
+			return fail(err)
+		}
+		code := 0
+		for _, p := range results {
+			fmt.Fprintln(stdout, linkText(p))
+			if p.RTTUs == 0 {
+				code = 1
+			}
+		}
+		return true, code
 	case "status":
 		s, err := c.Get(ctx)
 		if err != nil {
@@ -140,7 +162,7 @@ func cliName() string {
 // pass other arguments when it opens the app.
 func cliCommand(arg string) bool {
 	switch arg {
-	case "version", "--version", "help", "-h", "--help", "update", "status", "configure", "connect", "disconnect":
+	case "version", "--version", "help", "-h", "--help", "update", "status", "ping", "configure", "connect", "disconnect":
 		return true
 	}
 	return false
