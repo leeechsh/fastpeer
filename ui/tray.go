@@ -64,6 +64,9 @@ func trayApp(cx *core.Scope) {
 	desktop.NewTray(cx, desktop.TrayOptions{Icon: icon(), Template: true, Tooltip: productLabel, Menu: func() []desktop.MenuItem {
 		s, v, busy := m.state.Get(), m.svc.Get(), m.busy.Get()
 		rows := []desktop.MenuItem{{Label: productLabel, Disabled: true}, {Label: stateText(s, v), Disabled: true}}
+		if s.LocalIP != "" {
+			rows = append(rows, desktop.MenuItem{Label: localIPText(s), Disabled: true})
+		}
 		if text := message(m); text != "" {
 			rows = append(rows, desktop.MenuItem{Label: text, Disabled: true})
 		}

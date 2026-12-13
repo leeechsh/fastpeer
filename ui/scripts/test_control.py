@@ -56,6 +56,7 @@ def main():
                 return json.loads(line)
         def status():return req('status')['status']
         wait(lambda:status()['state']=='stopped','first-run idle')
+        assert 'localIP' not in status()
         if os.name!='nt':assert path.stat().st_mode&0o777==0o600
         assert not req('connect')['ok']
         token=str(secrets.randbelow(9*10**15)+10**15)
@@ -101,6 +102,7 @@ def main():
                 if json.loads(events.readline())['status']['state']=='online':break
             else:raise RuntimeError('subscriber did not see online')
         assert any(p['name']=='uiTestBravo' for p in status()['peers'])
+        assert 'localIP' not in status()  # Port forwarding only, no virtual interface.
         def transfer():
             with socket.create_connection(('127.0.0.1',src),timeout=1) as c:
                 c.sendall(b'ui-echo');return c.recv(32)==b'ui-echo'

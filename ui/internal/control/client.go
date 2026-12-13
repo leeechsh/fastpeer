@@ -21,6 +21,7 @@ type Peer struct {
 	Testing, TimedOut bool
 }
 type Status struct {
+	LocalIP                              string `json:"localIP,omitempty"`
 	CanPing                              bool
 	State, Host, Node, Error, ReleaseTag string
 	Port                                 int

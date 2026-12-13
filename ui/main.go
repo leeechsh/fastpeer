@@ -188,6 +188,9 @@ func stateText(s control.Status, v service.State) string {
 	}
 	return label
 }
+func localIPText(s control.Status) string {
+	return "本机组网 IP：" + s.LocalIP
+}
 func linkText(p control.Peer) string {
 	v := map[string]string{"direct": "直连", "relay": "中继", "pending": "建链中", "none": "未建链"}[p.Link]
 	if p.Link == "direct" {
@@ -271,6 +274,9 @@ func screen(cx *core.Scope, m *model) core.Node {
 	return core.Scroll{Class: "flex-1", Children: []core.Node{core.View{Class: "p-4 gap-2", Children: []core.Node{
 		core.Text{Content: productLabel, Class: "text-xl font-semibold"},
 		core.Text{ContentFunc: func() string { return stateText(m.state.Get(), m.svc.Get()) }},
+		core.Show{When: func() bool { return m.state.Get().LocalIP != "" }, Then: func(*core.Scope) core.Node {
+			return core.Text{ContentFunc: func() string { return localIPText(m.state.Get()) }}
+		}},
 		core.Show{When: func() bool { return canEdit(m.state.Get()) },
 			Then: func(scope *core.Scope) core.Node { return settings(scope, m) },
 			Else: func(*core.Scope) core.Node {

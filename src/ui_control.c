@@ -215,7 +215,7 @@ static void sample(fastp2p_client *c) {
     if (c)
         json_object_object_add(v, "node", json_object_new_string(fastp2p_client_node(c)));
     json_object_object_add(v, "canPing", json_object_new_boolean(1));
-    json_object_object_add(v, "peers", fp_ui_peers(c));
+    fp_ui_add_network_status(c, v);
     /* Serialize the public view before adding any operator-only metadata. */
     json_object_object_add(v, "readOnly", json_object_new_boolean(1));
 #ifdef _WIN32

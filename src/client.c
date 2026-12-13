@@ -30718,19 +30718,21 @@ static json_object *ui_peer(json_object *index, const char *name) {
     }
     return p;
 }
-json_object *fp_ui_peers(const fastp2p_client *c) {
+void fp_ui_add_network_status(const fastp2p_client *c, json_object *status) {
     json_object *index = json_object_new_object(), *out = json_object_new_array();
     if (c && c->sdwan) {
         const fp_sdwan *s = c->sdwan;
+        char text[OP_ADDR_TEXT];
+        if (fp_sdwan_active(s) && s->address) {
+            ipv4_to_text(s->address, text);
+            json_object_object_add(status, "localIP", json_object_new_string(text));
+        }
         for (unsigned i = 0; i < s->peer_count; ++i) {
             json_object *p = ui_peer(index, s->peers[i].node);
             for (unsigned r = 0; p && r < s->route_count; ++r) {
                 if (s->routes[r].owner != (int)i || s->routes[r].bits != 32)
                     continue;
-                uint32_t ip = s->routes[r].network;
-                char text[16];
-                snprintf(text, sizeof(text), "%u.%u.%u.%u", ip >> 24, (ip >> 16) & 255,
-                         (ip >> 8) & 255, ip & 255);
+                ipv4_to_text(s->routes[r].network, text);
                 json_object_object_add(p, "ip", json_object_new_string(text));
                 break;
             }
@@ -30765,6 +30767,6 @@ json_object *fp_ui_peers(const fastp2p_client *c) {
         json_object_array_add(out, json_object_get(peer));
     }
     json_object_put(index);
-    return out;
+    json_object_object_add(status, "peers", out);
 }
 #endif

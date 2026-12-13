@@ -56,6 +56,7 @@ func fakeControl(t *testing.T, readOnly bool) *[]control.Request {
 				case "connect":
 					state.CanPing = true
 					state.State, state.Wanted, state.Node = "online", true, "lab-node"
+					state.LocalIP = "10.1.1.1"
 					state.Peers = []control.Peer{{Name: "peer-a", IP: "10.1.1.2", Link: "direct"}}
 				}
 				reply["status"] = state
@@ -104,7 +105,8 @@ func TestCLI(t *testing.T) {
 	if code != 0 || !strings.Contains(out, "已登录网关 · lab-node") || !strings.Contains(out, "peer-a  10.1.1.2  ·  直连") {
 		t.Fatalf("%d %q", code, out)
 	}
-	if code, out, _ = run(t, "", "status"); code != 0 || !strings.Contains(out, "网关：gw.example.test:27183") {
+	if code, out, _ = run(t, "", "status"); code != 0 || !strings.Contains(out, "网关：gw.example.test:27183") ||
+		!strings.Contains(out, "本机组网 IP：10.1.1.1") {
 		t.Fatal(out)
 	}
 	if code, _, _ = run(t, "", "nonsense"); code != 2 {

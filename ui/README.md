@@ -1,4 +1,4 @@
-# FastPeer 0.2.7
+# FastPeer 0.2.8
 
 界面是独立的 Go 模块，使用 NSGo v0.6.0。Windows 与 macOS 使用系统托盘，Linux 使用终端界面。网络由 C 服务负责，安装包附带配套的 FastP2P C 核心。界面版本由 `ui/VERSION` 定义。设置显示已安装后台的版本，界面单独升级不会改变 Token、节点身份或后台的发布标签。
 
@@ -94,13 +94,15 @@ Windows 在管理员 PowerShell 中运行 `& ([scriptblock]::Create((irm 'https:
 python3 scripts/package.py --target macos-arm64 --ui fastpeer --core fastp2p --out dist
 ```
 
-目标为 `macos-arm64`、`macos-x86_64`、`windows-x86_64`、`linux-x86_64`、`linux-aarch64`，输出 `dist/fastpeer-0.2.7-<目标>.zip`（Linux 为 `.tar.gz`），内含界面、核心、README 和依赖许可证。macOS 包做本地签名，未公证。GitHub Actions 用同一个脚本打包。
+目标为 `macos-arm64`、`macos-x86_64`、`windows-x86_64`、`linux-x86_64`、`linux-aarch64`，输出 `dist/fastpeer-0.2.8-<目标>.zip`（Linux 为 `.tar.gz`），内含界面、核心、README 和依赖许可证。macOS 包做本地签名，未公证。GitHub Actions 用同一个脚本打包。
 
 ## 使用
 
 有管理权限时，在「连接设置」输入主机和端口，例如 `vpn.example.com:27183`。IPv6 地址带方括号。Token 是 16 位十进制数字。点击「保存配置」后点击「连接」。更改配置前先断开。同一服务器留空 Token 会沿用已保存的凭据，更换主机或端口必须重新输入。内置网关使用自带的信任锚；其他网关默认使用系统 CA。已有配置中的私有 CA 可在同一地址使用，更换地址会清除原来的 CA 设置。
 
-「已登录网关」表示本机网关连接已就绪。「节点」显示本地组网配置、应用和隧道所知的对端；网关的全网设备清单不会下发给普通客户端。只有 C 核心确认隧道已就绪才显示直连或中继。没有已知的节点 IP 时只显示名称与链路状态。退出托盘或关闭终端不会断开网络。主动断开时关闭网络实例，保存选择，服务继续等待本机命令。
+「已登录网关」表示本机网关连接已就绪。虚拟网卡启用时，托盘、连接设置或状态窗口、Linux TUI 和 `fastpeer status` 会在连接状态下方显示「本机组网 IP」。只读账户也可查看。仅使用端口转发、网卡关闭或旧版后台未提供地址时，界面隐藏这一行。
+
+「节点」显示本地组网配置、应用和隧道所知的对端。网关的全网设备清单不会下发给普通客户端。只有 C 核心确认隧道已就绪才显示直连或中继。没有已知的节点 IP 时只显示名称与链路状态。退出托盘或关闭终端不会断开网络。主动断开时关闭网络实例，保存选择，服务继续等待本机命令。
 
 ## 本地开发与独立试用
 
@@ -155,7 +157,7 @@ FASTP2P_UI_SOCKET="$HOME/.fastp2p-ui-preview/control.sock" ./fastpeer
 
 | 本机接口 | 可连接的账户 | 后台允许的操作 |
 | --- | --- | --- |
-| `status.sock` | 本机 Users 组、管理员、SYSTEM | 仅限 `status` 和 `watch`。显示本机状态、节点名称、对端虚拟 IP 和链路类型，隐藏网关地址、端口和凭据配置情况 |
+| `status.sock` | 本机 Users 组、管理员、SYSTEM | 仅限 `status` 和 `watch`。显示本机状态、节点名称、本机与对端的组网 IP 和链路类型，隐藏网关地址、端口和凭据配置情况 |
 | `control.sock` | SYSTEM、已提权的管理员、本机 `FastPeer Operators` 组、本机所有者 | 另可连接、断开、修改网关和设置 Token。已保存的 Token 不回传 |
 
 两个接口都位于 `%ProgramFiles%\fastp2p`。Windows AF_UNIX 流连接需要套接字文件写权限，服务仅在状态套接字上授予 Users 读写权限。服务按接受连接的接口固定权限，即使请求里声称是管理员也无法通过状态接口写入。托盘优先尝试管理接口，连接失败时仅将状态查询和订阅转向只读接口。显式指定 `FASTP2P_UI_SOCKET` 的独立实例不回退到系统服务。

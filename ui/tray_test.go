@@ -84,7 +84,7 @@ func TestViewerMenu(t *testing.T) {
 		if !bufio.NewScanner(c).Scan() {
 			return
 		}
-		c.Write([]byte(`{"ok":true,"status":{"state":"online","node":"viewer","readOnly":true,"peers":[{"name":"peer","link":"direct"}]}}` + "\n"))
+		c.Write([]byte(`{"ok":true,"status":{"state":"online","node":"viewer","localIP":"10.20.30.40","readOnly":true,"peers":[{"name":"peer","link":"direct"}]}}` + "\n"))
 		<-stop
 	}()
 	app := nsgotest.StartApp(t, trayApp, desktopEnv)
@@ -98,9 +98,11 @@ func TestViewerMenu(t *testing.T) {
 		app.ClosePopup()
 		return false
 	})
-	found := false
+	found, localIP := false, false
 	for _, row := range app.PopupMenu {
 		switch row.Label {
+		case "本机组网 IP：10.20.30.40":
+			localIP = row.Disabled
 		case "节点":
 			found = len(row.Items) == 1 && row.Items[0].Label == "peer  ·  直连"
 		case "查看状态…", "检查更新…", "登录时打开 FastPeer", "退出托盘":
@@ -110,13 +112,14 @@ func TestViewerMenu(t *testing.T) {
 			}
 		}
 	}
-	if !found {
-		t.Fatal("missing peer")
+	if !found || !localIP {
+		t.Fatal("missing peer or read-only local IP")
 	}
 	app.ChoosePopup("查看状态…")
 	app.WaitUntil(3*time.Second, func() bool { return len(app.Surfaces()) > 0 })
 	view := app.Surface("index:0")
 	view.Find("text:" + readOnlyNotice)
+	view.Find("text:本机组网 IP：10.20.30.40")
 	view.Find("text:peer  ·  直连")
 	for _, id := range []string{"server", "token", "toggle", "save", "service", "uninstall", "service-stop", "service-start"} {
 		if view.Exists("id:" + id) {

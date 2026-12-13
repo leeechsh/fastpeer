@@ -230,6 +230,9 @@ func waitFor(ctx context.Context, c control.Client, limit time.Duration, done fu
 
 func printStatus(w io.Writer, s control.Status) {
 	fmt.Fprintln(w, "状态："+stateText(s, inspect()))
+	if s.LocalIP != "" {
+		fmt.Fprintln(w, localIPText(s))
+	}
 	if s.ReadOnly {
 		fmt.Fprintln(w, readOnlyNotice)
 	} else if s.Host != "" {
