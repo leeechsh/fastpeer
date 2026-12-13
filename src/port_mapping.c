@@ -43,6 +43,7 @@ struct fp_port_mapping {
     pthread_mutex_t lock;
 #endif
     atomic_int stopping;
+    atomic_int first_udp_pass_done;
     uint64_t stop_deadline;
     uint16_t internal[MAP_COUNT];
     lease published[MAP_COUNT];
@@ -551,6 +552,9 @@ static void run_mapping(fp_port_mapping *owner) {
     if (m.response)
         m.http = curl_easy_init();
     uint32_t next_discovery = 0;
+    if ((ip & UINT32_C(0xffc00000)) == UINT32_C(0x64400000) ||
+        (ip & UINT32_C(0xff000000)) == UINT32_C(0x0a000000))
+        atomic_store(&owner->first_udp_pass_done, 1);
     while (!atomic_load(&owner->stopping)) {
         uint32_t now = seconds_now();
         if (m.http && !m.urls.controlURL && !m.ports[MAP_TCP].external && !m.ports[MAP_UDP].external &&
@@ -558,8 +562,13 @@ static void run_mapping(fp_port_mapping *owner) {
             discover_igd(&m, &local);
             next_discovery = seconds_now() + DISCOVERY_RETRY_SECONDS;
         }
-        for (int i = 0; i < MAP_COUNT && !atomic_load(&owner->stopping); ++i)
-            update_lease(&m, i, seconds_now());
+        static const int map_order[MAP_COUNT] = {MAP_UDP, MAP_TCP};
+        for (int k = 0; k < MAP_COUNT && !atomic_load(&owner->stopping); ++k) {
+            int idx = map_order[k];
+            update_lease(&m, idx, seconds_now());
+            if (idx == MAP_UDP)
+                atomic_store(&owner->first_udp_pass_done, 1);
+        }
         if (!atomic_load(&owner->stopping))
             op_sleep_ms(100);
     }
@@ -577,6 +586,7 @@ static void run_mapping(fp_port_mapping *owner) {
     curl_easy_cleanup(m.http);
     free(m.response);
 done:
+    atomic_store(&owner->first_udp_pass_done, 1);
     if (m.pmp.s >= 0)
         closenatpmp(&m.pmp);
 }
@@ -594,6 +604,7 @@ fp_port_mapping *fp_port_mapping_start(uint16_t tcp_port, uint16_t udp_port) {
     if (!m)
         return NULL;
     atomic_init(&m->stopping, 0);
+    atomic_init(&m->first_udp_pass_done, 0);
     m->internal[MAP_TCP] = tcp_port;
     m->internal[MAP_UDP] = udp_port;
 #ifdef _WIN32
@@ -626,6 +637,7 @@ fp_mapped_ports fp_port_mapping_read(fp_port_mapping *m) {
         ports.udp = m->published[MAP_UDP].external;
         ports.udp_wan = m->published[MAP_UDP].wan;
     }
+    ports.first_udp_done = atomic_load(&m->first_udp_pass_done);
     unlock_mapping(m);
     return ports;
 }

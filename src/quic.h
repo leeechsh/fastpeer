@@ -11,6 +11,7 @@ opq *opq_new(op_socket fd, const struct sockaddr *peer, op_socklen peer_len, int
 opq *opq_dial_listener(op_socket fd, const struct sockaddr *peer, op_socklen peer_len,
                       const uint8_t id[OPQ_DIRECT_ID_LEN], const char *tls_host);
 opq *opq_accept_listener(op_socket fd, const struct sockaddr *peer, op_socklen peer_len);
+void opq_set_expected_id(opq *q, const uint8_t id[OPQ_DIRECT_ID_LEN]);
 int opq_is_initial(const uint8_t *packet, size_t length);
 int opq_initial_tunnel_id(const uint8_t *packet, size_t length, uint8_t id[OPQ_DIRECT_ID_LEN]);
 int opq_matches_dcid(const opq *q, const uint8_t *packet, size_t length);
@@ -28,6 +29,8 @@ size_t opq_read_datagram(opq *q, void *data, size_t capacity);
 size_t opq_pop_oversized_datagram(opq *q, void *data, size_t capacity);
 size_t opq_dgram_queued(const opq *q);
 size_t opq_pending(const opq *q);
+size_t opq_tx_avail(const opq *q);
+uint64_t opq_last_rx_ns(const opq *q);
 int opq_write_blocked(const opq *q);
 int opq_has_more_tx(const opq *q);
 uint64_t opq_expiry(const opq *q);

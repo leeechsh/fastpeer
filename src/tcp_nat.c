@@ -344,7 +344,7 @@ void fp_tcp_nat_init(fp_tcp_nat *s) {
         k->fd = -1;
         k->type = FP_NAT_UNKNOWN;
         for (unsigned i = 0; i < FP_TCP_PROBE_MAX; ++i) k->held[i] = -1;
-        for (unsigned i = 0; i < FP_TCP_PROBE_SLOTS; ++i) {
+        for (unsigned i = 0; i < FP_TCP_SUBPOOL_SLOTS; ++i) {
             k->slots[i].fd = -1;
             k->slots[i].target = -1;
         }
@@ -951,7 +951,8 @@ int fp_tcp_punch_sample_step(fp_tcp_family *sample, uint64_t now, unsigned *mapp
             ++valid;
             unsigned cnt = 0;
             for (unsigned j = 0; j < limit; ++j)
-                if (sample->mapped[j].len && op_addr_port(&sample->mapped[j]) == pi)
+                if (sample->mapped[j].len && op_addr_port(&sample->mapped[j]) == pi &&
+                    op_addr_equal(&sample->mapped[j], &sample->mapped[i]))
                     ++cnt;
             if (cnt > best ||
                 (cnt == best && sample->source_port && pi == sample->source_port &&
@@ -985,6 +986,9 @@ int fp_tcp_alloc_delta(const op_addr *mapped, unsigned count, int *step, uint16_
     uint16_t last_port = op_addr_port(&mapped[count - 1]);
     if (port)
         *port = last_port;
+    for (unsigned i = 1; i < count; ++i)
+        if (mapped[i].len && mapped[0].len && !op_addr_equal(&mapped[i], &mapped[0]))
+            return 0;
     int delta = (int)op_addr_port(&mapped[1]) - (int)op_addr_port(&mapped[0]);
     if (delta == 0 || delta > 4096 || delta < -4096)
         return 0;
@@ -1249,10 +1253,17 @@ int fp_tcp_alloc_sample_step(fp_tcp_family *sample, uint64_t now, int *step, uin
         if (local_step == 0) {
             uint16_t ports[FP_TCP_PROBE_MAX];
             unsigned n = sample->samples < FP_TCP_PROBE_MAX ? sample->samples : FP_TCP_PROBE_MAX;
-            for (unsigned i = 0; i < n; ++i)
+            int same_egress = 1;
+            for (unsigned i = 0; i < n; ++i) {
+                if (i > 0u && sample->mapped[i].len && sample->mapped[0].len &&
+                    !op_addr_equal(&sample->mapped[i], &sample->mapped[0])) {
+                    same_egress = 0;
+                    break;
+                }
                 ports[i] = op_addr_port(&sample->mapped[i]);
+            }
             fp_tcp_port_model model;
-            if (!fp_tcp_classify_ports(ports, n, sample->addr_only_dep, &model) &&
+            if (same_egress && !fp_tcp_classify_ports(ports, n, sample->addr_only_dep, &model) &&
                 model.kind == FP_TCP_MAP_DRIFT && model.step != 0) {
                 local_step = model.step;
                 local_port = model.base_port;
