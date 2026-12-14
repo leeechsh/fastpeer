@@ -292,7 +292,7 @@ static void test_mixed_tcp_connect(void) {
 }
 
 /* Drive the legacy UDP receiver with real datagrams and a synthetic clock. */
-static void test_udp_nomination(int confirmed) {
+static void test_udp_nomination(int confirmed, int via_node) {
     fastp2p_client *c = calloc(1, sizeof(*c));
     assert(c);
     tunnel *t = &c->tunnels[0];
@@ -300,6 +300,8 @@ static void test_udp_nomination(int confirmed) {
     t->id = 42;
     t->transport = FASTP2P_TRANSPORT_QUIC;
     t->udp_punch_role = UDP_PUNCH_RECEIVE;
+    t->relay_wait = via_node;
+    t->node_grant = via_node ? 7 : 0;
     t->fd = socket_bound(1, "127.0.0.1", 0, 0);
     t->udp_candidates[0] = socket_bound(1, "127.0.0.1", 0, 0);
     t->udp_candidate_count = 1;
@@ -334,12 +336,63 @@ static void test_udp_nomination(int confirmed) {
     free(c);
 }
 
+/* The gateway grants a separate QUIC leg. Its relay frame state must not
+ * force legacy punching when R advertises an ordered mapping window. */
+static void test_node_udp_role(void) {
+    fastp2p_client *c = calloc(1, sizeof(*c));
+    assert(c);
+    tunnel *t = &c->tunnels[0];
+    t->family = OP_FAM_V4;
+    t->transport = FASTP2P_TRANSPORT_QUIC;
+    strcpy(t->mode, "udppunch");
+    t->peer_ready[OP_FAM_V4] = 1;
+    strcpy(t->peer_text[OP_FAM_V4], "203.0.113.9");
+    strcpy(t->mapped_text[OP_FAM_V4], "198.51.100.7");
+    t->local_port = t->mapped_port = t->mapped_ports[OP_FAM_V4] = 32000;
+    t->udp_punch_order = 1;
+    t->udp_peer_kind = 2;
+    t->sym_base = t->remote_ports[OP_FAM_V4] = 34000;
+    t->sym_count = 128;
+    assert(ordered_udp_role(c, t) == UDP_PUNCH_SEND && udp_window_allowed(t));
+    t->relay_wait = 1;
+    assert(ordered_udp_role(c, t) == UDP_PUNCH_LEGACY && !udp_window_allowed(t));
+    t->node_grant = 7;
+    assert(ordered_udp_role(c, t) == UDP_PUNCH_SEND && !udp_window_allowed(t));
+    t->mapped_port = t->mapped_ports[OP_FAM_V4] = 32001;
+    assert(udp_window_allowed(t));
+    t->sym_count = 0;
+    assert(ordered_udp_role(c, t) == UDP_PUNCH_LEGACY);
+    t->udp_punch_kind = 2;
+    assert(ordered_udp_role(c, t) == UDP_PUNCH_RECEIVE);
+    t->state = T_PUNCH;
+    t->initiator = t->keyed = 1;
+    assert(node_can_retry(t));
+    t->node_retries = 2;
+    assert(!node_can_retry(t));
+    t->node_retries = 1;
+    assert(node_can_retry(t));
+    t->crypto.tx_seq = 1;
+    assert(!node_can_retry(t));
+    t->crypto.tx_seq = 0;
+    t->crypto.rx_started = 1;
+    assert(!node_can_retry(t));
+    t->crypto.rx_started = 0;
+    t->state = T_ACTIVE;
+    assert(!node_can_retry(t));
+    t->transport = FASTP2P_TRANSPORT_TCP;
+    assert(ordered_udp_role(c, t) == UDP_PUNCH_LEGACY && !udp_window_allowed(t));
+    free(c);
+}
+
 int main(void) {
     test_egress();
     test_mixed_tcp_mapping();
     test_mixed_tcp_connect();
-    test_udp_nomination(0);
-    test_udp_nomination(1);
+    test_node_udp_role();
+    for (int via_node = 0; via_node <= 1; ++via_node) {
+        test_udp_nomination(0, via_node);
+        test_udp_nomination(1, via_node);
+    }
     assert(try_tcp("198.51.100.10"));
     assert(!try_tcp("203.0.113.8"));
     int tcp = try_tcp("203.0.113.7");

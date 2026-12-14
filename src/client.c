@@ -667,7 +667,7 @@ typedef struct {
     uint64_t site_test_next, site_verified_until;
     /* A node candidate owns its own QUIC socket and sequence space. */
     uint64_t node_grant, node_until, node_pair;
-    uint8_t node_ticket[16];
+    uint8_t node_ticket[16], node_retries;
     struct {
         uint64_t sent;
         uint8_t nonce[32];
@@ -3647,6 +3647,20 @@ static int endpoint_address_of_family(const char *text, int index) {
            op_family_index(op_addr_family(&scratch)) == index &&
            !addr_is_unspecified(&scratch);
 }
+
+/* A granted node leg punches a QUIC path to R before JOIN. Its data
+ * path still uses relay framing. Legacy relays keep their old planner. */
+static bool udp_punch_allowed(const tunnel *t) {
+    return !t->relay_wait || (t->node_grant && t->transport == FASTP2P_TRANSPORT_QUIC);
+}
+
+/* For a granted leg whose observed port matches the local socket,
+ * keep that exact port and use R's advertised window for the other end. */
+static bool udp_window_allowed(const tunnel *t) {
+    return udp_punch_allowed(t) &&
+           !(t->node_grant && t->local_port && t->mapped_port == t->local_port);
+}
+
 static int family_usable(const fastp2p_client *c, const tunnel *t, int family) {
     if (family < 0 || family >= OP_FAM_COUNT)
         return 0;
@@ -3661,7 +3675,7 @@ static int family_usable(const fastp2p_client *c, const tunnel *t, int family) {
                    ? (address_of_family(c->local_ip[OP_FAM_V4], OP_FAM_V4) ||
                       lan_collect_local_ipv4s(c, NULL, 0) > 0)
                    : address_of_family(c->local_ip[family], family);
-    if (family == OP_FAM_V4 && !t->relay_wait) {
+    if (family == OP_FAM_V4 && udp_punch_allowed(t)) {
         op_addr peer;
         if (op_addr_from_text(&peer, t->peer_text[family], 0) || op_addr_is_fake_ipv4(&peer) ||
             (public_ipv4(&peer) && !valid_egress_v4(c, &peer)))
@@ -4161,7 +4175,7 @@ static int start_probe(fastp2p_client *c, int index) {
             }
             int suspect_hashed = family == OP_FAM_V4 &&
                                  tcp_catalog_per_dest_hashed(&c->tcp_nat.family[OP_FAM_V4]);
-            if (family == OP_FAM_V4 && !t->relay_wait &&
+            if (family == OP_FAM_V4 && udp_punch_allowed(t) &&
                 (sym_window_kind(c->nat[family].type) || suspect_hashed)) {
                 t->probes[family].sample_udp_ports = 1;
                 for (uint16_t i = 1; i < UDP_MAPPING_SAMPLES; ++i) {
@@ -4296,7 +4310,7 @@ static int udp_pool_warming(const fastp2p_client *c, const tunnel *t) {
            !c->tcp_nat.family[OP_FAM_V4].collected &&
            (sym_window_kind(c->nat[OP_FAM_V4].type) ||
             (c->nat[OP_FAM_V4].dep_phase && !c->nat_override)) &&
-           t->transport == FASTP2P_TRANSPORT_QUIC && !t->lan && !t->relay_wait &&
+           t->transport == FASTP2P_TRANSPORT_QUIC && !t->lan && udp_punch_allowed(t) &&
            !t->ipv6_only && !strcmp(t->mode, "udppunch") &&
            /* A responder initially sets udp_direct_port on a capability offer.
             * probe_complete() clears it for hard NAT without a public mapping. */
@@ -4954,7 +4968,7 @@ static int probe_round(fastp2p_client *c, int index, uint64_t now) {
         }
     }
     if (adopt == OP_FAM_V4 && t->transport == FASTP2P_TRANSPORT_QUIC && !t->lan &&
-        !t->relay_wait && !strcmp(t->mode, "udppunch") &&
+        udp_window_allowed(t) && !strcmp(t->mode, "udppunch") &&
         sym_window_kind(c->nat[OP_FAM_V4].type) > 0 &&
         udp_blade_sample_start(c, t, now))
         return 0;
@@ -10389,7 +10403,7 @@ static int announce_sym_window(fastp2p_client *c, tunnel *t, json_object *j, int
         t->udp_own_pba_tip1 = t->udp_own_pba_tip2 = 0;
         t->own_udp_split_eim_count = 0;
     }
-    if (t->transport != FASTP2P_TRANSPORT_QUIC || t->lan || t->relay_wait || !t->mapped_port)
+    if (t->transport != FASTP2P_TRANSPORT_QUIC || t->lan || !udp_window_allowed(t) || !t->mapped_port)
         return 0;
     int index = family >= 0 && family < OP_FAM_COUNT ? family : OP_FAM_V4;
     if (index == OP_FAM_V4 && t->mapped_ip[0] && t->udp_pool_blade_count == 0) {
@@ -10793,7 +10807,7 @@ static int announce_sym_window(fastp2p_client *c, tunnel *t, json_object *j, int
     return kind;
 }
 static int ordered_udp_role(const fastp2p_client *c, const tunnel *t) {
-    if (t->lan || t->relay_wait || t->udp_direct_port || strcmp(t->mode, "udppunch") ||
+    if (t->lan || !udp_punch_allowed(t) || t->udp_direct_port || strcmp(t->mode, "udppunch") ||
         t->family != OP_FAM_V4 || choose_punch_family(c, t) != OP_FAM_V4)
         return UDP_PUNCH_LEGACY;
     int own_escalated = t->udp_punch_kind ? t->own_udp_escalated : udp_easy_should_escalate(c);
@@ -10998,7 +11012,7 @@ static void probe_complete_at(fastp2p_client *c, int index, uint64_t now_arg) {
                              !strcmp(t->mode, "udppunch");
         if (t->udp_punch_order)
             op_ju(j, "udpPunchOrder", 1);
-        if (t->transport == FASTP2P_TRANSPORT_QUIC && !t->lan && !t->relay_wait &&
+        if (t->transport == FASTP2P_TRANSPORT_QUIC && !t->lan && udp_window_allowed(t) &&
             t->mapped_ports[OP_FAM_V4] && !strcmp(t->mode, "udppunch") &&
             !t->udp_pool_blade_count && !udp_easy_should_escalate(c))
             op_ju(j, "udpPunchDual", 1);
@@ -16896,6 +16910,41 @@ static int node_selected(const fastp2p_client *c, int owner, const tunnel *direc
            !t->crypto.broken && !strcmp(t->relay_peer, c->sdwan->peers[owner].node) ? i : -1;
 }
 
+/* A punch timeout precedes JOIN. Keep the same grant so the other
+ * endpoint can keep waiting at R. Never retry an issued JOIN or reset
+ * sequence state. A new tunnel ID isolates delayed packets and signals. */
+static bool node_can_retry(const tunnel *t) {
+    return t->state == T_PUNCH && t->node_grant && t->relay_wait && !t->relay_ready &&
+           t->transport == FASTP2P_TRANSPORT_QUIC && t->initiator && t->keyed &&
+           !t->crypto.broken && !t->crypto.tx_seq && !t->crypto.rx_started &&
+           t->node_retries < 2;
+}
+
+static bool node_retry_punch(fastp2p_client *c, int ti, uint64_t now) {
+    tunnel *old = &c->tunnels[ti];
+    if (!node_can_retry(old) || !c->ws_connected || c->stopping || !node_authorized(c, old, now))
+        return false;
+    int next = new_tunnel(c, old->peer, random_id(), old->transport, 1);
+    if (next < 0)
+        return false;
+    tunnel *t = &c->tunnels[next];
+    fp_crypto_clear(&t->crypto);
+    t->crypto = old->crypto;
+    t->session = old->session;
+    t->session_owner = old->session_owner;
+    memcpy(t->secret, old->secret, sizeof(t->secret));
+    t->keyed = t->relay_wait = 1;
+    copy_string(t->relay_peer, sizeof(t->relay_peer), old->relay_peer);
+    t->node_grant = old->node_grant;
+    t->node_until = old->node_until;
+    t->node_retries = old->node_retries + 1;
+    memcpy(t->node_ticket, old->node_ticket, sizeof(t->node_ticket));
+    close_tunnel(c, ti, NULL);
+    emit(c, FASTP2P_EVENT_TUNNEL, t->id, 0, "retrying native relay punch before JOIN");
+    start_punch(c, next);
+    return true;
+}
+
 static void node_answer(fastp2p_client *c, const uint8_t *b, size_t n, uint64_t now) {
     fp_sdwan *s = c->sdwan;
     if (!s || !fp_sdwan_active(s) || n < 88 || n > 111 || !op_u64(b + 16) ||
@@ -19498,7 +19547,7 @@ static uint16_t udp_birthday_sym_cand_port(const tunnel *t, uint16_t target_span
 }
 
 static int udp_both_pba_birthday(const tunnel *t) {
-    if (!t || t->lan || t->relay_wait || t->family != OP_FAM_V4)
+    if (!t || t->lan || !udp_punch_allowed(t) || t->family != OP_FAM_V4)
         return 0;
     if (t->udp_pool_blade_count > 0 || t->peer_udp_blade_count > 0)
         return 0;
@@ -20899,7 +20948,7 @@ static int udp_path_enabled(const tunnel *t) {
            t->family == OP_FAM_V4 && t->udp_punch_order && t->udp_punch_role &&
            t->udp_punch_kind == 2 && t->udp_peer_kind == 2 && t->sym_count &&
            t->udp_pool_blade_count && t->peer_udp_blade_count &&
-           !t->lan && !t->relay_wait && !t->udp_direct_port &&
+           !t->lan && udp_punch_allowed(t) && !t->udp_direct_port &&
            !t->own_udp_multi_egress_preserved && !t->peer_udp_multi_egress_preserved &&
            !t->own_udp_split_eim && !t->peer_udp_split_eim &&
            !strcmp(t->mode, "udppunch") && fastp2p_env_enabled("FASTP2P_UDP_RECOVERY", 1);
@@ -21186,7 +21235,7 @@ static void read_udp_punch(fastp2p_client *c, int ti, op_addr peer, json_object 
                 udp_path_observe(c, t, slot, &from, tag, now, message);
                 continue;
             }
-            int pending_paths = t->transport == FASTP2P_TRANSPORT_QUIC && !t->lan && !t->relay_wait &&
+            int pending_paths = t->transport == FASTP2P_TRANSPORT_QUIC && !t->lan && udp_punch_allowed(t) &&
                                 t->udp_punch_role == UDP_PUNCH_RECEIVE && t->udp_candidate_count > 0;
             if (!op_addr_equal(&from, &peer) && !(pending_paths && sub == 0)) {
                 uint16_t seen = op_addr_port(&from);
@@ -21258,7 +21307,7 @@ static void read_udp_punch(fastp2p_client *c, int ti, op_addr peer, json_object 
     {
         uint64_t wait_budget = t->udp_sub1_seen ? UDP_PUNCH_NOMINATE_WAIT : UDP_PUNCH_CONFIRM_WAIT;
         if (!t->udp_sub1_seen && t->transport == FASTP2P_TRANSPORT_QUIC &&
-            !t->lan && !t->relay_wait && t->udp_candidate_count)
+            !t->lan && udp_punch_allowed(t) && t->udp_candidate_count)
             wait_budget = UDP_PUNCH_MULTIPATH_WAIT;
         if (t->udp_sub0_seen && t->udp_sub0_slot <= t->udp_candidate_count &&
             (now >= t->udp_sub0_at + wait_budget ||
@@ -21296,7 +21345,7 @@ static void send_udp_candidate_blades(tunnel *t, const op_addr *peer,
     }
 }
 static int udp_dual_seq_eligible(const fastp2p_client *c, const tunnel *t) {
-    if (!c || !t || t->lan || t->relay_wait || t->family != OP_FAM_V4)
+    if (!c || !t || t->lan || !udp_punch_allowed(t) || t->family != OP_FAM_V4)
         return 0;
     if (c->udp_dest_hashed || t->peer_udp_dest_hashed ||
         t->own_udp_split_eim || t->peer_udp_split_eim)
@@ -24355,6 +24404,8 @@ static void tick_tunnel(fastp2p_client *c, int ti, uint64_t now) {
                 return;
             }
         }
+        if (node_retry_punch(c, ti, now))
+            return;
         if (t->state == T_PUNCH && t->path_check) {
             char note[150];
             snprintf(note, sizeof(note), "UDP path: expired candidates=%u hints=%u sockets=%u passes=%d",
