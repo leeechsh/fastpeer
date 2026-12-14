@@ -12,6 +12,7 @@
 #include "tcp_level.h"
 #include "secure.h"
 #include "fp_site_mesh.h"
+#include "fp_node.h"
 #include "sdwan.h"
 #include "firewall.h"
 #include "tcp_nat.h"
@@ -41,7 +42,7 @@
 #define NP 16
 #define NPK 32
 #define NRL 32
-#define RELAY_SESSION_LIMIT 4
+#define RELAY_SESSION_LIMIT FP_NODE_LIMIT
 #define SYM_WINDOW_MAX 50
 #define TCP_PREDICT_PORTS 8
 #define NS UINT64_C(1000000000)
@@ -664,6 +665,9 @@ typedef struct {
     char lan_local_ip[OP_ADDR_TEXT];
     fp_crypto crypto;
     uint64_t site_test_next, site_verified_until;
+    /* A node candidate owns its own QUIC socket and sequence space. */
+    uint64_t node_grant, node_until, node_pair;
+    uint8_t node_ticket[16];
     struct {
         uint64_t sent;
         uint8_t nonce[32];
@@ -962,6 +966,9 @@ struct fastp2p_client {
     CURLM *multi;
     fp_site_connection *site;
     fp_site_mesh *site_mesh;
+    bool node_use, node_serve;
+    fp_node_table node_permits;
+    uint64_t node_next, node_request[FP_SDWAN_MAX_PEERS], node_held[FP_SDWAN_MAX_PEERS];
     CURL *ws;
     struct curl_slist *resolve;
     curl_socket_t ws_socket;
@@ -2978,7 +2985,7 @@ static void expire_ping(tunnel *t, uint64_t now) {
 static int tunnel_matches_rule(const tunnel *t, const app *a) {
     const char *peer = t->relay_wait ? t->relay_peer : t->peer;
     int transport_ok = (a->transport == t->transport) || (a->sdwan && !t->relay_wait);
-    if (t->relay_link >= 0 || !transport_ok || strcmp(peer, a->peer))
+    if (t->node_grant || t->relay_link >= 0 || !transport_ok || strcmp(peer, a->peer))
         return 0;
     if (!t->relay_wait)
         return 1;
@@ -2988,7 +2995,7 @@ static int tunnel_matches_rule(const tunnel *t, const app *a) {
 }
 static int active_tunnel(fastp2p_client *c, const char *peer, int transport) {
     for (int i = 0; i < NT; ++i)
-        if (tunnel_ready(&c->tunnels[i]) && c->tunnels[i].transport == transport &&
+        if (!c->tunnels[i].node_grant && tunnel_ready(&c->tunnels[i]) && c->tunnels[i].transport == transport &&
             !strcmp(c->tunnels[i].relay_wait ? c->tunnels[i].relay_peer : c->tunnels[i].peer, peer))
             return i;
     return -1;
@@ -3398,6 +3405,8 @@ static void push_session_ack(fastp2p_client *c, const char *peer, uint64_t sessi
     json_object_put(j);
 }
 static int tunnel_has_users(const fastp2p_client *c, int index) {
+    if (c->tunnels[index].node_grant)
+        return 1;
     for (int i = 0; i < NA; ++i)
         if (c->apps[i].used && c->apps[i].tunnel_index == index)
             return 1;
@@ -16083,7 +16092,10 @@ static void relay_join(fastp2p_client *c, int index) {
     uint8_t frame[32];
     op_put64(frame, t->session);
     op_put64(frame + 8, op_node_id(t->relay_peer));
-    fp_join_proof(c->token, t->session, op_node_id(t->relay_peer), frame + 16);
+    if (t->node_grant)
+        memcpy(frame + 16, t->node_ticket, 16);
+    else
+        fp_join_proof(c->token, t->session, op_node_id(t->relay_peer), frame + 16);
     tframe(t, TUN_RELAY_JOIN, frame, sizeof(frame));
 }
 static uint64_t app_retry_delay(unsigned rounds) {
@@ -16275,7 +16287,7 @@ static void session_receive(fastp2p_client *c, uint64_t peer_id, const char *pee
         unsigned pending_relays = 0;
         for (int i = 0; i < NT; ++i) {
             tunnel *et = &c->tunnels[i];
-            if (!et->state || !et->relay_wait || et->session_owner || et->relay_ready)
+            if (!et->state || et->node_grant || !et->relay_wait || et->session_owner || et->relay_ready)
                 continue;
             if (et->transport == transport && !strcmp(et->relay_peer, peer)) {
                 close_tunnel(c, i, NULL);
@@ -16398,7 +16410,7 @@ static void tunnel_active(fastp2p_client *c, int index) {
          t->transport == FASTP2P_TRANSPORT_TCP ? "TCP tunnel connected" : "QUIC tunnel connected");
     if (t->relay_wait) {
         relay_join(c, index);
-        if (t->session_owner)
+        if (!t->node_grant && t->session_owner)
             push_session_to(c, t->relay_peer, t->session, t->secret, t->peer, t->transport,
                             0);
         if (op_buffer_size(&t->tx) > 0 || (t->quic && opq_pending(t->quic) > 0))
@@ -16851,6 +16863,123 @@ static unsigned count_active_relays(const fastp2p_client *c) {
 enum { SITE_DGRAM_SIZE = 4 + 32 };
 #define SITE_START_GRACE (2 * NS)
 
+/* R is an independent, grant-scoped tunnel, not a second owner of app.
+ * Never store a raw index across a poll or use an online report as proof. */
+static int node_index(const fastp2p_client *c, uint64_t session) {
+    for (int i = 0; i < NT; ++i)
+        if (c->tunnels[i].state && c->tunnels[i].node_grant == session)
+            return i;
+    return -1;
+}
+
+static bool node_authorized(const fastp2p_client *c, const tunnel *t, uint64_t now) {
+    const fp_sdwan *s = c->sdwan;
+    if (!s || !c->login_ok || now >= t->node_until || !t->node_grant)
+        return false;
+    for (unsigned i = 0; i < s->peer_count; ++i)
+        if (!strcmp(s->peers[i].node, t->relay_peer) &&
+            fp_site_mesh_grant(c->site_mesh, s, (int)i, now) == t->node_grant)
+            return true;
+    return false;
+}
+
+static int node_selected(const fastp2p_client *c, int owner, const tunnel *direct, uint64_t now) {
+    if (!c->node_use || !c->login_ok ||
+        (direct && !direct->relay_wait && tunnel_ready(direct) && direct->site_verified_until > now))
+        return -1;
+    uint64_t grant = fp_site_mesh_grant(c->site_mesh, c->sdwan, owner, now);
+    int i = grant ? node_index(c, grant) : -1;
+    if (i < 0)
+        return -1;
+    const tunnel *t = &c->tunnels[i];
+    return t->node_until > now && t->site_verified_until > now && tunnel_ready(t) &&
+           !t->crypto.broken && !strcmp(t->relay_peer, c->sdwan->peers[owner].node) ? i : -1;
+}
+
+static void node_answer(fastp2p_client *c, const uint8_t *b, size_t n, uint64_t now) {
+    fp_sdwan *s = c->sdwan;
+    if (!s || !fp_sdwan_active(s) || n < 88 || n > 111 || !op_u64(b + 16) ||
+        !op_u64(b + 72) || now >= c->node_next || memchr(b + 80, 0, n-80))
+        return;
+    char name[32] = {0};
+    memcpy(name, b + 80, n-80);
+    if (!valid_node(name) || !strcmp(name, c->node) || op_node_id(name) == op_u64(b))
+        return;
+    for (unsigned i = 0; i < s->peer_count; ++i) {
+        const char *peer = s->peers[i].node;
+        if (c->node_request[i] != op_u64(b + 72) || op_node_id(peer) != op_u64(b) ||
+            !op_u64(b + 8) || fp_site_mesh_grant(c->site_mesh, s, (int)i, now) != op_u64(b + 8))
+            continue;
+        c->node_request[i] = 0;
+        int ti = node_index(c, op_u64(b + 8));
+        /* A late renewal must never recreate a retired key with counter 0. */
+        if (c->node_held[i] != (ti < 0 ? 0 : c->tunnels[ti].session))
+            return;
+        if (ti >= 0) {
+            tunnel *old = &c->tunnels[ti];
+            if (old->session == op_u64(b + 16)) {
+                if (!strcmp(old->peer, name) && fp_equal(old->secret, b + 24, 32))
+                    old->node_until = now + 15 * NS;
+                return;
+            }
+            close_tunnel(c, ti, NULL);
+        }
+        app seed = {0};
+        seed.transport = FASTP2P_TRANSPORT_QUIC;
+        seed.session = op_u64(b + 16);
+        memcpy(seed.secret, b + 24, 32);
+        ti = relay_tunnel(c, &seed, name, peer, c->node_id < op_u64(b));
+        OPENSSL_cleanse(seed.secret, sizeof(seed.secret));
+        if (ti >= 0) {
+            tunnel *r = &c->tunnels[ti];
+            r->node_grant = op_u64(b + 8);
+            r->node_until = now + 15 * NS;
+            memcpy(r->node_ticket, b + 56, 16);
+            start_punch(c, ti);
+        }
+        return;
+    }
+}
+
+static void node_tick(fastp2p_client *c, uint64_t now) {
+    for (int i = 0; i < NT; ++i) {
+        tunnel *t = &c->tunnels[i];
+        if (!t->state)
+            continue;
+        if ((t->node_pair && !fp_node_live(&c->node_permits, t->node_pair, now)) ||
+            (t->node_grant && (!node_authorized(c, t, now) || t->crypto.broken ||
+             (t->state == T_ACTIVE && !t->relay_ready && now > t->active_since + 25 * NS))))
+            close_tunnel(c, i, NULL);
+    }
+    if (!c->login_ok || !c->ws_connected || c->stopping || now < c->node_next)
+        return;
+    c->node_next = now + 3 * NS;
+    if (c->node_serve) {
+        ws_frame(c, 5, 4, NULL, 0);
+        return;
+    }
+    fp_sdwan *s = c->sdwan;
+    if (!fp_sdwan_active(s))
+        return;
+    memset(c->node_request, 0, sizeof(c->node_request));
+    unsigned count = 0;
+    for (unsigned i = 0; i < s->peer_count && count < FP_NODE_LIMIT; ++i) {
+        uint64_t grant = fp_site_mesh_grant(c->site_mesh, s, (int)i, now);
+        if (!grant || s->peers[i].app_index < 0)
+            continue;
+        int ti = node_index(c, grant);
+        uint8_t ask[32];
+        op_put64(ask, op_node_id(s->peers[i].node));
+        op_put64(ask + 8, grant);
+        c->node_held[i] = ti < 0 ? 0 : c->tunnels[ti].session;
+        op_put64(ask + 16, c->node_held[i]);
+        c->node_request[i] = random_id();
+        op_put64(ask + 24, c->node_request[i]);
+        ws_frame(c, 5, 4, ask, sizeof(ask));
+        ++count;
+    }
+}
+
 static int site_preferred(const fastp2p_client *c, int owner, const tunnel *t, uint64_t now) {
     return c->site_mesh && (!t || !tunnel_ready(t) || t->site_verified_until <= now) &&
            fp_site_mesh_ready(c->site_mesh, c->sdwan, owner, now);
@@ -16904,7 +17033,11 @@ static void report_sdwan(fastp2p_client *c, uint64_t now) {
         const tunnel *t = a->tunnel_index >= 0 ? &c->tunnels[a->tunnel_index] : NULL;
         json_object *link = json_object_new_object();
         op_js(link, "peer", a->peer);
-        if (site_preferred(c, (int)i, a->synced ? t : NULL, now)) {
+        int ri = node_selected(c, (int)i, a->synced ? t : NULL, now);
+        if (ri >= 0) {
+            op_js(link, "state", "relay");
+            op_js(link, "relay", c->tunnels[ri].peer);
+        } else if (site_preferred(c, (int)i, a->synced ? t : NULL, now)) {
             op_js(link, "state", "relay");
             op_js(link, "relay", "private-site");
         } else if (a->synced && t && tunnel_ready(t)) {
@@ -17214,6 +17347,13 @@ static void learn_cgn_hint(fastp2p_client *c, json_object *j) {
 static void control_message(fastp2p_client *c, uint16_t main, uint16_t sub, const uint8_t *data,
                             size_t len) {
     c->last_rx = mono();
+    if (main == 5 && (sub == 5 || sub == 6)) {
+        if (c->login_ok && sub == 5 && c->node_use)
+            node_answer(c, data, len, c->last_rx);
+        if (c->login_ok && sub == 6 && c->node_serve)
+            fp_node_allow(&c->node_permits, data, len, c->last_rx);
+        return;
+    }
     if (main == 5 && sub == 3) {
         if (c->login_ok)
             fp_site_mesh_apply(c->site_mesh, c->sdwan, c->node_id, c->last_rx, data, len);
@@ -18219,16 +18359,27 @@ static void check_native_paths(fastp2p_client *c, uint64_t now) {
     fp_sdwan *state = c->sdwan;
     if (!c->site_mesh || !fp_sdwan_active(state) || state->central)
         return;
-    for (unsigned i = 0; i < state->peer_count; ++i) {
-        int ai = state->peers[i].app_index;
-        if (ai < 0 || !fp_site_mesh_ready(c->site_mesh, state, (int)i, now))
-            continue;
-        const app *a = &c->apps[ai];
-        if (!a->synced || a->tunnel_index < 0)
-            continue;
-        tunnel *t = &c->tunnels[a->tunnel_index];
+    for (int ti = 0; ti < NT; ++ti) {
+        tunnel *t = &c->tunnels[ti];
         if (!tunnel_ready(t) || now < t->site_test_next)
             continue;
+        if (t->node_grant) {
+            if (!node_authorized(c, t, now))
+                continue;
+        } else {
+            bool verify = false;
+            for (unsigned i = 0; i < state->peer_count; ++i) {
+                int ai = state->peers[i].app_index;
+                if (ai >= 0 && c->apps[ai].synced && c->apps[ai].tunnel_index == ti &&
+                    (fp_site_mesh_ready(c->site_mesh, state, (int)i, now) ||
+                     (c->node_use && fp_site_mesh_grant(c->site_mesh, state, (int)i, now)))) {
+                    verify = true;
+                    break;
+                }
+            }
+            if (!verify)
+                continue;
+        }
         unsigned k = t->site_cursor++ % 3;
         uint8_t *nonce = t->site_checks[k].nonce;
         fp_random(nonce, 32);
@@ -18268,6 +18419,20 @@ static void sdwan_send(fastp2p_client *c, int owner, uint8_t *frame_headroom, ui
     if (c->site_mesh) {
         uint64_t now = mono();
         const tunnel *native = a->synced && a->tunnel_index >= 0 ? &c->tunnels[a->tunnel_index] : NULL;
+        int ri = node_selected(c, owner, native, now);
+        if (ri >= 0) {
+            tunnel *r = &c->tunnels[ri];
+            uint32_t src, dst;
+            if (!fp_sdwan_ipv4(packet, length, &src, &dst) &&
+                fp_site_mesh_source(c->site_mesh, state, owner, op_node_id(r->relay_peer), dst, src)) {
+                if (!tseal(c, r, TUN_SDWAN_IPV4, packet, length)) {
+                    c->tunnel_dirty_tx = 1;
+                    ++state->tx_packets;
+                } else
+                    ++state->drop_link;
+                return;
+            }
+        }
         if (site_preferred(c, owner, native, now)) {
             int sent = fp_site_mesh_send(c->site_mesh, state, owner, packet, length, now);
             if (sent) {
@@ -18407,8 +18572,14 @@ static void relay_receive(fastp2p_client *c, int ti, const uint8_t *data, size_t
     }
     uint64_t session = op_u64(data), peer = op_u64(data + 8);
     uint8_t proof[16];
-    fp_join_proof(c->token, session, peer, proof);
-    if (!fp_equal(proof, data + 16, 16) || peer == t->peer_id) {
+    bool permitted;
+    if (c->node_serve)
+        permitted = fp_node_join(&c->node_permits, session, t->peer_id, peer, data + 16, mono());
+    else {
+        fp_join_proof(c->token, session, peer, proof);
+        permitted = fp_equal(proof, data + 16, 16);
+    }
+    if (!permitted || peer == t->peer_id) {
         emit(c, FASTP2P_EVENT_ERROR, t->id, FASTP2P_EINVAL, "relay join rejected");
         close_tunnel(c, ti, "relay join rejected");
         return;
@@ -18462,6 +18633,8 @@ static void relay_receive(fastp2p_client *c, int ti, const uint8_t *data, size_t
         return;
     }
     t->relay_link = link;
+    if (c->node_serve)
+        t->node_pair = session;
     if (r->ta >= 0 && r->tb >= 0) {
         tunnel *a = &c->tunnels[r->ta], *b = &c->tunnels[r->tb];
         uint8_t frame[8];
@@ -18506,6 +18679,8 @@ static void tunnel_message(fastp2p_client *c, int ti, uint16_t sub, const uint8_
             return;
         }
         t->relay_ready = 1;
+        if (t->node_grant)
+            return; /* Candidate, never the app's direct tunnel. */
         if (!t->session_owner)
             push_session_ack(c, t->relay_peer, t->session, 0);
         session_ready(c, ti);
@@ -18557,6 +18732,9 @@ static void tunnel_message(fastp2p_client *c, int ti, uint16_t sub, const uint8_
         return;
     if ((sub == TUN_PATH_CHECK || sub == TUN_PATH_REPLY) && len != FP_SDWAN_MTU + 8 + FP_TAG)
         return;
+    if (t->node_pair && (!fp_node_live(&c->node_permits, t->node_pair, mono()) ||
+        (sub != TUN_SDWAN_IPV4 && sub != TUN_PATH_CHECK && sub != TUN_PATH_REPLY)))
+        return;
     if (t->relay_link >= 0 && t->relay_ready) {
         if (sub != TUN_OPEN && sub != TUN_OPEN_ACK && sub != TUN_CLOSE &&
             sub != TUN_DATA && sub != TUN_SDWAN_IPV4 &&
@@ -18594,6 +18772,11 @@ static void tunnel_message(fastp2p_client *c, int ti, uint16_t sub, const uint8_
         return;
     }
     if (sub == TUN_SDWAN_IPV4) {
+        if (t->node_grant) {
+            if (node_authorized(c, t, mono()))
+                site_deliver(c, op_node_id(t->relay_peer), plain, n);
+            return;
+        }
         sdwan_receive(c, t, NULL, plain, n);
         return;
     }
@@ -24663,7 +24846,7 @@ static void tick_tunnel(fastp2p_client *c, int ti, uint64_t now) {
                 t->silent_logged = now;
             }
         }
-        if (t->session_owner && t->relay_link < 0 &&
+        if (!t->node_grant && t->session_owner && t->relay_link < 0 &&
             now >= t->last_session_push && now - t->last_session_push >= 2 * NS) {
             int pending = 0;
             for (int i = 0; i < NA; ++i)
@@ -25941,6 +26124,9 @@ static int tunnel_survives_gateway_reconnect(const fastp2p_client *c, int index)
     return 0;
 }
 static void close_gateway(fastp2p_client *c) {
+    c->node_next = 0;
+    memset(c->node_request, 0, sizeof(c->node_request));
+    OPENSSL_cleanse(&c->node_permits, sizeof(c->node_permits));
     if (c->ws) {
         curl_multi_remove_handle(c->multi, c->ws);
         curl_easy_cleanup(c->ws);
@@ -26193,6 +26379,15 @@ static void connect_gateway(fastp2p_client *c) {
     SETOPT(CURLOPT_SSL_VERIFYHOST, 2L);
     SETOPT(CURLOPT_SSLVERSION, (long)CURL_SSLVERSION_TLSv1_2);
     SETOPT(CURLOPT_PROTOCOLS_STR, "wss");
+    if (c->node_serve && !c->site) {
+        const char *crt = getenv("FASTPEER_SITE_CERT"), *key = getenv("FASTPEER_SITE_KEY");
+        if (!crt || !*crt || !key || !*key) {
+            gateway_failed(c);
+            return;
+        }
+        SETOPT(CURLOPT_SSLCERT, crt);
+        SETOPT(CURLOPT_SSLKEY, key);
+    }
     if (c->site && !fp_site_client_cert(c->site, c->ws)) {
         gateway_failed(c);
         return;
@@ -28349,6 +28544,9 @@ int fastp2p_client_create(const fastp2p_config *cfg, fastp2p_client **out) {
     c->port = cfg->gateway_port ? cfg->gateway_port : 27183;
     c->public_port = c->requested_public_port = cfg->public_port;
     c->token = cfg->token;
+    const char *role = getenv("FASTPEER_NODE_RELAY");
+    c->node_use = role && !strcmp(role, "use");
+    c->node_serve = role && !strcmp(role, "serve");
     if (op_hostname(c->hostname, sizeof(c->hostname)))
         strcpy(c->hostname, "node");
     c->automatic_node = !cfg->node || !*cfg->node;
@@ -29677,7 +29875,8 @@ static int sdwan_dns_reachable(const fastp2p_client *c) {
                       ? state->center_index : owner;
         if (hop < 0 || (unsigned)hop >= state->peer_count)
             return 0;
-        if (fp_site_mesh_ready(c->site_mesh, state, hop, mono()))
+        if (fp_site_mesh_ready(c->site_mesh, state, hop, mono()) ||
+            node_selected(c, hop, NULL, mono()) >= 0)
             return 1;
         int ai = state->peers[hop].app_index;
         if (ai < 0 || ai >= NA)
@@ -30351,7 +30550,7 @@ static int site_tun_paused(const fastp2p_client *c, uint64_t now) {
         return 0;
     const app *a = &c->apps[ai];
     const tunnel *t = a->synced && a->tunnel_index >= 0 ? &c->tunnels[a->tunnel_index] : NULL;
-    return site_preferred(c, 0, t, now);
+    return node_selected(c, 0, t, now) < 0 && site_preferred(c, 0, t, now);
 }
 
 static void tick_sdwan(fastp2p_client *c) {
@@ -30794,6 +30993,8 @@ int fastp2p_client_step(fastp2p_client *c, unsigned wait_ms) {
     }
     c->sdwan_more = 0;
     c->tunnel_dirty_tx = 0;
+    if (c->node_use || c->node_serve)
+        node_tick(c, now);
     check_native_paths(c, now);
     c->overlay_dirty_tx = 0;
     int low_lat = fastp2p_env_enabled("FASTP2P_LOW_LATENCY_POLL", 1);

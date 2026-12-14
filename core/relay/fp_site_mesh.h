@@ -13,6 +13,7 @@ size_t fp_site_mesh_request(fp_site_mesh *m, fp_sdwan *state, uint64_t local,
                             uint64_t now, uint8_t out[FP_SITE_REQUEST_SIZE]);
 void fp_site_mesh_apply(fp_site_mesh *m, fp_sdwan *state, uint64_t local, uint64_t now,
                         const uint8_t *msg, size_t size);
+uint64_t fp_site_mesh_grant(const fp_site_mesh *m, const fp_sdwan *state, int owner, uint64_t now);
 bool fp_site_mesh_ready(const fp_site_mesh *m, const fp_sdwan *state, int owner, uint64_t now);
 bool fp_site_mesh_source(const fp_site_mesh *m, const fp_sdwan *state, int owner,
                          uint64_t remote, uint32_t src, uint32_t dst);

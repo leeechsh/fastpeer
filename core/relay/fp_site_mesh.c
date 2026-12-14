@@ -68,6 +68,11 @@ static const route *match(const fp_site_mesh *m, const fp_sdwan *state, int owne
     return r->remote && r->remote == op_node_id(state->peers[owner].node) ? r : NULL;
 }
 
+uint64_t fp_site_mesh_grant(const fp_site_mesh *m, const fp_sdwan *state, int owner, uint64_t now) {
+    const route *r = match(m, state, owner);
+    return r && !r->crypto.broken && now < r->peer.authorized_until ? r->session : 0;
+}
+
 bool fp_site_mesh_ready(const fp_site_mesh *m, const fp_sdwan *state, int owner, uint64_t now) {
     const route *r = match(m, state, owner);
     return r && fp_peer_select(&r->peer, now).ref.kind == FP_PATH_SITE;

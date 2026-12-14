@@ -157,6 +157,35 @@ static void transfer(int from, int to, uint16_t expected) {
     free(body);
 }
 
+/* Keep D bound to the app while R independently gains and loses proof.
+ * Use the real site grant and a monotonic timeline, without sleeping. */
+static void check_parallel_paths(tunnel *direct, tunnel *node, uint64_t expiry) {
+    uint64_t now = expiry - 1;
+    uint64_t grant = fp_site_mesh_grant(lab->site_mesh, &mesh, 0, now);
+    REQUIRE(grant && lab->login_ok && !lab->node_use);
+    lab->node_use = true;
+    node->node_grant = grant;
+    node->node_until = expiry + NS;
+    copy_string(node->relay_peer, sizeof(node->relay_peer), mesh.peers[0].node);
+    node->relay_wait = node->relay_ready = 1;
+    REQUIRE(node_selected(lab, 0, NULL, now) == -1); /* READY alone */
+    node->site_verified_until = expiry + 200 * MS;
+    REQUIRE(node_selected(lab, 0, direct, now) == -1); /* D still wins */
+    REQUIRE(node_selected(lab, 0, direct, expiry) == 1);
+    REQUIRE(node_selected(lab, 0, NULL, expiry) == 1);
+    REQUIRE(node_selected(lab, 0, direct, node->site_verified_until) == -1);
+    REQUIRE(site_preferred(lab, 0, direct, node->site_verified_until));
+    node->node_until = expiry;
+    REQUIRE(node_selected(lab, 0, direct, expiry) == -1);
+    node->node_until = expiry + NS;
+    node->node_grant ^= 1;
+    REQUIRE(node_selected(lab, 0, direct, expiry) == -1);
+    node->node_grant = node->node_until = node->site_verified_until = 0;
+    node->relay_peer[0] = 0;
+    node->relay_wait = node->relay_ready = 0;
+    lab->node_use = false;
+}
+
 static void check_selection(int via_node) {
     app *a = &lab->apps[mesh.peers[0].app_index];
     REQUIRE(a->tunnel_index == -1);
@@ -194,6 +223,8 @@ static void check_selection(int via_node) {
     REQUIRE(t->site_verified_until == expiry);
     REQUIRE(!site_preferred(lab, 0, t, expiry - 1));
     REQUIRE(site_preferred(lab, 0, t, expiry));
+    if (!via_node)
+        check_parallel_paths(t, other, expiry);
     uint64_t retry = t->site_test_next;
     REQUIRE(retry + SITE_NATIVE_LEASE - SITE_NATIVE_PROBE == expiry);
     REQUIRE(expiry - retry >= 500 * MS && SITE_NATIVE_LEASE <= NS);

@@ -85,7 +85,7 @@ if(FASTP2P_BUILD_BENCHMARKS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_
 endif()
 set(FASTP2P_CORE_SOURCES
   core/path/fp_path.c core/peer/fp_peer.c core/relay/fp_site.c core/relay/fp_site_auth.c
-  core/relay/fp_site_connection.c core/relay/fp_site_mesh.c
+  core/relay/fp_site_connection.c core/relay/fp_site_mesh.c core/relay/fp_node.c
   src/client.c src/tcp_nat.c src/stun.c src/tcp_level.c src/wire.c
   src/config.c src/socks.c src/secure.c src/update.c src/sdwan.c src/firewall.c)
 if(WIN32)
@@ -283,6 +283,10 @@ if(BUILD_TESTING AND FASTP2P_BUILD_CLI AND UNIX AND NOT ANDROID AND NOT CMAKE_CR
   target_link_libraries(test-direct-listener PRIVATE fastp2p_cli_core fastp2p_bootstrap)
   add_test(NAME direct-listener COMMAND test-direct-listener)
   set_tests_properties(direct-listener PROPERTIES TIMEOUT 10)
+  add_executable(test-node core/relay/tests/test_node.c)
+  target_link_libraries(test-node PRIVATE fastp2p_cli_core)
+  target_compile_options(test-node PRIVATE -UNDEBUG)
+  add_test(NAME node-pairing COMMAND test-node)
   add_executable(test-native-site core/relay/tests/test_site.c)
   target_link_libraries(test-native-site PRIVATE fastp2p_cli_core)
   add_executable(test-site-connection core/relay/tests/test_connection.c)

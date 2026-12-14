@@ -1,0 +1,42 @@
+#include "fp_node.h"
+#include "wire.h"
+#include <assert.h>
+int main(void) {
+    fp_node_table t = {0};
+    uint8_t g[56] = {0};
+    op_put64(g, 7);
+    op_put64(g + 8, 8);
+    op_put64(g + 16, 9);
+    assert(!fp_node_allow(&t, g, 55, 1));
+    assert(!fp_node_allow(&t, g, 56, 1));
+    g[24] = 1;
+    g[40] = 2;
+    assert(fp_node_allow(&t, g, 56, 1));
+    assert(!fp_node_join(&t, 7, 8, 9, g + 40, 2));
+    assert(!fp_node_join(&t, 7, 8, 10, g + 24, 2));
+    assert(fp_node_join(&t, 7, 8, 9, g + 24, 2));
+    assert(fp_node_allow(&t, g, 56, 3));
+    assert(!fp_node_join(&t, 7, 8, 9, g + 24, 4));
+    assert(fp_node_join(&t, 7, 9, 8, g + 40, 4));
+    g[24] = 3;
+    assert(!fp_node_allow(&t, g, 56, 5));
+    assert(fp_node_live(&t, 7, 20000000002ULL));
+    assert(!fp_node_live(&t, 7, 20000000003ULL));
+    op_put64(g, 42);
+    assert(fp_node_allow(&t, g, 56, 30000000000ULL));
+    assert(fp_node_join(&t, 42, 8, 9, g + 24, 30000000001ULL));
+    op_put64(g, 43);
+    assert(fp_node_allow(&t, g, 56, 30000000002ULL));
+    assert(!fp_node_live(&t, 42, 30000000003ULL));
+    assert(!fp_node_join(&t, 42, 9, 8, g + 40, 30000000003ULL));
+    assert(fp_node_live(&t, 43, 30000000003ULL));
+    for (unsigned i = 0; i < FP_NODE_CAPACITY; ++i) {
+        op_put64(g + 16, 9+i);
+        op_put64(g, 100+i);
+        assert(fp_node_allow(&t, g, 56, 31000000000ULL));
+    }
+    op_put64(g, 200);
+    op_put64(g + 16, 100);
+    assert(!fp_node_allow(&t, g, 56, 31000000001ULL));
+    return 0;
+}
