@@ -29,7 +29,7 @@ def digest(path):
 
 CLIENT_MUSL_ARCHES = ('x86_64', 'aarch64')
 CLIENT_SOURCE_PATHS = (
-    'common', 'src', 'include', 'cmake', 'platform', 'deps.lock.json', 'CMakeLists.txt', 'ui',
+    'common', 'core', 'src', 'include', 'cmake', 'platform', 'deps.lock.json', 'CMakeLists.txt', 'ui',
     'scripts/install.sh.in', 'scripts/install.ps1.in', 'scripts/render_installer.py', 'scripts/publish-release.py',
 )
 UI_VERSION = (Path(__file__).resolve().parents[1] / 'ui' / 'VERSION').read_text().strip()

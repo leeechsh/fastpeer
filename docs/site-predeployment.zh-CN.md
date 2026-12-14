@@ -15,7 +15,7 @@
 
 1. 先用隔离网关和独立的 `fastpeer-relay`。两者使用同一份设备指纹、网络名和双向互访名单，控制网关增加 `-site-url`、`-site-client-ca`、`-site-directory`。详见 gateway 仓库的 `cmd/fastpeer-relay/README.md`。网关分配 Mesh 主机地址，授权另受网络分组限制。
 2. 客户端按[站点配置](../core/relay/README.md)提供站点 URL、站点 CA、设备证书及私钥路径。设备证书同时用于网关和站点的 TLS 客户端认证。两处服务端身份分别验证。URL 必须逐字匹配。确保站点和控制地址走物理出口。
-3. Windows 默认 Schannel 构建禁用这条实验路径。NUC 联调使用已有 OpenSSL 构建的 curl。可用 `python3 scripts/build-deps.py windows-x86_64 --windows-curl-openssl --work build/site-cross` 生成独立前缀，配置 CMake 时使用其中的 `prefix/windows-x86_64`。分离工作目录可避免重建日常依赖。
+3. Windows 发布工作流与 NUC 联调均使用 OpenSSL 构建的 curl。手动构建若使用默认 Schannel 会禁用私有站点。可用 `python3 scripts/build-deps.py windows-x86_64 --windows-curl-openssl --work build/site-cross` 生成独立前缀，配置 CMake 时使用其中的 `prefix/windows-x86_64`。分离工作目录可避免重建日常依赖。
 4. 关闭实验时移除客户端站点环境变量，退出隔离进程。不要替换正式服务。证书目录按启动时快照读取。此版控制网关可见会话秘密，站点只需要目录及转发元数据。禁止记录登录地址、凭据和授权消息体。
 
 ## 控制帧
