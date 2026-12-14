@@ -60,11 +60,24 @@ func elapsedText(ms uint64) string {
 	return fmt.Sprintf("%d 分 %d 秒", ms/60000, (ms/1000)%60)
 }
 
+func providerText(p *control.NodeProvider) string {
+	if p == nil {
+		return ""
+	}
+	return fmt.Sprintf("本机节点中继 · 等待配对 %d · 已配对 %d\n累计转发 %d 个业务包（%s） · 验证包 %d", p.Waiting, p.Paired, p.Packets, byteText(p.Bytes), p.Probes)
+}
+
 func trafficDetails(t *control.Traffic) string {
 	if t == nil {
 		return ""
 	}
 	var rows []string
+	if label := map[string]string{
+		"waiting": "等待节点隧道", "invalid": "不可用", "connecting": "建链中", "pairing": "等待配对",
+		"verifying": "等待双向验证", "preferred": "当前首选", "standby": "已验证待命",
+	}[t.NodeState]; label != "" {
+		rows = append(rows, "节点中继 · "+label)
+	}
 	if t.LastTx != "" {
 		last := "最近发送 · " + pathLabel(t.LastTx)
 		if t.IdleMs >= 1000 {

@@ -159,12 +159,63 @@ static void transfer(int from, int to, uint16_t expected) {
     free(body);
 }
 
-static void check_traffic(const char *preferred, const char *last, int switches) {
+static void check_provider(void) {
+    fastp2p_client *c = calloc(1, sizeof(*c));
+    REQUIRE(c);
+    c->node_serve = 1;
+    uint8_t grant[56] = {0};
+    op_put64(grant, 7);
+    op_put64(grant + 8, 8);
+    op_put64(grant + 16, 9);
+    grant[24] = 1;
+    grant[40] = 2;
+    REQUIRE(fp_node_allow(&c->node_permits, grant, sizeof(grant), mono()));
+    relay_link *r = &c->relays[0];
+    r->session = 7;
+    r->used = 1;
+    r->ta = 0;
+    r->tb = -1;
+    json_object *status = json_object_new_object();
+    fp_ui_add_network_status(c, status);
+    json_object *info = json_object_object_get(status, "nodeProvider");
+    REQUIRE(info && op_integer(info, "waiting") == 1 && !op_integer(info, "paired"));
+    json_object_put(status);
+
+    r->tb = 1;
+    for (int i = 0; i < 2; ++i) {
+        c->tunnels[i].state = T_ACTIVE;
+        c->tunnels[i].relay_link = 0;
+        c->tunnels[i].relay_ready = 1;
+        c->tunnels[i].node_pair = 7;
+    }
+    uint8_t data[FP_SDWAN_MTU + 8 + FP_TAG] = {0};
+    tunnel_message(c, 0, TUN_PATH_CHECK, data, sizeof(data));
+    tunnel_message(c, 1, TUN_PATH_REPLY, data, sizeof(data));
+    REQUIRE(!c->node_forwarded_packets && !c->node_forwarded_bytes);
+    tunnel_message(c, 0, TUN_SDWAN_IPV4, data, 20 + 8 + FP_TAG);
+    tunnel_message(c, 1, TUN_SDWAN_IPV4, data, sizeof(data));
+    c->tunnels[1].node_pair = 99;
+    tunnel_message(c, 1, TUN_SDWAN_IPV4, data, sizeof(data));
+    status = json_object_new_object();
+    fp_ui_add_network_status(c, status);
+    info = json_object_object_get(status, "nodeProvider");
+    REQUIRE(info && !op_integer(info, "waiting") && op_integer(info, "paired") == 1);
+    REQUIRE(op_integer(info, "packets") == 2 && op_integer(info, "probes") == 2);
+    REQUIRE(op_integer(info, "bytes") == FP_SDWAN_MTU + 20);
+    json_object_put(status);
+    op_buffer_clear(&c->tunnels[0].tx);
+    op_buffer_clear(&c->tunnels[1].tx);
+    free(c);
+}
+
+static void check_traffic(const char *preferred, const char *last, uint64_t switches,
+                          const char *node) {
     json_object *status = json_object_new_object();
     fp_ui_add_network_status(lab, status);
     json_object *p = json_object_array_get_idx(json_object_object_get(status, "peers"), 0);
     json_object *info = json_object_object_get(p, "traffic");
     REQUIRE(info && !strcmp(op_string(info, "preferred"), preferred));
+    REQUIRE(!strcmp(op_string(info, "nodeState"), node));
     REQUIRE(!strcmp(op_string(info, "lastTx"), last));
     REQUIRE(op_integer(info, "switches") == switches);
     if (switches == 5) {
@@ -191,25 +242,25 @@ static void check_egress(tunnel *d, tunnel *r) {
     uint64_t now = mono();
     d->site_verified_until = 0;
     r->site_verified_until = now + NS;
-    check_traffic("node", "site", 0);
+    check_traffic("node", "site", 0, "preferred");
     sdwan_send(lab, 0, NULL, pkt, sizeof(pkt));
-    check_traffic("node", "node", 1);
+    check_traffic("node", "node", 1, "preferred");
     d->site_verified_until = now + NS;
-    check_traffic("direct", "node", 1);
+    check_traffic("direct", "node", 1, "standby");
     sdwan_send(lab, 0, NULL, pkt, sizeof(pkt));
     d->site_verified_until = now;
-    check_traffic("node", "direct", 2);
+    check_traffic("node", "direct", 2, "preferred");
     sdwan_send(lab, 0, NULL, pkt, sizeof(pkt));
     REQUIRE(s->measuring && !strcmp(s->reason, "direct_expired"));
     r->site_verified_until = now;
-    check_traffic("site", "node", 3);
+    check_traffic("site", "node", 3, "verifying");
     uint64_t before = s->bytes[FP_ROUTE_SITE].tx;
     sdwan_send(lab, 0, NULL, pkt, sizeof(pkt));
-    check_traffic("site", "site", 4);
+    check_traffic("site", "site", 4, "verifying");
     REQUIRE(s->bytes[FP_ROUTE_SITE].tx == before + sizeof(pkt));
     d->site_verified_until = now + NS;
     sdwan_send(lab, 0, NULL, pkt, sizeof(pkt));
-    check_traffic("direct", "direct", 5);
+    check_traffic("direct", "direct", 5, "verifying");
     REQUIRE(s->returned && !s->measuring && s->bytes[FP_ROUTE_NODE].tx == 40);
     REQUIRE(s->bytes[FP_ROUTE_DIRECT].tx == 40 && !strcmp(s->reason, "direct_verified"));
     /* A validated packet arriving on standby must not select that path.
@@ -218,14 +269,26 @@ static void check_egress(tunnel *d, tunnel *r) {
     uint8_t swap = pkt[15];
     pkt[15] = pkt[19];
     pkt[19] = swap;
-    sdwan_receive(lab, r, NULL, pkt, sizeof(pkt));
+    /* Exercise the sealed node branch. Calling sdwan_receive directly would
+     * bypass the grant and source checks used by a real node tunnel. */
+    op_buffer_clear(&d->tx);
+    uint64_t site_rx = s->bytes[FP_ROUTE_SITE].rx;
+    uint64_t until = r->node_until;
+    r->node_until = mono();
+    REQUIRE(!tseal(lab, d, TUN_SDWAN_IPV4, pkt, sizeof(pkt)));
+    transfer(0, 1, TUN_SDWAN_IPV4);
+    REQUIRE(!s->bytes[FP_ROUTE_NODE].rx && s->bytes[FP_ROUTE_SITE].rx == site_rx);
+    r->node_until = until;
+    REQUIRE(!tseal(lab, d, TUN_SDWAN_IPV4, pkt, sizeof(pkt)));
+    transfer(0, 1, TUN_SDWAN_IPV4);
+    REQUIRE(s->bytes[FP_ROUTE_SITE].rx == site_rx);
     REQUIRE(get_ip(reply) == (int)sizeof(pkt) && !memcmp(reply, pkt, sizeof(pkt)));
     REQUIRE(s->bytes[FP_ROUTE_NODE].rx == sizeof(pkt));
     copy_string(d->peer, sizeof(d->peer), mesh.peers[0].node);
     sdwan_receive(lab, d, NULL, pkt, sizeof(pkt));
     REQUIRE(get_ip(reply) == (int)sizeof(pkt) && !memcmp(reply, pkt, sizeof(pkt)));
     REQUIRE(s->bytes[FP_ROUTE_DIRECT].rx == sizeof(pkt));
-    check_traffic("direct", "direct", 5);
+    check_traffic("direct", "direct", 5, "verifying");
     d->site_verified_until = saved;
     r->site_verified_until = saved_node;
 }
@@ -248,6 +311,7 @@ static void check_parallel_paths(tunnel *direct, tunnel *node, uint64_t expiry) 
     REQUIRE(node_selected(lab, 0, NULL, expiry) == 1);
     REQUIRE(node_selected(lab, 0, direct, node->site_verified_until) == -1);
     REQUIRE(site_preferred(lab, 0, direct, node->site_verified_until));
+    check_provider();
     check_egress(direct, node);
     node->node_until = expiry;
     REQUIRE(node_selected(lab, 0, direct, expiry) == -1);

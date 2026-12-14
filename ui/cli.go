@@ -244,6 +244,9 @@ func printStatus(w io.Writer, s control.Status) {
 	if s.Error != "" {
 		fmt.Fprintln(w, "错误："+s.Error)
 	}
+	if text := providerText(s.NodeProvider); text != "" {
+		fmt.Fprintln(w, text)
+	}
 	for _, p := range s.Peers {
 		fmt.Fprintln(w, "节点："+linkText(p))
 		if text := trafficDetails(p.Traffic); text != "" {

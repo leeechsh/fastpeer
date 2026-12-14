@@ -20,6 +20,7 @@ type TrafficBytes struct{ Tx, Rx uint64 }
 // Traffic is optional for older daemons and non-mesh peers. Link still
 // describes the native tunnel used by the manual latency probe.
 type Traffic struct {
+	NodeState                           string `json:"nodeState,omitempty"`
 	Preferred, LastTx, Previous, Reason string
 	Switches, IdleMs                    uint64
 	FallbackMs, ReturnMs                *uint64
@@ -32,8 +33,15 @@ type Peer struct {
 	RTTUs             int64 `json:"rttUs,omitempty"`
 	Testing, TimedOut bool
 }
+
+// NodeProvider reports live sessions and process-wide forwarding totals.
+type NodeProvider struct {
+	Waiting, Paired, Packets, Bytes, Probes uint64
+}
+
 type Status struct {
-	LocalIP                              string `json:"localIP,omitempty"`
+	NodeProvider                         *NodeProvider `json:"nodeProvider,omitempty"`
+	LocalIP                              string        `json:"localIP,omitempty"`
 	CanPing                              bool
 	State, Host, Node, Error, ReleaseTag string
 	Port                                 int

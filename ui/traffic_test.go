@@ -46,3 +46,20 @@ func TestTrafficCompatibility(t *testing.T) {
 		t.Fatal("lost zero-duration sample")
 	}
 }
+
+func TestNodeStandbyAndForwarding(t *testing.T) {
+	var s control.Status
+	if err := json.Unmarshal([]byte(`{"nodeProvider":{"waiting":1,"paired":2,"packets":0,"bytes":0,"probes":42},"peers":[{"traffic":{"preferred":"direct","nodeState":"standby"}}]}`), &s); err != nil {
+		t.Fatal(err)
+	}
+	var w bytes.Buffer
+	printStatus(&w, s)
+	for _, want := range []string{"等待配对 1", "已配对 2", "0 个业务包", "验证包 42", "已验证待命"} {
+		if !strings.Contains(w.String(), want) {
+			t.Fatal(w.String())
+		}
+	}
+	if strings.Contains(w.String(), "最近发送") || providerText(nil) != "" {
+		t.Fatal("invented traffic")
+	}
+}

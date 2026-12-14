@@ -294,6 +294,9 @@ func screen(cx *core.Scope, m *model) core.Node {
 				return "更新至 " + service.ShortTag(m.updateTag.Get()) + " 并重启服务（隧道将断开）"
 			}, m.installUpdate)
 		}},
+		core.Show{When: func() bool { return m.state.Get().NodeProvider != nil }, Then: func(*core.Scope) core.Node {
+			return core.Text{ContentFunc: func() string { return providerText(m.state.Get().NodeProvider) }, Class: "text-sm"}
+		}},
 		core.Text{Content: "本机可见的对端", Class: "font-semibold"},
 		core.Show{When: func() bool { return canPingAll(m.state.Get()) }, Then: func(*core.Scope) core.Node {
 			return button("ping-all", func() string { return "测试全部直连节点延迟" }, func() { m.ping("") })

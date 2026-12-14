@@ -968,6 +968,7 @@ struct fastp2p_client {
     fp_site_mesh *site_mesh;
     bool node_use, node_serve;
     fp_node_table node_permits;
+    uint64_t node_forwarded_packets, node_forwarded_bytes, node_forwarded_probes;
     uint64_t node_next, node_request[FP_SDWAN_MAX_PEERS], node_held[FP_SDWAN_MAX_PEERS];
     CURL *ws;
     struct curl_slist *resolve;
@@ -18335,8 +18336,10 @@ static void sdwan_note_drop(fastp2p_client *c, const char *why) {
     fprintf(stderr, "sdwan data path: %s\n", why);
 }
 
-static void site_deliver(void *ctx, uint64_t remote, const uint8_t *packet, size_t len) {
-    fastp2p_client *c = ctx;
+/* Both authorized relay paths share the same host-address checks. The
+ * authenticated ingress, not the current egress, determines RX attribution. */
+static void mesh_deliver(fastp2p_client *c, fp_route_kind ingress, uint64_t remote,
+                         const uint8_t *packet, size_t len) {
     fp_sdwan *state = c->sdwan;
     if (!fp_sdwan_active(state))
         return;
@@ -18357,8 +18360,12 @@ static void site_deliver(void *ctx, uint64_t remote, const uint8_t *packet, size
         fp_sdwan_clamp_tcp_mss(copy, len, FP_SDWAN_MTU - 40);
     ++state->rx_from_peer;
     ++state->rx_packets;
-    fp_route_received(&state->peers[owner].traffic, FP_ROUTE_SITE, len);
+    fp_route_received(&state->peers[owner].traffic, ingress, len);
     fp_sdwan_write(state, copy, len);
+}
+
+static void site_deliver(void *ctx, uint64_t remote, const uint8_t *packet, size_t len) {
+    mesh_deliver(ctx, FP_ROUTE_SITE, remote, packet, len);
 }
 
 /* Allow more than one probe in flight. Only a fresh reply on the expected
@@ -18836,8 +18843,16 @@ static void tunnel_message(fastp2p_client *c, int ti, uint16_t sub, const uint8_
         if (other < 0 || other >= NT || c->tunnels[other].state != T_ACTIVE ||
             tframe(&c->tunnels[other], sub, data, len))
             close_tunnel(c, ti, "relay forwarding failed");
-        else
+        else {
             c->tunnel_dirty_tx = 1;
+            /* Only count successfully queued authorized frames. The provider
+             * cannot authenticate the inner IP packet or confirm delivery. */
+            if (t->node_pair && sub == TUN_SDWAN_IPV4 && len > 8 + FP_TAG) {
+                ++c->node_forwarded_packets;
+                c->node_forwarded_bytes += len - 8 - FP_TAG;
+            } else if (t->node_pair && (sub == TUN_PATH_CHECK || sub == TUN_PATH_REPLY))
+                ++c->node_forwarded_probes;
+        }
         return;
     }
     if (sub == TUN_SDWAN_IPV4 && (!fp_sdwan_active(c->sdwan) || !tunnel_ready(t)))
@@ -18865,7 +18880,7 @@ static void tunnel_message(fastp2p_client *c, int ti, uint16_t sub, const uint8_
     if (sub == TUN_SDWAN_IPV4) {
         if (t->node_grant) {
             if (node_authorized(c, t, mono()))
-                site_deliver(c, op_node_id(t->relay_peer), plain, n);
+                mesh_deliver(c, FP_ROUTE_NODE, op_node_id(t->relay_peer), plain, n);
             return;
         }
         sdwan_receive(c, t, NULL, plain, n);
@@ -31548,6 +31563,49 @@ static json_object *ui_peer(json_object *index, const char *name) {
     }
     return p;
 }
+/* The provider can be healthy even while direct wins every packet. */
+static const char *ui_node_state(const fastp2p_client *c, unsigned owner,
+                                 fp_route_kind preferred, uint64_t now) {
+    if (!c->node_use || !c->login_ok)
+        return NULL;
+    uint64_t grant = fp_site_mesh_grant(c->site_mesh, c->sdwan, (int)owner, now);
+    if (!grant)
+        return NULL; /* Ordinary mesh peer without a site grant. */
+    int ti = node_index(c, grant);
+    if (ti < 0)
+        return "waiting";
+    const tunnel *r = &c->tunnels[ti];
+    if (!node_authorized(c, r, now) || r->crypto.broken)
+        return "invalid";
+    if (r->state != T_ACTIVE)
+        return "connecting";
+    if (!r->relay_ready)
+        return "pairing";
+    if (node_selected(c, (int)owner, NULL, now) != ti)
+        return "verifying";
+    return preferred == FP_ROUTE_NODE ? "preferred" : "standby";
+}
+
+static void ui_node_provider(const fastp2p_client *c, json_object *status, uint64_t now) {
+    unsigned waiting = 0, paired = 0;
+    for (int i = 0; i < NRL; ++i) {
+        const relay_link *r = &c->relays[i];
+        if (!r->used || !fp_node_live(&c->node_permits, r->session, now))
+            continue;
+        if (r->ta >= 0 && r->tb >= 0)
+            ++paired;
+        else
+            ++waiting;
+    }
+    json_object *o = json_object_new_object();
+    json_object_object_add(status, "nodeProvider", o);
+    json_object_object_add(o, "waiting", json_object_new_int(waiting));
+    json_object_object_add(o, "paired", json_object_new_int(paired));
+    json_object_object_add(o, "packets", json_object_new_uint64(c->node_forwarded_packets));
+    json_object_object_add(o, "bytes", json_object_new_uint64(c->node_forwarded_bytes));
+    json_object_object_add(o, "probes", json_object_new_uint64(c->node_forwarded_probes));
+}
+
 /* Keep link for older clients and ping support. The preference is a read-only
  * snapshot. Reading status cannot advance counters or create transitions. */
 static void ui_mesh_traffic(const fastp2p_client *c, unsigned i, json_object *p, uint64_t now) {
@@ -31560,6 +31618,9 @@ static void ui_mesh_traffic(const fastp2p_client *c, unsigned i, json_object *p,
     json_object *o = json_object_new_object();
     json_object_object_add(p, "traffic", o);
     json_object_object_add(o, "preferred", json_object_new_string(fp_route_name(next)));
+    const char *node = ui_node_state(c, i, next, now);
+    if (node)
+        json_object_object_add(o, "nodeState", json_object_new_string(node));
     for (int k = FP_ROUTE_SITE; k < FP_ROUTE_COUNT; ++k) {
         if (!s->bytes[k].tx && !s->bytes[k].rx)
             continue;
@@ -31584,9 +31645,11 @@ static void ui_mesh_traffic(const fastp2p_client *c, unsigned i, json_object *p,
 
 void fp_ui_add_network_status(const fastp2p_client *c, json_object *status) {
     json_object *index = json_object_new_object(), *out = json_object_new_array();
+    uint64_t now = mono();
+    if (c && c->node_serve)
+        ui_node_provider(c, status, now);
     if (c && c->sdwan) {
         const fp_sdwan *s = c->sdwan;
-        uint64_t now = mono();
         char text[OP_ADDR_TEXT];
         if (fp_sdwan_active(s) && s->address) {
             ipv4_to_text(s->address, text);
