@@ -133,8 +133,10 @@ static void remove_stale_directories(const WCHAR *root) {
 static DWORD create_private_directory(fp_sdwan_windows *win) {
     WCHAR root[MAX_PATH], path[MAX_PATH];
     UINT length = GetSystemWindowsDirectoryW(root, MAX_PATH);
+#ifndef FP_ISOLATED_SITE_TEST
     if (length && length < MAX_PATH)
         remove_stale_directories(root);
+#endif
     uint32_t nonce[3];
     if (!length || length >= MAX_PATH)
         return ERROR_PATH_NOT_FOUND;
@@ -538,15 +540,30 @@ const char *fp_sdwan_start(fp_sdwan *state) {
     static const GUID adapter_id = {0x2e865e8a, 0xe84b, 0x4c4b,
                                     {0x8c, 0xe5, 0x2a, 0x0f, 0x78, 0xe9, 0xbf, 0x31}};
     int reused = 0;
+#ifdef FP_ISOLATED_SITE_TEST
+    /* Never request the production GUID, open an existing adapter or reuse its routes. */
+    WCHAR name[64];
+    swprintf(name, 64, L"FastPeerLab-%lu", (unsigned long)GetCurrentProcessId());
+    win->adapter = win->create_adapter(name, L"FastPeerLab", NULL);
+    error = win->adapter ? ERROR_SUCCESS : GetLastError();
+    if (!win->adapter && !error)
+        error = ERROR_GEN_FAILURE;
+#else
     error = acquire_wintun_adapter(win, &adapter_id, &reused);
+#endif
     if (error) {
         if (error == ERROR_ACCESS_DENIED)
             state->permanent_error = 1;
         return failure(state, "cannot create the Wintun adapter", error);
     }
     win->get_luid(win->adapter, &win->luid);
-    if (ConvertInterfaceLuidToGuid(&win->luid, &win->guid) != NO_ERROR)
+    if (ConvertInterfaceLuidToGuid(&win->luid, &win->guid) != NO_ERROR) {
+#ifdef FP_ISOLATED_SITE_TEST
+        return failure(state, "cannot identify lab adapter", ERROR_NOT_FOUND);
+#else
         win->guid = adapter_id;
+#endif
+    }
     if (reused)
         purge_reused_adapter_ip_state(win->luid, state->address);
     if (!win->session) {

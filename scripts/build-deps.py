@@ -35,6 +35,8 @@ parser.add_argument('--musl-root',default=os.environ.get('MUSL_CROSS_ROOT',str(P
     help='directory holding <triple>/bin/<triple>-gcc musl cross toolchains')
 parser.add_argument('--musl-toolchain',default='',
     help='explicit musl toolchain directory (any layout with bin/*-gcc)')
+parser.add_argument('--windows-curl-openssl', action='store_true',
+                    help='Use the existing OpenSSL build for Windows curl with PEM client identities')
 args=parser.parse_args()
 project=Path(__file__).resolve().parents[1]
 manifest=json.loads((project/'deps.lock.json').read_text())
@@ -45,6 +47,10 @@ build=work/'build'/args.target
 prefix=work/'prefix'/args.target
 stamp=prefix/'fastp2p-dependencies.json'
 fingerprint={'sources':manifest,'recipe_sha256':hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}
+if args.windows_curl_openssl:
+    if args.target != 'windows-x86_64':
+        parser.error('--windows-curl-openssl requires windows-x86_64')
+    fingerprint['curl_tls']='openssl'
 if stamp.exists() and json.loads(stamp.read_text())==fingerprint:
     print('Dependencies already built:',prefix)
     raise SystemExit(0)
@@ -231,9 +237,11 @@ curl += [f'-DCURL_DISABLE_{item}=ON' for item in (
     'KERBEROS_AUTH', 'LIBCURL_OPTION', 'MIME', 'MQTT', 'NEGOTIATE_AUTH',
     'NETRC', 'OPENSSL_AUTO_LOAD_CONFIG', 'POP3', 'PROGRESS_METER', 'RTSP',
     'SMTP', 'TELNET', 'TFTP')]
-if args.target=='windows-x86_64':
+if args.target=='windows-x86_64' and not args.windows_curl_openssl:
     curl+=['-DCURL_USE_SCHANNEL=ON','-DCURL_USE_OPENSSL=OFF']
 else:
+    if args.target=='windows-x86_64':
+        curl+=['-DCURL_USE_SCHANNEL=OFF']
     curl+=ssl+['-DCURL_USE_OPENSSL=ON']
     if args.target.startswith('macos-'): curl+=['-DCURL_USE_SECTRUST=ON']
     if args.target.startswith('android-'): curl+=['-DCURL_CA_PATH=/system/etc/security/cacerts']
