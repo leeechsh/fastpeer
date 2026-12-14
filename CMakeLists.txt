@@ -84,7 +84,8 @@ if(FASTP2P_BUILD_BENCHMARKS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_
   target_compile_options(bench-buffers PRIVATE -UNDEBUG)
 endif()
 set(FASTP2P_CORE_SOURCES
-  core/path/fp_path.c core/peer/fp_peer.c core/relay/fp_site.c core/relay/fp_site_auth.c
+  core/path/fp_path.c core/peer/fp_peer.c core/peer/fp_route_stats.c
+  core/relay/fp_site.c core/relay/fp_site_auth.c
   core/relay/fp_site_connection.c core/relay/fp_site_mesh.c core/relay/fp_node.c
   src/client.c src/tcp_nat.c src/stun.c src/tcp_level.c src/wire.c
   src/config.c src/socks.c src/secure.c src/update.c src/sdwan.c src/firewall.c)
@@ -238,6 +239,7 @@ if(BUILD_TESTING AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
 endif()
 if(BUILD_TESTING AND FASTP2P_BUILD_CLI AND NOT ANDROID)
   add_executable(test-site-mesh core/relay/tests/test_mesh.c)
+  target_compile_definitions(test-site-mesh PRIVATE FASTP2P_GITHUB_UPDATE)
   target_link_libraries(test-site-mesh PRIVATE fastp2p_cli_core fastp2p_bootstrap)
   if(WIN32)
     target_sources(test-site-mesh PRIVATE src/sdwan_windows.c "${FASTP2P_WINTUN_RESOURCE}")

@@ -15,7 +15,19 @@ import (
 	"time"
 )
 
+type TrafficBytes struct{ Tx, Rx uint64 }
+
+// Traffic is optional for older daemons and non-mesh peers. Link still
+// describes the native tunnel used by the manual latency probe.
+type Traffic struct {
+	Preferred, LastTx, Previous, Reason string
+	Switches, IdleMs                    uint64
+	FallbackMs, ReturnMs                *uint64
+	Site, Node, Direct, Relay           TrafficBytes
+}
+
 type Peer struct {
+	Traffic           *Traffic `json:"traffic,omitempty"`
 	Name, IP, Link    string
 	RTTUs             int64 `json:"rttUs,omitempty"`
 	Testing, TimedOut bool
@@ -106,6 +118,7 @@ func (c Client) stream(ctx context.Context, req Request, consume func(Status) bo
 		return errors.New("本机请求发送失败")
 	}
 	lines := bufio.NewScanner(conn)
+	lines.Buffer(nil, 1<<20) // Full mesh snapshots may exceed the default 64 KiB.
 	for lines.Scan() {
 		var msg struct {
 			OK     bool

@@ -75,7 +75,7 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) (bool, int
 		}
 		code := 0
 		for _, p := range results {
-			fmt.Fprintln(stdout, linkText(p))
+			fmt.Fprintln(stdout, tunnelText(p))
 			if p.RTTUs == 0 {
 				code = 1
 			}
@@ -246,5 +246,8 @@ func printStatus(w io.Writer, s control.Status) {
 	}
 	for _, p := range s.Peers {
 		fmt.Fprintln(w, "节点："+linkText(p))
+		if text := trafficDetails(p.Traffic); text != "" {
+			fmt.Fprintln(w, "  "+strings.ReplaceAll(text, "\n", "\n  "))
+		}
 	}
 }

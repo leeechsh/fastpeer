@@ -95,6 +95,21 @@ func TestFormActions(t *testing.T) {
 		return app.Exists("text:已登录网关") && app.Exists("text:断开连接") && app.Exists("id:ping-all") && app.Exists("id:ping-sample-peer") && app.Exists("text:sample-peer  ·  直连 · 4.25 ms")
 	})
 	app.WaitUntil(time.Second, func() bool { return app.Exists("text:操作已提交") })
+	// Same peer, same ready tunnel, new preferred and observed data path.
+	mu.Lock()
+	err = json.NewEncoder(subscriber).Encode(map[string]any{"ok": true, "status": control.Status{
+		State: "online", Wanted: true, Configured: true, CanPing: true, Peers: []control.Peer{
+			{Name: "sample-peer", Link: "direct", RTTUs: 4250, Traffic: &control.Traffic{Preferred: "site", LastTx: "node"}},
+		},
+	}})
+	mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	app.WaitUntil(time.Second, func() bool {
+		return app.Exists("text:sample-peer  ·  私有站点") && app.Exists("text:最近发送 · 节点中继") &&
+			!app.Exists("text:sample-peer  ·  直连 · 4.25 ms")
+	})
 	app.Press("id:toggle")
 	take("disconnect")
 

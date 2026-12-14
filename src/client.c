@@ -18357,6 +18357,7 @@ static void site_deliver(void *ctx, uint64_t remote, const uint8_t *packet, size
         fp_sdwan_clamp_tcp_mss(copy, len, FP_SDWAN_MTU - 40);
     ++state->rx_from_peer;
     ++state->rx_packets;
+    fp_route_received(&state->peers[owner].traffic, FP_ROUTE_SITE, len);
     fp_sdwan_write(state, copy, len);
 }
 
@@ -18452,6 +18453,44 @@ static void check_native_paths(fastp2p_client *c, uint64_t now) {
     }
 }
 
+static fp_route_kind native_kind(const tunnel *t) {
+    return t->node_grant ? FP_ROUTE_NODE : t->relay_wait ? FP_ROUTE_RELAY : FP_ROUTE_DIRECT;
+}
+
+/* Host destination preference. Subnet packets must still pass the site and
+ * node address guards in sdwan_send. Only successful queues count as TX. */
+typedef struct {
+    const tunnel *native;
+    int node;
+    fp_route_kind kind;
+} mesh_choice;
+
+static mesh_choice mesh_choose(const fastp2p_client *c, int owner, const app *a, uint64_t now) {
+    const tunnel *t = a->synced && a->tunnel_index >= 0 ? &c->tunnels[a->tunnel_index] : NULL;
+    mesh_choice pick = {t, -1, FP_ROUTE_NONE};
+    if (c->site_mesh) {
+        pick.node = node_selected(c, owner, t, now);
+        if (pick.node >= 0)
+            pick.kind = FP_ROUTE_NODE;
+        else if (site_preferred(c, owner, t, now))
+            pick.kind = FP_ROUTE_SITE;
+    }
+    if (!pick.kind && t && tunnel_ready(t))
+        pick.kind = native_kind(t);
+    return pick;
+}
+
+static void sdwan_queued(fp_sdwan *state, int owner, const tunnel *native,
+                         fp_route_kind kind, size_t length, uint64_t now) {
+    ++state->tx_packets;
+    if (state->central)
+        return;
+    int direct = native && !native->relay_wait && tunnel_ready(native);
+    fp_route_sent(&state->peers[owner].traffic, kind, length, now,
+                  direct && native->site_verified_until > now,
+                  direct && native->site_verified_until && native->site_verified_until <= now);
+}
+
 static void sdwan_send(fastp2p_client *c, int owner, uint8_t *frame_headroom, uint8_t *packet,
                        size_t length) {
     fp_sdwan *state = c->sdwan;
@@ -18465,10 +18504,11 @@ static void sdwan_send(fastp2p_client *c, int owner, uint8_t *frame_headroom, ui
         return;
     }
     app *a = &c->apps[state->peers[owner].app_index];
+    uint64_t now = mono();
+    mesh_choice choice = mesh_choose(c, owner, a, now);
     if (c->site_mesh) {
-        uint64_t now = mono();
-        const tunnel *native = a->synced && a->tunnel_index >= 0 ? &c->tunnels[a->tunnel_index] : NULL;
-        int ri = node_selected(c, owner, native, now);
+        const tunnel *native = choice.native;
+        int ri = choice.node;
         if (ri >= 0) {
             tunnel *r = &c->tunnels[ri];
             uint32_t src, dst;
@@ -18476,17 +18516,17 @@ static void sdwan_send(fastp2p_client *c, int owner, uint8_t *frame_headroom, ui
                 fp_site_mesh_source(c->site_mesh, state, owner, op_node_id(r->relay_peer), dst, src)) {
                 if (!tseal(c, r, TUN_SDWAN_IPV4, packet, length)) {
                     c->tunnel_dirty_tx = 1;
-                    ++state->tx_packets;
+                    sdwan_queued(state, owner, native, FP_ROUTE_NODE, length, now);
                 } else
                     ++state->drop_link;
                 return;
             }
         }
-        if (site_preferred(c, owner, native, now)) {
+        if (choice.kind == FP_ROUTE_SITE || (ri >= 0 && site_preferred(c, owner, native, now))) {
             int sent = fp_site_mesh_send(c->site_mesh, state, owner, packet, length, now);
             if (sent) {
                 if (sent > 0)
-                    ++state->tx_packets;
+                    sdwan_queued(state, owner, native, FP_ROUTE_SITE, length, now);
                 else
                     ++state->drop_link;
                 return;
@@ -18503,7 +18543,7 @@ static void sdwan_send(fastp2p_client *c, int owner, uint8_t *frame_headroom, ui
                 op_put16(frame_headroom + 2, TUN_SDWAN_IPV4);
                 if (!opq_write_datagram(t->quic, frame_headroom, length + 4u)) {
                     c->tunnel_dirty_tx = 1;
-                    ++state->tx_packets;
+                    sdwan_queued(state, owner, t, native_kind(t), length, now);
                     return;
                 }
             } else {
@@ -18513,7 +18553,7 @@ static void sdwan_send(fastp2p_client *c, int owner, uint8_t *frame_headroom, ui
                 memcpy(dgram + 4, packet, length);
                 if (!opq_write_datagram(t->quic, dgram, length + 4u)) {
                     c->tunnel_dirty_tx = 1;
-                    ++state->tx_packets;
+                    sdwan_queued(state, owner, t, native_kind(t), length, now);
                     return;
                 }
             }
@@ -18524,7 +18564,7 @@ static void sdwan_send(fastp2p_client *c, int owner, uint8_t *frame_headroom, ui
         }
         if (!tseal(c, t, TUN_SDWAN_IPV4, packet, length)) {
             c->tunnel_dirty_tx = 1;
-            ++state->tx_packets;
+            sdwan_queued(state, owner, t, native_kind(t), length, now);
         } else {
             ++state->drop_link;
         }
@@ -18574,6 +18614,8 @@ static void sdwan_receive(fastp2p_client *c, const tunnel *t, uint8_t *frame_hea
         ++state->rx_packets;
         if (fastp2p_env_enabled("FASTP2P_SDWAN_MSS_CLAMP", 1))
             fp_sdwan_clamp_tcp_mss(packet, length, FP_SDWAN_MTU - 40);
+        if (!state->central)
+            fp_route_received(&state->peers[incoming].traffic, native_kind(t), length);
         fp_sdwan_write(state, packet, length);
         return;
     }
@@ -31506,10 +31548,45 @@ static json_object *ui_peer(json_object *index, const char *name) {
     }
     return p;
 }
+/* Keep link for older clients and ping support. The preference is a read-only
+ * snapshot. Reading status cannot advance counters or create transitions. */
+static void ui_mesh_traffic(const fastp2p_client *c, unsigned i, json_object *p, uint64_t now) {
+    const fp_sdwan_peer *peer = &c->sdwan->peers[i];
+    const fp_route_stats *s = &peer->traffic;
+    int ai = peer->app_index;
+    fp_route_kind next = FP_ROUTE_NONE;
+    if (fp_sdwan_active(c->sdwan) && ai >= 0 && ai < NA && c->apps[ai].used)
+        next = mesh_choose(c, (int)i, &c->apps[ai], now).kind;
+    json_object *o = json_object_new_object();
+    json_object_object_add(p, "traffic", o);
+    json_object_object_add(o, "preferred", json_object_new_string(fp_route_name(next)));
+    for (int k = FP_ROUTE_SITE; k < FP_ROUTE_COUNT; ++k) {
+        if (!s->bytes[k].tx && !s->bytes[k].rx)
+            continue;
+        json_object *b = json_object_new_object();
+        json_object_object_add(o, fp_route_name(k), b);
+        json_object_object_add(b, "tx", json_object_new_uint64(s->bytes[k].tx));
+        json_object_object_add(b, "rx", json_object_new_uint64(s->bytes[k].rx));
+    }
+    if (!s->last)
+        return;
+    json_object_object_add(o, "lastTx", json_object_new_string(fp_route_name(s->last)));
+    json_object_object_add(o, "previous", json_object_new_string(fp_route_name(s->previous)));
+    json_object_object_add(o, "reason", json_object_new_string(s->reason));
+    json_object_object_add(o, "switches", json_object_new_uint64(s->switches));
+    if (now >= s->last_tx)
+        json_object_object_add(o, "idleMs", json_object_new_uint64((now - s->last_tx) / MS));
+    if (s->measuring && now >= s->fallback_at)
+        json_object_object_add(o, "fallbackMs", json_object_new_uint64((now - s->fallback_at) / MS));
+    if (s->returned)
+        json_object_object_add(o, "returnMs", json_object_new_uint64(s->return_ns / MS));
+}
+
 void fp_ui_add_network_status(const fastp2p_client *c, json_object *status) {
     json_object *index = json_object_new_object(), *out = json_object_new_array();
     if (c && c->sdwan) {
         const fp_sdwan *s = c->sdwan;
+        uint64_t now = mono();
         char text[OP_ADDR_TEXT];
         if (fp_sdwan_active(s) && s->address) {
             ipv4_to_text(s->address, text);
@@ -31517,6 +31594,8 @@ void fp_ui_add_network_status(const fastp2p_client *c, json_object *status) {
         }
         for (unsigned i = 0; i < s->peer_count; ++i) {
             json_object *p = ui_peer(index, s->peers[i].node);
+            if (p && !s->central)
+                ui_mesh_traffic(c, i, p, now);
             for (unsigned r = 0; p && r < s->route_count; ++r) {
                 if (s->routes[r].owner != (int)i || s->routes[r].bits != 32)
                     continue;

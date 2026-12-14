@@ -191,7 +191,7 @@ func stateText(s control.Status, v service.State) string {
 func localIPText(s control.Status) string {
 	return "本机组网 IP：" + s.LocalIP
 }
-func linkText(p control.Peer) string {
+func tunnelText(p control.Peer) string {
 	v := map[string]string{"direct": "直连", "relay": "中继", "pending": "建链中", "none": "未建链"}[p.Link]
 	if p.Link == "direct" {
 		switch {
@@ -304,10 +304,21 @@ func screen(cx *core.Scope, m *model) core.Node {
 		core.Each(func() []control.Peer { return m.state.Get().Peers }, func(p control.Peer) string { return p.Name },
 			func(_ *core.Scope, peer func() control.Peer, _ func() int) core.Node {
 				label := func() string { return linkText(peer()) }
-				return core.View{Class: "flex-row gap-2", Children: []core.Node{
-					core.Text{ContentFunc: label},
-					core.Show{When: func() bool { return m.state.Get().CanPing && peer().Link == "direct" }, Then: func(*core.Scope) core.Node {
-						return button("ping-"+peer().Name, func() string { return "测延迟" }, func() { m.ping(peer().Name) })
+				details := func() string { return trafficDetails(peer().Traffic) }
+				return core.View{Class: "gap-1", Children: []core.Node{
+					core.View{Class: "flex-row gap-2", Children: []core.Node{
+						core.Text{ContentFunc: label},
+						core.Show{When: func() bool { return m.state.Get().CanPing && peer().Link == "direct" }, Then: func(*core.Scope) core.Node {
+							return button("ping-"+peer().Name, func() string {
+								if t := peer().Traffic; t != nil && t.Preferred != "direct" {
+									return "测直连延迟"
+								}
+								return "测延迟"
+							}, func() { m.ping(peer().Name) })
+						}},
+					}},
+					core.Show{When: func() bool { return details() != "" }, Then: func(*core.Scope) core.Node {
+						return core.Text{ContentFunc: details, Class: "text-sm"}
 					}},
 				}}
 			}),

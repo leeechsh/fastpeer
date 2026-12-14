@@ -135,6 +135,7 @@ static void reject_invalid_sources(int sender) {
     pkt[19] = sender ? 2 : 1;
     uint64_t remote = op_node_id(mesh.peers[0].node);
     uint64_t drops = mesh.drop_route, received = mesh.rx_packets;
+    uint64_t rx = mesh.peers[0].traffic.bytes[FP_ROUTE_SITE].rx;
     site_deliver(lab, remote ^ 1, pkt, sizeof(pkt));
     pkt[15] = 99;
     site_deliver(lab, remote, pkt, sizeof(pkt));
@@ -142,6 +143,7 @@ static void reject_invalid_sources(int sender) {
     pkt[19] = 99;
     site_deliver(lab, remote, pkt, sizeof(pkt));
     REQUIRE(mesh.drop_route == drops + 3 && mesh.rx_packets == received);
+    REQUIRE(mesh.peers[0].traffic.bytes[FP_ROUTE_SITE].rx == rx);
 }
 
 #ifndef _WIN32
@@ -155,6 +157,77 @@ static void transfer(int from, int to, uint16_t expected) {
     REQUIRE(main_type == 4 && sub == expected);
     tunnel_message(lab, to, sub, body, length);
     free(body);
+}
+
+static void check_traffic(const char *preferred, const char *last, int switches) {
+    json_object *status = json_object_new_object();
+    fp_ui_add_network_status(lab, status);
+    json_object *p = json_object_array_get_idx(json_object_object_get(status, "peers"), 0);
+    json_object *info = json_object_object_get(p, "traffic");
+    REQUIRE(info && !strcmp(op_string(info, "preferred"), preferred));
+    REQUIRE(!strcmp(op_string(info, "lastTx"), last));
+    REQUIRE(op_integer(info, "switches") == switches);
+    if (switches == 5) {
+        REQUIRE(json_object_object_get(info, "returnMs"));
+        REQUIRE(!json_object_object_get(info, "fallbackMs"));
+    }
+    if (switches == 3 || switches == 4) {
+        REQUIRE(json_object_object_get(info, "fallbackMs"));
+        REQUIRE(!json_object_object_get(info, "returnMs"));
+    }
+    json_object_put(status);
+}
+
+/* Send through real queue/crypto branches, expiring only fixture proofs.
+ * A ready direct tunnel must not hide an active fallback. */
+static void check_egress(tunnel *d, tunnel *r) {
+    fp_route_stats *s = &mesh.peers[0].traffic;
+    uint8_t pkt[20] = {0x45,0,0,20,0,0,0,0,64,17,0,0,10,239,198,1,10,239,198,2};
+    if (!strcmp(lab->node, "client-b")) {
+        pkt[15] = 2;
+        pkt[19] = 1;
+    }
+    uint64_t saved = d->site_verified_until, saved_node = r->site_verified_until;
+    uint64_t now = mono();
+    d->site_verified_until = 0;
+    r->site_verified_until = now + NS;
+    check_traffic("node", "site", 0);
+    sdwan_send(lab, 0, NULL, pkt, sizeof(pkt));
+    check_traffic("node", "node", 1);
+    d->site_verified_until = now + NS;
+    check_traffic("direct", "node", 1);
+    sdwan_send(lab, 0, NULL, pkt, sizeof(pkt));
+    d->site_verified_until = now;
+    check_traffic("node", "direct", 2);
+    sdwan_send(lab, 0, NULL, pkt, sizeof(pkt));
+    REQUIRE(s->measuring && !strcmp(s->reason, "direct_expired"));
+    r->site_verified_until = now;
+    check_traffic("site", "node", 3);
+    uint64_t before = s->bytes[FP_ROUTE_SITE].tx;
+    sdwan_send(lab, 0, NULL, pkt, sizeof(pkt));
+    check_traffic("site", "site", 4);
+    REQUIRE(s->bytes[FP_ROUTE_SITE].tx == before + sizeof(pkt));
+    d->site_verified_until = now + NS;
+    sdwan_send(lab, 0, NULL, pkt, sizeof(pkt));
+    check_traffic("direct", "direct", 5);
+    REQUIRE(s->returned && !s->measuring && s->bytes[FP_ROUTE_NODE].tx == 40);
+    REQUIRE(s->bytes[FP_ROUTE_DIRECT].tx == 40 && !strcmp(s->reason, "direct_verified"));
+    /* A validated packet arriving on standby must not select that path.
+     * Check delivery through the simulated TUN as well as the counters. */
+    uint8_t reply[FP_SDWAN_MTU];
+    uint8_t swap = pkt[15];
+    pkt[15] = pkt[19];
+    pkt[19] = swap;
+    sdwan_receive(lab, r, NULL, pkt, sizeof(pkt));
+    REQUIRE(get_ip(reply) == (int)sizeof(pkt) && !memcmp(reply, pkt, sizeof(pkt)));
+    REQUIRE(s->bytes[FP_ROUTE_NODE].rx == sizeof(pkt));
+    copy_string(d->peer, sizeof(d->peer), mesh.peers[0].node);
+    sdwan_receive(lab, d, NULL, pkt, sizeof(pkt));
+    REQUIRE(get_ip(reply) == (int)sizeof(pkt) && !memcmp(reply, pkt, sizeof(pkt)));
+    REQUIRE(s->bytes[FP_ROUTE_DIRECT].rx == sizeof(pkt));
+    check_traffic("direct", "direct", 5);
+    d->site_verified_until = saved;
+    r->site_verified_until = saved_node;
 }
 
 /* Keep D bound to the app while R independently gains and loses proof.
@@ -175,6 +248,7 @@ static void check_parallel_paths(tunnel *direct, tunnel *node, uint64_t expiry) 
     REQUIRE(node_selected(lab, 0, NULL, expiry) == 1);
     REQUIRE(node_selected(lab, 0, direct, node->site_verified_until) == -1);
     REQUIRE(site_preferred(lab, 0, direct, node->site_verified_until));
+    check_egress(direct, node);
     node->node_until = expiry;
     REQUIRE(node_selected(lab, 0, direct, expiry) == -1);
     node->node_until = expiry + NS;
@@ -442,6 +516,8 @@ int main(int argc,char **argv) {
 #ifdef _WIN32
     closesocket(sock);
 #else
+    REQUIRE(mesh.peers[0].traffic.bytes[FP_ROUTE_SITE].tx >= 8 * FP_SDWAN_MTU);
+    REQUIRE(mesh.peers[0].traffic.bytes[FP_ROUTE_SITE].rx >= 8 * FP_SDWAN_MTU);
     check_selection(1);
     check_selection(0);
     check_revocation(argv[3]);
