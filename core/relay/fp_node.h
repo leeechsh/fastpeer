@@ -4,7 +4,19 @@
 #include <stdint.h>
 #include <stddef.h>
 
-enum { FP_NODE_LIMIT = 4, FP_NODE_CAPACITY = 8, FP_NODE_QUICK_TRIES = 6, FP_NODE_RETRIES = 7 };
+enum { FP_NODE_DEFAULT = 4, FP_NODE_CAPACITY = 64, FP_NODE_BATCH = 4, FP_NODE_QUICK_TRIES = 6, FP_NODE_RETRIES = 7 };
+/* One bounded sweep. Only a request actually emitted consumes the batch.
+ * The cursor survives early exits and handles membership changes. */
+static inline bool fp_node_next(unsigned *cursor, unsigned peers, unsigned *remaining,
+                                unsigned sent, unsigned *index) {
+    if (!peers || !*remaining || sent >= FP_NODE_BATCH)
+        return false;
+    *index = *cursor % peers;
+    *cursor = (*index + 1) % peers;
+    --*remaining;
+    return true;
+}
+
 typedef struct {
     uint64_t session, endpoints[2], expires;
     uint8_t tickets[2][16];

@@ -3,6 +3,25 @@
 #include "wire.h"
 #include <assert.h>
 int main(void) {
+    unsigned cursor = 0, visits[32] = {0};
+    for (unsigned turn = 0; turn < 8; ++turn) {
+        unsigned left = 32, sent = 0, i;
+        while (fp_node_next(&cursor, 32, &left, sent, &i)) {
+            ++visits[i];
+            ++sent;
+        }
+        assert(sent == 4);
+    }
+    for (unsigned i = 0; i < 32; ++i)
+        assert(visits[i] == 1);
+    cursor = 31;
+    unsigned left = 7, sent = 0, index;
+    while (fp_node_next(&cursor, 7, &left, sent, &index)) {
+        assert(index < 7);
+        if (index >= 5)
+            ++sent;
+    }
+    assert(!left && sent == 2 && !fp_node_next(&cursor, 0, &left, 0, &index));
     fp_node_trace trace = {0};
     assert(!fp_node_record_at(&trace, 0));
     for (unsigned i = 0; i <= FP_NODE_HISTORY; ++i)

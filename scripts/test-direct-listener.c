@@ -772,7 +772,41 @@ static void test_node_mux(opq *quic) {
     free(c);
 }
 
+/* Every half-open JOIN consumes capacity. A renewing pair can still
+ * complete after a shrink; unrelated new sessions must wait. */
+static void test_provider_capacity(void) {
+    fastp2p_client *c = calloc(1, sizeof(*c));
+    assert(c);
+    c->node_serve = true;
+    c->node_capacity = FP_NODE_CAPACITY;
+    for (int i = 0; i < FP_NODE_CAPACITY; ++i) {
+        uint8_t permit[56] = {0}, join[32] = {0};
+        op_put64(permit, 100 + i);
+        op_put64(permit + 8, 8);
+        op_put64(permit + 16, 9 + i);
+        permit[24] = 1;
+        permit[40] = 2;
+        assert(fp_node_allow(&c->node_permits, permit, sizeof(permit), mono()));
+        op_put64(join, 100 + i);
+        op_put64(join + 8, 9 + i);
+        join[16] = 1;
+        tunnel *t = &c->tunnels[i];
+        tunnel_reset_empty(t);
+        t->state = T_ACTIVE;
+        t->peer_id = 8;
+        relay_receive(c, i, join, sizeof(join));
+        assert(t->relay_link == i && count_active_relays(c) == (unsigned)i + 1);
+    }
+    c->node_capacity = 1;
+    assert(count_active_relays(c) == FP_NODE_CAPACITY);
+    for (int i = 0; i < FP_NODE_CAPACITY; ++i)
+        close_tunnel(c, i, NULL);
+    assert(!count_active_relays(c));
+    free(c);
+}
+
 int main(void) {
+    test_provider_capacity();
     test_udp_verification();
     test_egress();
     test_mixed_tcp_mapping();

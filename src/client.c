@@ -39,13 +39,14 @@
 #include <curl/curl.h>
 #include <openssl/rand.h>
 
-#define NT 32
+/* Each provider pair keeps two logical legs, even on shared QUIC.
+ * Leave space for direct peers and the local endpoint's warm paths. */
+#define NT (2 * FP_SDWAN_MAX_PEERS + 2 * FP_NODE_CAPACITY)
 #define NA 64
 #define NO 256
 #define NP 16
 #define NPK 32
-#define NRL 32
-#define RELAY_SESSION_LIMIT FP_NODE_LIMIT
+#define NRL FP_NODE_CAPACITY
 #define SYM_WINDOW_MAX 50
 #define TCP_PREDICT_PORTS 8
 #define NS UINT64_C(1000000000)
@@ -767,7 +768,7 @@ typedef struct {
 } pending_key;
 typedef struct {
     int used;
-    uint64_t session, peer_a, want_a, deadline;
+    uint64_t session, peer_a, want_a, deadline, business_bytes;
     int ta, tb;
 } relay_link;
 #define SDWAN_LAN_PROBE_SLOTS 16
@@ -985,10 +986,12 @@ struct fastp2p_client {
     uint8_t enroll_proof[FP_CLAIM_SIZE];
     uint64_t enroll_next, relay_provider, site_revision, site_expiry;
     fp_node_table node_permits;
-    fp_node_dial node_dials[FP_NODE_LIMIT];
+    unsigned node_cursor, node_capacity;
+    bool capacity_policy;
+    fp_node_dial node_dials[FP_SDWAN_MAX_PEERS];
     fp_node_trace node_trace;
     uint64_t dedicated_grant, dedicated_until;
-    struct { uint64_t grant, until, failed; unsigned level; } mux_backoff[FP_NODE_LIMIT];
+    struct { uint64_t grant, until, failed; unsigned level; } mux_backoff[FP_SDWAN_MAX_PEERS];
     uint64_t node_forwarded_packets, node_forwarded_bytes, node_forwarded_probes;
     struct { uint64_t grant, next; unsigned tries; } node_ask[FP_SDWAN_MAX_PEERS];
     uint64_t node_next, node_request[FP_SDWAN_MAX_PEERS], node_held[FP_SDWAN_MAX_PEERS];
@@ -17140,7 +17143,7 @@ static bool node_authorized(const fastp2p_client *c, const tunnel *t, uint64_t n
 }
 
 static fp_node_dial *node_dial(fastp2p_client *c, uint64_t grant) {
-    for (unsigned i = 0; i < FP_NODE_LIMIT; ++i)
+    for (unsigned i = 0; i < FP_SDWAN_MAX_PEERS; ++i)
         if (c->node_dials[i].grant == grant)
             return &c->node_dials[i];
     return NULL;
@@ -17228,7 +17231,7 @@ static int node_shared_slot(const fastp2p_client *c, uint64_t grant, const char 
     uint64_t id = op_node_id(provider), failed = 0;
     if (c->relay_provider && id != c->relay_provider)
         return -1;
-    for (unsigned i = 0; i < FP_NODE_LIMIT; ++i) {
+    for (unsigned i = 0; i < FP_SDWAN_MAX_PEERS; ++i) {
         if (c->mux_backoff[i].grant != grant)
             continue;
         if (now < c->mux_backoff[i].until)
@@ -17436,7 +17439,7 @@ static void mux_move_receive(fastp2p_client *c, int slot, uint64_t session, uint
 static void mux_retry(fastp2p_client *c, int ti, uint64_t now, const char *why) {
     tunnel *t = &c->tunnels[ti];
     unsigned k = 0;
-    for (unsigned i = 0; i < FP_NODE_LIMIT; ++i) {
+    for (unsigned i = 0; i < FP_SDWAN_MAX_PEERS; ++i) {
         if (c->mux_backoff[i].grant == t->node_grant) {
             k = i;
             break;
@@ -17475,7 +17478,7 @@ static void node_transport(fastp2p_client *c, int ti, uint64_t now) {
      * attempt immediately, while still watching the original carrier. */
     if (leg->mux.waiting > now && fastp2p_env_enabled("FASTPEER_NODE_MUX", 1)) {
         bool cooling = false;
-        for (unsigned i = 0; i < FP_NODE_LIMIT; ++i)
+        for (unsigned i = 0; i < FP_SDWAN_MAX_PEERS; ++i)
             if (c->mux_backoff[i].grant == leg->node_grant && now < c->mux_backoff[i].until)
                 cooling = true;
         if (!cooling)
@@ -17587,8 +17590,27 @@ static bool mux_join_due(const tunnel *t, uint64_t now) {
            now >= t->active_since + at_ms[n] * MS && now < t->active_since + 2 * NS;
 }
 
+/* 5/18 is telemetry only. No tickets, keys or data frames. The hub
+ * correlates each session with its own current lease, never grants on it. */
+static void node_report(fastp2p_client *c, uint64_t now) {
+    uint8_t data[NRL * 17];
+    size_t used = 0;
+    for (int i = 0; i < NRL; ++i) {
+        const relay_link *r = &c->relays[i];
+        if (!r->used || !fp_node_live(&c->node_permits, r->session, now))
+            continue;
+        op_put64(data + used, r->session);
+        op_put64(data + used + 8, r->business_bytes);
+        data[used + 16] = (r->ta >= 0 && r->tb >= 0 ? 1 : 0) |
+                          (r->ta >= 0 && c->tunnels[r->ta].mux.carrier ? 2 : 0) |
+                          (r->tb >= 0 && c->tunnels[r->tb].mux.carrier ? 4 : 0);
+        used += 17;
+    }
+    ws_frame(c, 5, 18, data, used);
+}
+
 static void node_tick(fastp2p_client *c, uint64_t now) {
-    for (unsigned i = 0; i < FP_NODE_LIMIT; ++i)
+    for (unsigned i = 0; i < FP_SDWAN_MAX_PEERS; ++i)
         node_redial(c, &c->node_dials[i], now);
     for (int i = 0; i < NT; ++i) {
         tunnel *t = &c->tunnels[i];
@@ -17637,24 +17659,24 @@ static void node_tick(fastp2p_client *c, uint64_t now) {
     if (!c->login_ok || !c->ws_connected || c->stopping || c->relay_gap_until || now < c->node_next)
         return;
     c->node_next = now + 3 * NS;
-    if (c->node_serve)
+    if (c->node_serve) {
         ws_frame(c, 5, 4, NULL, 0);
+        if (c->capacity_policy)
+            node_report(c, now);
+    }
     if (!c->node_use || c->relay_provider == c->node_id ||
         (!c->relay_provider && (c->auto_site || c->node_serve)))
         return;
     fp_sdwan *s = c->sdwan;
     if (!fp_sdwan_active(s))
         return;
-    if (!c->node_sync)
-        memset(c->node_request, 0, sizeof(c->node_request));
-    unsigned count = 0;
-    for (unsigned i = 0; i < s->peer_count && count < FP_NODE_LIMIT; ++i) {
+    unsigned count = 0, remaining = s->peer_count, i;
+    while (fp_node_next(&c->node_cursor, s->peer_count, &remaining, count, &i)) {
         uint64_t grant = fp_site_mesh_grant(c->site_mesh, s, (int)i, now);
         if (!grant || s->peers[i].app_index < 0 || op_node_id(s->peers[i].node) == c->relay_provider)
             continue;
         int ti = node_index(c, grant);
         fp_node_dial *d = node_dial(c, grant);
-        ++count;
         uint64_t held = ti >= 0 ? c->tunnels[ti].session : d ? d->session : 0;
         if (!node_due(c, i, grant, held, now))
             continue;
@@ -17668,7 +17690,10 @@ static void node_tick(fastp2p_client *c, uint64_t now) {
         c->node_request[i] = random_id();
         op_put64(ask + 24, c->node_request[i]);
         ws_frame(c, 5, 4, ask, sizeof(ask));
+        ++count;
     }
+    if (remaining && c->node_next > now + 60 * MS)
+        c->node_next = now + 60 * MS;
 }
 
 static int site_preferred(const fastp2p_client *c, int owner, const tunnel *t, uint64_t now) {
@@ -18262,7 +18287,8 @@ static void install_sites(fastp2p_client *c, const uint8_t *b, size_t len) {
 }
 
 static void apply_relay_policy(fastp2p_client *c, const uint8_t *b, size_t len) {
-    if (len != 26 || !op_u64(b) || (!c->relay_snapshot_due && op_u64(b) <= c->relay_revision) ||
+    if ((len != 26 && len != 27) || (len == 27 && (!b[26] || b[26] > FP_NODE_CAPACITY)) ||
+        !op_u64(b) || (!c->relay_snapshot_due && op_u64(b) <= c->relay_revision) ||
         b[8] > 7 || b[25] > 7 || ((b[8] & POLICY_NODE) && !(b[8] & POLICY_SITE)))
         return;
     if (c->relay_snapshot_due && (op_u64(b) != c->relay_revision || op_u64(b + 9) != c->relay_provider))
@@ -18279,6 +18305,8 @@ static void apply_relay_policy(fastp2p_client *c, const uint8_t *b, size_t len) 
         mask &= ~(POLICY_SITE | POLICY_NODE);
     if (!c->site && !enrollment_enabled(c))
         mask &= ~(POLICY_SITE | POLICY_NODE);
+    c->capacity_policy = len == 27;
+    c->node_capacity = c->capacity_policy ? b[26] : FP_NODE_DEFAULT;
     c->relay_revision = op_u64(b);
     c->relay_provider = op_u64(b + 9);
     c->relay_mask = mask;
@@ -18310,7 +18338,7 @@ static void apply_relay_policy(fastp2p_client *c, const uint8_t *b, size_t len) 
             (t->node_pair && !fp_node_live(&c->node_permits, t->node_pair, c->last_rx)))
             close_tunnel(c, i, NULL);
     }
-    for (unsigned i = 0; i < FP_NODE_LIMIT; ++i) {
+    for (unsigned i = 0; i < FP_SDWAN_MAX_PEERS; ++i) {
         fp_node_dial *d = &c->node_dials[i];
         if (!c->node_use || (d->grant && (lost & (POLICY_SITE | POLICY_NODE)) &&
                              op_node_id(d->remote) == changed))
@@ -18319,10 +18347,11 @@ static void apply_relay_policy(fastp2p_client *c, const uint8_t *b, size_t len) 
     c->node_next = c->sdwan_report_at = 0;
     memset(c->node_request, 0, sizeof(c->node_request));
     memset(c->node_ask, 0, sizeof(c->node_ask));
-    uint8_t ack[9];
+    uint8_t ack[10];
     op_put64(ack, c->relay_revision);
     ack[8] = mask;
-    ws_frame(c, 5, 12, ack, sizeof(ack));
+    ack[9] = (uint8_t)c->node_capacity;
+    ws_frame(c, 5, 12, ack, c->capacity_policy ? 10 : 9);
 }
 
 static void control_message(fastp2p_client *c, uint16_t main, uint16_t sub, const uint8_t *data,
@@ -19761,7 +19790,8 @@ static void relay_receive(fastp2p_client *c, int ti, const uint8_t *data, size_t
         for (int i = 0; i < NRL; ++i)
             if (c->relays[i].used)
                 ++active;
-        if (active >= RELAY_SESSION_LIMIT) {
+        unsigned limit = c->node_serve && c->node_capacity ? c->node_capacity : FP_NODE_DEFAULT;
+        if ((unsigned)active >= limit) {
             emit(c, FASTP2P_EVENT_ERROR, t->id, FASTP2P_ELIMIT, "relay busy");
             close_tunnel(c, ti, "relay busy");
             return;
@@ -20016,6 +20046,7 @@ static void tunnel_message(fastp2p_client *c, int ti, uint16_t sub, const uint8_
             if (t->node_pair && sub == TUN_SDWAN_IPV4 && len > 8 + FP_TAG) {
                 ++c->node_forwarded_packets;
                 c->node_forwarded_bytes += len - 8 - FP_TAG;
+                r->business_bytes += len - 8 - FP_TAG;
             } else if (t->node_pair && (sub == TUN_PATH_CHECK || sub == TUN_PATH_REPLY))
                 ++c->node_forwarded_probes;
         }
@@ -27533,6 +27564,8 @@ static void close_gateway(fastp2p_client *c) {
         fp_site_mesh_gap(c->site_mesh);
     } else {
         c->relay_revision = c->relay_mask = c->relay_gap_until = 0;
+        c->capacity_policy = false;
+        c->node_capacity = FP_NODE_DEFAULT;
         c->refresh_ticket = c->relay_resume = false;
         relay_roles(c);
         c->relay_provider = 0;
@@ -27735,7 +27768,7 @@ static void connect_gateway(fastp2p_client *c) {
     }
     if (!c->validate_only) {
         size_t used = strlen(c->path);
-        snprintf(c->path + used, sizeof(c->path) - used, "&relayPolicy=1");
+        snprintf(c->path + used, sizeof(c->path) - used, "&relayPolicy=1&nodeCapacity=1");
     }
     if (enrollment_enabled(c)) {
         size_t used = strlen(c->path);
@@ -33051,6 +33084,7 @@ static void ui_node_provider(const fastp2p_client *c, json_object *status, uint6
     json_object_object_add(status, "nodeProvider", o);
     json_object_object_add(o, "waiting", json_object_new_int(waiting));
     json_object_object_add(o, "paired", json_object_new_int(paired));
+    op_ju(o, "capacity", c->node_capacity ? c->node_capacity : FP_NODE_DEFAULT);
     unsigned shared = 0;
     for (int i = 0; i < NT; ++i) {
         const tunnel *t = &c->tunnels[i];
