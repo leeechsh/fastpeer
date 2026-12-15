@@ -6,6 +6,7 @@
 #include <stddef.h>
 #include "platform.h"
 #include "../core/peer/fp_route_stats.h"
+#include "../core/relay/fp_node.h"
 
 #define FP_SDWAN_MTU 1280
 #define FP_SDWAN_LOCAL (-1)
@@ -43,6 +44,7 @@ typedef struct {
     unsigned char reprobe_requested;
     uint64_t lookup_at;
     fp_route_stats traffic;
+    fp_node_demand demand;
 } fp_sdwan_peer;
 
 typedef struct {

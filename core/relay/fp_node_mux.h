@@ -38,7 +38,7 @@ static inline bool fp_mux_length(uint16_t kind, size_t n, size_t mtu, size_t ove
     case 10: return n == 32;
     case 11: return n == 8;
     case 13: return n >= overhead + 20 && n <= overhead + mtu;
-    case 16: case 17: return n == overhead + mtu;
+    case 16: case 17: return n == overhead + mtu || n == overhead + 32;
     default: return false;
     }
 }

@@ -119,7 +119,7 @@ func trafficDetails(t *control.Traffic) string {
 		}
 	}
 	if label := map[string]string{
-		"waiting": "等待节点隧道", "invalid": "不可用", "connecting": "建链中", "pairing": "等待配对",
+		"idle": "空闲，按需配对", "waiting": "等待节点隧道", "invalid": "不可用", "connecting": "建链中", "pairing": "等待配对",
 		"verifying": "等待双向验证", "preferred": "当前首选", "standby": "已验证待命",
 	}[t.NodeState]; label != "" {
 		rows = append(rows, "节点中继 · "+label)

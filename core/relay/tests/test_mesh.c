@@ -202,6 +202,14 @@ static void check_provider(void) {
     REQUIRE(info && !op_integer(info, "waiting") && op_integer(info, "paired") == 1);
     REQUIRE(op_integer(info, "packets") == 2 && op_integer(info, "probes") == 2);
     REQUIRE(op_integer(info, "bytes") == FP_SDWAN_MTU + 20);
+    REQUIRE(c->node_probe_bytes == 2 * sizeof(data));
+    c->tunnels[1].node_pair = 7;
+    tunnel_message(c, 0, TUN_PATH_CHECK, data, 32 + 8 + FP_TAG);
+    tunnel_message(c, 1, TUN_PATH_REPLY, data, 32 + 8 + FP_TAG);
+    tunnel_message(c, 1, TUN_PATH_REPLY, data, 33 + 8 + FP_TAG);
+    REQUIRE(c->node_forwarded_probes == 4 && c->node_compact_probes == 2);
+    REQUIRE(c->node_probe_bytes == 2 * (sizeof(data) + 32 + 8 + FP_TAG));
+    REQUIRE(c->node_forwarded_bytes == FP_SDWAN_MTU + 20);
     json_object_put(status);
     op_buffer_clear(&c->tunnels[0].tx);
     op_buffer_clear(&c->tunnels[1].tx);

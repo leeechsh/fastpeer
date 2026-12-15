@@ -5,6 +5,30 @@
 #include <stddef.h>
 
 enum { FP_NODE_DEFAULT = 4, FP_NODE_CAPACITY = 64, FP_NODE_BATCH = 4, FP_NODE_QUICK_TRIES = 6, FP_NODE_RETRIES = 7 };
+/* Demand is a scheduling hint, never a credential. Only locally routed
+ * data or authenticated ingress can extend this monotonic deadline. */
+#define FP_NODE_WARM_NS UINT64_C(45000000000)
+#define FP_NODE_COLD_NS UINT64_C(3000000000)
+typedef struct {
+    uint64_t warm_until, missing_since;
+} fp_node_demand;
+
+static inline bool fp_node_touch(fp_node_demand *d, uint64_t now) {
+    bool wake = now >= d->warm_until;
+    d->warm_until = now + FP_NODE_WARM_NS;
+    return wake;
+}
+
+/* Never retire the only path. Give the site and direct proof a short
+ * head start on cold login. A packet bypasses that grace immediately. */
+static inline bool fp_node_needed(fp_node_demand *d, uint64_t now, bool alternative, bool held) {
+    if (alternative)
+        d->missing_since = 0;
+    else if (!d->missing_since)
+        d->missing_since = now;
+    return now < d->warm_until || (!alternative && (held || now >= d->missing_since + FP_NODE_COLD_NS));
+}
+
 /* One bounded sweep. Only a request actually emitted consumes the batch.
  * The cursor survives early exits and handles membership changes. */
 static inline bool fp_node_next(unsigned *cursor, unsigned peers, unsigned *remaining,

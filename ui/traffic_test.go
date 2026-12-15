@@ -64,6 +64,12 @@ func TestNodeStandbyAndForwarding(t *testing.T) {
 	}
 }
 
+func TestIdleNode(t *testing.T) {
+	if !strings.Contains(trafficDetails(&control.Traffic{Preferred: "direct", NodeState: "idle"}), "空闲，按需配对") {
+		t.Fatal("an idle candidate is not a failed connection")
+	}
+}
+
 func TestTrayRelayPhases(t *testing.T) {
 	for _, tc := range []struct{ route, link, site, node, want string }{
 		{"none", "none", "enrolling", "", "中继身份登记中"},

@@ -3,6 +3,18 @@
 #include "wire.h"
 #include <assert.h>
 int main(void) {
+    fp_node_demand d = {0};
+    assert(!fp_node_needed(&d, 1, true, false));
+    assert(!fp_node_needed(&d, 2, false, false));
+    assert(fp_node_needed(&d, 2 + FP_NODE_COLD_NS, false, false));
+    assert(!fp_node_needed(&d, 3 + FP_NODE_COLD_NS, true, false));
+    uint64_t now = 4 + FP_NODE_COLD_NS;
+    assert(fp_node_touch(&d, now));
+    assert(!fp_node_touch(&d, now + 1));
+    assert(fp_node_needed(&d, now + FP_NODE_WARM_NS, true, true));
+    assert(fp_node_needed(&d, now + FP_NODE_WARM_NS + 1, false, true));
+    assert(!fp_node_needed(&d, now + FP_NODE_WARM_NS + 1, true, true));
+    assert(fp_node_touch(&d, now + FP_NODE_WARM_NS + 2));
     unsigned cursor = 0, visits[32] = {0};
     for (unsigned turn = 0; turn < 8; ++turn) {
         unsigned left = 32, sent = 0, i;
