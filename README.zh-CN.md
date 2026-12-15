@@ -1,72 +1,136 @@
 # FastPeer
 
-[English](README.md) · **简体中文** · [下载最新正式版](https://github.com/leeechsh/fastpeer/releases/latest)
+[English](README.md) · **简体中文** · [下载正式版](https://github.com/leeechsh/fastpeer/releases/latest) · [管理设备](https://fastpeer.cslee.cc/)
 
-FastPeer 把不同网络中的电脑和服务器连成一个虚拟 IPv4 网络。两台设备即使都位于 NAT 后，也可以尝试建立直连，再通过组网 IP 使用 SSH、远程桌面或其他服务。只需要访问个别端口时，也可以配置 TCP/UDP 端口转发或 SOCKS5 代理。
+FastPeer 将不同网络中的电脑和服务器接入同一个虚拟 IPv4 网络。给服务器分配一个组网 IP 后，笔记本就可以用这个地址连接 SSH、远程桌面或文件共享。即使两台设备都在 NAT 后，也可以尝试直连。
 
-默认网关是 `fastpeer.cslee.cc:27183`。网关负责设备登录、分配组网配置并交换打洞信令。客户端通过 UDP/QUIC 或 TCP 尝试直连。启用[中继策略](docs/node-relay.zh-CN.md)的 Mesh 组网可先用私有站点传输对端组网流量。授权节点中继就绪后优先使用节点，直连验证成功后优先直连。路径失效时客户端会选择仍可用的路径。未获授权的设备继续尝试直连。
+**优先直连，困难网络可用中继。** 在启用中继的 Mesh 中，双方可以先用已验证的中继传输数据，同时继续打洞。直连通过双向验证后，客户端自动切回直连。
 
 ## 安装
 
-向网关管理员领取 **16 位接入 Token**。安装脚本会询问 Token，也可以留空，稍后在「连接设置」填写。统一安装入口跟随 GitHub 最新正式版；脚本根据系统和处理器选择整包，优先从镜像下载，失败时回退 GitHub，并核对 SHA-256。
+向管理员领取 16 位接入 Token。安装时按提示输入，或留空后在「连接设置」填写。默认控制网关为 `fastpeer.cslee.cc:27183`。
 
-| 平台 | 正式版支持 | 安装后如何打开 |
+| 平台 | 支持的架构 | 打开方式 |
 | --- | --- | --- |
-| macOS 13 及以上 | Apple Silicon、Intel | 打开「应用程序」中的 FastPeer，点击菜单栏图标 |
+| macOS 13 及以上 | Apple Silicon、Intel | 在「应用程序」打开 FastPeer，点击菜单栏图标 |
 | Windows | x86_64 | 从「开始」菜单打开 FastPeer，点击通知区域图标 |
 | Linux | x86_64、aarch64 | 运行 `fastpeer` 打开终端界面，或用 `fastpeer status` 查看状态 |
 
-**macOS 和 Linux** 在终端运行以下命令。安装系统服务时需要 root 或 sudo 权限。
+**macOS / Linux** 在终端执行。安装系统服务需要管理员权限。
 
 ```bash
 curl -fsSL 'https://gh.cslee.cc/fastpeer/install' | bash
 ```
 
-**Windows** 在管理员 PowerShell 中运行以下命令。
+**Windows** 在管理员 PowerShell 中执行。
 
 ```powershell
 & ([scriptblock]::Create((irm 'https://gh.cslee.cc/fastpeer/install?os=windows')))
 ```
 
-仅下载并校验时，macOS/Linux 将末尾的 `bash` 改为 `bash -s -- --dry-run`，Windows 在命令末尾加 `-DryRun`。从早期 `cslee` 或 `0.1.x` 迁移时，请先用旧版对应的卸载工具移除旧安装，再安装当前版本。彻底卸载会删除节点身份；远程操作前请确保还有其他登录方式。
+安装入口跟随 GitHub 最新正式版，按架构选择整包，优先使用镜像，失败时回退 GitHub，并校验 SHA-256。只想检查下载和包校验时，将上面的 `| bash` 改为 `| bash -s -- --dry-run`，或在 PowerShell 命令末尾追加 `-DryRun`。默认的 TUN 模式需要创建虚拟网卡的权限。Linux 容器使用 TUN 时还需具备 `/dev/net/tun` 和 `CAP_NET_ADMIN`。
+
+从早期 `cslee` 或 `0.1.x` 版本迁移时，先用对应版本的卸载工具移除旧安装。远程操作前请保留其他登录方式。
 
 ## 连接第一台对端
 
-1. 在两台设备上分别安装 FastPeer，用各自的接入凭据登录同一组网。
-2. 由管理员在网关为两台设备分别分配唯一的虚拟 IP，并配置为对端。
-3. 在托盘或终端界面打开「节点」，找到对端的名称、组网 IP 和链路状态。「已登录网关」表示控制连接正常。对端显示直连或正在使用中继时，用它的组网 IP 测试 `ping` 或连接 SSH 等实际服务。
+以下步骤使用默认的 TUN 模式。只需要应用主动访问对端时，也可选择[无 TUN 模式](#无-tun-接入)。
 
-关闭托盘或退出终端界面后，后台服务继续运行。要临时停用网络，可以在「后台服务」中选择停止；重新启动会沿用配置和节点身份。Linux 普通用户可以查看状态，修改连接配置需要 root 或 `fastpeer` 组权限。
+1. 两台设备分别登录同一网络。如果启用了人工审批，请管理员核对设备身份并批准入网。
+2. 管理员在「组网配置」分配不同的组网 IP，并确认分组允许互访。默认按对端添加 IPv4 主机路由。启用共享网段后，对应子网也可经指定节点访问。
+3. 在托盘或终端界面查看本机和对端地址。假设服务器的组网 IP 为 `10.10.10.40`，可先测试 IP 连通性，再连接实际服务。
 
-## 手动更新和网关更新
+```bash
+ping 10.10.10.40
+ssh user@10.10.10.40
+```
 
-三端都可以在界面中选择「检查更新」。Linux 也可以直接使用命令行：
+只需开放单个服务时，可参考 [TCP/UDP 端口转发](config.example.json) 和 [SOCKS5 代理](config.socks5.example.json) 的配置示例。
+
+### 无 TUN 接入
+
+使用 0.4.0 配套的界面和核心时，在 macOS、Windows 托盘或 Linux 终端界面选择「切换到无 TUN」，将应用的 SOCKS5 代理指向 `127.0.0.1:1080`。使用节点名时，让代理解析名称。假设对端在 8080 端口提供 HTTP 服务，可这样测试。
+
+```bash
+curl --proxy socks5h://127.0.0.1:1080 http://10.10.10.40:8080/
+```
+
+无 TUN 模式只支持主动访问组网对端，不添加系统路由，不支持系统 `ping` 或对端主动连入。**本机其他用户也能使用这个免密代理。** 在线切换会中断已有连接并重连，保留节点身份。普通用户也可在前台独立运行核心，指定 TCP 或 UDP 转发规则，详见[无 TUN 接入指南](docs/no-tun.zh-CN.md)。
+
+## 如何选路
+
+网关通过 WSS 处理登录、组网配置、授权和打洞信令。客户端比较多个目的地看到的 TCP、UDP 映射，分析端口步长、端口块和多个公网出口，再与对端协商候选地址。双方确认可用路径后，按下表的优先级传输组网流量。
+
+| 路径 | 数据经过哪里 | 何时使用 |
+| --- | --- | --- |
+| 直连 | 本机 ↔ 对端 | 局域网可达，或经 UDP/QUIC、TCP 建链成功 |
+| 节点中继 | 本机 ↔ 已授权的 FastPeer 设备 ↔ 对端 | 直连暂不可用，双方与中继节点已完成配对和验证 |
+| 私有站点 | 本机 ↔ 独立 WSS 站点 ↔ 对端 | 双方已验证共同站点，优先级更高的路径尚未就绪 |
+
+路径按可用性切换。私有站点可以先于直连就绪，多个站点可相互备用。切换时可能短暂停顿或丢包。提供节点中继需要本机明确启用并获得网关授权，安装客户端不会自动为其他设备转发流量。
+
+上述[中继策略](docs/node-relay.zh-CN.md)适用于获授权的 Mesh 主机间 IPv4 流量。0.4.0 的无 TUN 接入也使用这套选路逻辑。中心组网、共享子网和传统转发或代理规则不保证有中继兜底。
+
+### 版本差异
+
+| 客户端版本 | 网络能力 |
+| --- | --- |
+| 0.3.0 | 支持多站点切换、节点中继和共享 QUIC 通道。旧版提供者最多支持 4 组配对 |
+| [0.3.1](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.3.1/ui/releases/0.3.1.md) | 遇到 Fake-IP 或多个公网出口时，用打洞所用的 UDP 套接字复核映射。节点中继按需配对，有其他可用路径时可在空闲 45 秒后释放配对。配合网关 1.10.0 及以上版本可调至最多 64 组，实际负载取决于带宽和 CPU |
+| 0.4.0（主线） | 可切换 TUN 和无 TUN 模式，应用可通过 SOCKS5 或本地端口转发访问对端 |
+
+安装版本以[正式发布页](https://github.com/leeechsh/fastpeer/releases/latest)为准。测试版与正式版可能使用相同版本号，已安装同版本测试包的设备需手动安装正式包。自行编译时请检出相应标签，`main` 的代码可能与发布版本不同。
+
+## 日常使用
+
+在 macOS 或 Windows 托盘点击直连节点，或在 Linux 终端界面选择「测延迟」。也可以一次测试全部直连节点。显示值来自隧道心跳往返时间。Linux 命令行示例如下。
+
+```bash
+fastpeer status
+fastpeer ping 10.10.10.40
+fastpeer ping --all
+```
+
+`fastpeer ping` 只测已经建立的直连隧道。验证中继路径时，TUN 模式可用系统 `ping`，无 TUN 模式可通过代理或转发端口访问实际服务。
+
+- **已登录网关** 表示控制连接可用。对端能否收发数据，要看各自的链路状态。
+- **直连 · 站点待命** 表示当前优先直连，站点已通过备用路径验证。路径详情可查看最近发送路径和流量。
+- **等待对端中继授权** 时，请检查双方的设备准入、分组和中继权限。客户端仍可继续尝试直连。
+
+退出托盘或终端界面后，后台服务继续运行。可在「后台服务」中停止或启动服务，配置和节点身份会保留。Windows 和 Linux 的普通用户可查看状态和测延迟，修改设置需要操作员权限。
+
+## 更新、回退和卸载
+
+三端均可在界面选择「检查更新」。Linux 也可执行以下命令。
 
 ```bash
 fastpeer update --check
 sudo fastpeer update
 ```
 
-手动更新和网关下发共用客户端更新器。网关通知目标版本，由客户端获取公开的 Ed25519 签名清单，校验文件大小和 SHA-256，然后一起替换核心和界面。更新会重启服务，隧道会短暂断开。
+手动更新和网关下发共用本机更新器。网关只通知目标版本。客户端验证公开清单的 Ed25519 签名、文件大小和 SHA-256，随后一起更新核心和界面。服务重启会短暂中断隧道。
 
-手动更新只需能访问发布源且本机服务就绪，网关暂时不可达时也可升级。网关下发更新还要求设备重新登录。若新服务未能稳定启动，更新器会尝试恢复上一版。已有本机快照时，Linux 可执行 `sudo fastpeer update --rollback` 手动回退。
+手动更新允许网关暂时不可达，只要能访问发布源且新服务通过本机健康检查。网关下发的更新还要求设备重新登录。健康检查失败时更新器会尝试恢复上一版。Linux 保有快照时可用 `sudo fastpeer update --rollback` 手动回退。
 
-卸载当前版本时，macOS/Linux 将安装命令末尾改为 `bash -s -- --uninstall`，Windows 在安装命令末尾加 `-Uninstall`。这样会保留配置和节点身份。需要一并删除时，改用 `--purge` 或 `-Purge`。
+| 操作 | macOS / Linux 替换安装命令末尾的 `bash` | Windows 在安装命令末尾追加 |
+| --- | --- | --- |
+| 卸载，保留配置和节点身份 | `bash -s -- --uninstall` | `-Uninstall` |
+| 彻底移除配置和身份 | `bash -s -- --purge` | `-Purge` |
 
-## 网络与排查
+## 排查连接问题
 
-- **已登录但没有对端。** 先核对两台设备在网关上的组网、对端配置和虚拟 IP。「节点」列出本机已知的对端，管理员可在网关查看全网设备。
-- **能看到对端但一直在建链。** 查看双方日志中的传输方式和 NAT 探测结果。TCP 和 UDP 的映射可能不同；代理或 VPN 也可能改变出口。排查时可对照同一次建链在两端的日志。
-- **已直连但 ping 不通。** 检查目标虚拟 IP、到该地址的路由和对端的 ICMP 防火墙规则，再测试实际要用的服务端口。
+| 现象 | 建议检查 |
+| --- | --- |
+| 已登录但看不到对端 | 确认双方已获准加入同一网络，组网 IP 唯一且分组允许互访 |
+| 持续建链或频繁切换 | 按同一隧道 ID 对照两端日志。检查 NAT 映射、UDP 可达性和代理 DNS 是否给网关返回 Fake-IP |
+| 有路径但应用不通 | 核对目标地址的实际路由、防火墙和服务监听端口。ICMP 被禁时直接测试应用 |
 
-后台核心的可执行文件沿用名称 `fastp2p`。macOS/Linux 的核心日志在 `/tmp/fastpeer/fastp2p.log`，Windows 在 `%SystemRoot%\Temp\fastpeer\fastp2p.log`。端口转发和代理配置分别见[端口转发示例](config.example.json)与 [SOCKS5 示例](config.socks5.example.json)。
+后台程序沿用 `fastp2p` 名称。核心日志位于 macOS/Linux 的 `/tmp/fastpeer/fastp2p.log` 和 Windows 的 `%SystemRoot%\Temp\fastpeer\fastp2p.log`。分享日志前请移除接入凭据和登录 URL。
 
 ## 开发与许可
 
-FastPeer 的网络核心使用 C，桌面托盘和 Linux 终端界面使用 Go 与 NSGo。核心源自 [FastP2P](https://github.com/windows0041/fastp2p)，其设计借鉴了 [OpenP2P](https://github.com/openp2p-cn/openp2p) 和 [EasyTier](https://github.com/EasyTier/EasyTier)。项目使用 [MIT 许可证](LICENSE)。
+FastPeer 的 C 网络核心源自 [FastP2P](https://github.com/windows0041/fastp2p)，其设计借鉴了 [OpenP2P](https://github.com/openp2p-cn/openp2p) 和 [EasyTier](https://github.com/EasyTier/EasyTier)。托盘和终端界面使用 Go 与 NSGo。项目使用 [MIT 许可证](LICENSE)。
 
-- 嵌入网络核心可参考 [C SDK 头文件](include/fastp2p.h) 和[最小示例](examples/embed.c)。
-- 0.4.0 开发分支的 [IPv4 接口与状态](docs/ip-io.zh-CN.md) 支持宿主收发原始 IPv4 包，无需由 FastPeer 创建系统虚拟网卡。
-- 0.4.0 开发分支支持[普通用户无 TUN 接入](docs/no-tun.zh-CN.md)，可通过本地 SOCKS5 或 TCP、UDP 端口转发访问组网设备。
-- 界面开发、服务权限和本机控制接口见[界面开发文档](ui/README.md)。
-- 各平台的依赖安装、编译、测试和打包命令见 [GitHub Actions 工作流](.github/workflows/build.yml)。正式发布使用 `fastpeer-vX.Y.Z` 标签，版本号与 `ui/VERSION`、`ui/nsgo.yaml` 保持一致。
+- [C SDK 头文件](include/fastp2p.h) · [最小嵌入示例](examples/embed.c) · [界面与本机控制接口](ui/README.md)
+- 宿主程序可通过 [IPv4 回调与网络状态接口](docs/ip-io.zh-CN.md)直接收发原始 IPv4 包，自行管理网络接入。
+- [构建、测试和打包工作流](.github/workflows/build.yml)使用 `fastpeer-vX.Y.Z` 发布标签，版本号与 `ui/VERSION`、`ui/nsgo.yaml` 保持一致。
