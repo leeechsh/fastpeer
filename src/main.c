@@ -9,6 +9,7 @@
 #include "github_update.h"
 #include "platform.h"
 #include "sdwan.h"
+#include "app_access.h"
 #include <errno.h>
 #include <getopt.h>
 #include <inttypes.h>
@@ -128,8 +129,10 @@ static void usage(void) {
          "fastp2p --uninstall [--keep-config]   stop and remove the service (--keep-config keeps the profile)\n"
          "fastp2p setup-service                 install or update the service for the desktop interface; no token\n"
          "\n"
-         "The host service manager starts the client; the command line it uses is not\n"
-         "meant to be typed. --licenses prints the bundled open-source notices.");
+         "fastp2p run --config PATH --no-tun [--socks5 PORT]\n"
+         "    [--forward-tcp PORT:PEER:PORT] [--forward-udp PORT:PEER:PORT]\n"
+         "Foreground access listens on 127.0.0.1 only. With no rules it uses SOCKS5 port 1080.\n"
+         "PEER is an overlay IPv4 address or exact node name. --licenses prints notices.");
 }
 static int client_main(int argc, char **argv) {
     optind = 1;
@@ -239,7 +242,9 @@ static int client_main(int argc, char **argv) {
     const char *config_file = NULL, *host = NULL, *node = NULL, *ca = NULL;
     const char *identity_file = NULL;
     int explicit_node = 0;
-    int background = 0, verify_start = 0;
+    int background = 0, verify_start = 0, no_tun = 0;
+    fp_access_config access_config = {0};
+    fp_access *access = NULL;
     char default_profile[4096];
     uint64_t port = 0, public_port = 0, run_seconds = 0;
     static const struct option options[] = {{"config", required_argument, 0, 'c'},
@@ -251,6 +256,10 @@ static int client_main(int argc, char **argv) {
                                             {"port", required_argument, 0, 'p'},
                                             {"publicipport", required_argument, 0, 'P'},
                                             {"run-seconds", required_argument, 0, 'r'},
+                                            {"no-tun", no_argument, 0, 'T'},
+                                            {"socks5", required_argument, 0, 'S'},
+                                            {"forward-tcp", required_argument, 0, 'F'},
+                                            {"forward-udp", required_argument, 0, 'U'},
                                             {"verify-start", no_argument, 0, 'V'},
                                             {"version", no_argument, 0, 'v'},
                                             {"help", no_argument, 0, 'h'},
@@ -258,6 +267,14 @@ static int client_main(int argc, char **argv) {
     int opt;
     while ((opt = getopt_long_only(argc, argv, "", options, NULL)) != -1) {
         switch (opt) {
+        case 'T': no_tun = 1; break;
+        case 'S': case 'F': case 'U':
+            if (fp_access_add(&access_config, opt == 'S' ? FP_ACCESS_SOCKS :
+                              opt == 'F' ? FP_ACCESS_TCP : FP_ACCESS_UDP, optarg)) {
+                fputs("Invalid or duplicate loopback rule. Use ports 1024-65535 and PORT:PEER:PORT for forwarding.\n", stderr);
+                return 2;
+            }
+            break;
         case 'b': background = 1; break;
         case 'V': verify_start = 1; break;
         case 'c':
@@ -299,6 +316,21 @@ static int client_main(int argc, char **argv) {
             return 2;
         }
     }
+    if ((!no_tun && access_config.count) ||
+        (no_tun && (background || verify_start || managed_ui || !config_file))) {
+        fputs("Use foreground run --config PATH --no-tun for local access rules.\n", stderr);
+        return 2;
+    }
+    int managed_port = managed_ui ? fp_ui_socks_port() : 0;
+    if (managed_port) {
+        char spec[6];
+        snprintf(spec, sizeof(spec), "%u", (unsigned)managed_port);
+        if (fp_access_add(&access_config, FP_ACCESS_SOCKS, spec))
+            return 2;
+        no_tun = 1;
+    }
+    if (no_tun && !access_config.count && fp_access_add(&access_config, FP_ACCESS_SOCKS, "1080"))
+        return 2;
     if (optind != argc) {
         usage();
         return 2;
@@ -395,6 +427,22 @@ static int client_main(int argc, char **argv) {
         fastp2p_client_destroy(client); json_object_put(root); return 1;
     }
     signal(SIGTERM, signal_stop);
+    if (no_tun && !fastp2p_runtime_stopping()) {
+        access = fp_access_open(client, &access_config);
+        if (!access) {
+            if (managed_ui)
+                fp_ui_access_failed();
+            fputs("Cannot bind no-TUN loopback listeners. Check for a port conflict.\n", stderr);
+            rv = FASTP2P_EIO;
+            goto done;
+        }
+        for (unsigned i = 0; i < access_config.count; ++i) {
+            const fp_access_rule *rule = &access_config.rules[i];
+            fprintf(stderr, "no-TUN %s listening on 127.0.0.1:%u\n",
+                    rule->kind == FP_ACCESS_SOCKS ? "SOCKS5" :
+                    rule->kind == FP_ACCESS_TCP ? "TCP" : "UDP", (unsigned)rule->port);
+        }
+    }
     rv = fastp2p_runtime_stopping() ? 0 : fp_client_start(client, managed_ui);
     if (rv && !fastp2p_runtime_stopping())
         config_start_failed = 1;
@@ -407,10 +455,15 @@ static int client_main(int argc, char **argv) {
         if (managed_ui) {
             fp_ui_tick(client, 0);
             if (!fp_ui_wanted()) break;
+            if (managed_port != fp_ui_socks_port()) {
+                rv = FP_CONFIG_RELOAD;
+                break;
+            }
         }
 #ifndef _WIN32
         if (trial_expired()) { rv = FASTP2P_EIO; break; }
 #endif
+        fp_access_pump(access);
         rv = fastp2p_client_step(client, 10);
         if (!persisted_node[0] && fastp2p_client_state(client) == FASTP2P_ONLINE) {
             const char *assigned = fastp2p_client_node(client);
@@ -442,6 +495,7 @@ done:
     if (rv && rv != FP_CONFIG_RELOAD)
         fprintf(stderr, "Client failed (%d): %s\n", rv, fastp2p_client_last_error(client));
     fastp2p_client_destroy(client);
+    fp_access_close(access);
     fp_update_set_profile(NULL);
     if (rv == FP_CONFIG_RELOAD && fastp2p_runtime_stopping())
         rv = 0;
@@ -481,6 +535,8 @@ static int service_or_client(int argc, char **argv) {
             return client_loop(argc, argv);
         int background = 0;
         for (int i = 1; i < argc; i++) {
+            if (!strcmp(argv[i], "--no-tun"))
+                return client_loop(argc, argv);
             if (!strcmp(argv[i], "--background"))
                 background = 1;
             if (!strcmp(argv[i], "--config") && i + 1 < argc)

@@ -109,6 +109,13 @@ def main():
             tags = 'nsgo_release'
         shutil.copy2(UI / 'README.md', root / 'README.md')
         licenses(root / 'licenses', goos, goarch, tags)
+        # A privileged install must leave the signed app traversable by the
+        # desktop user, even when the build runner has a private umask.
+        if goos in ('darwin', 'linux'):
+            for path in [root, *root.rglob('*')]:
+                if path.is_symlink():
+                    continue
+                path.chmod(0o755 if path.is_dir() or path.stat().st_mode & 0o100 else 0o644)
         out.unlink(missing_ok=True)
         if goos == 'darwin':
             # ditto keeps the code signature intact; zipfile would drop symlinks and xattrs.

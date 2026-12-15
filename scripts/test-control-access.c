@@ -44,7 +44,7 @@ static void check_view(int fd, int viewer) {
     assert(s && get(s, "state") && get(s, "peers"));
     assert(json_object_get_boolean(get(s, "readOnly")) == viewer);
     if (viewer)
-        assert(!get(s, "host") && !get(s, "port") && !get(s, "configured"));
+        assert(!get(s, "host") && !get(s, "port") && !get(s, "configured") && !get(s, "socksPort"));
     else
         assert(!strcmp(str(s, "host"), "private.invalid") && get(s, "configured"));
     json_object_put(reply);
@@ -78,6 +78,7 @@ int main(void) {
     close(fd);
     if (viewer) {
         command("configure", 0);
+        command("setMode", 0);
         command("connect", 0);
         command("disconnect", 0);
         command("unknown", 0);

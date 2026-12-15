@@ -135,13 +135,14 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ~/fastp2p-dev/cross
-          key: c-deps-windows-${{ hashFiles('deps.lock.json', 'scripts/build-deps.py') }}
+          key: c-deps-windows-openssl-${{ hashFiles('deps.lock.json', 'scripts/build-deps.py') }}
           restore-keys: |
             c-deps-windows-
             c-deps-cross-
       - name: Build the Windows core
         run: |
-          python3 scripts/build-deps.py windows-x86_64
+          # The relay and control connections load device credentials from PEM files.
+          python3 scripts/build-deps.py windows-x86_64 --windows-curl-openssl
           cmake -S . -B build/windows -G Ninja -DCMAKE_BUILD_TYPE=MinSizeRel -DCMAKE_TOOLCHAIN_FILE="$PWD/cmake/windows-x86_64.cmake" -DFASTP2P_DEPS_ROOT="$HOME/fastp2p-dev/cross/prefix/windows-x86_64"
           cmake --build build/windows --parallel 4
           x86_64-w64-mingw32-strip --strip-all build/windows/fastp2p.exe

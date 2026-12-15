@@ -33,6 +33,14 @@ def make_package(path, members):
 
 
 class ReleaseAssets(unittest.TestCase):
+    def test_notes_match_release_only(self):
+        get_notes = PACKAGE['release_notes']
+        self.assertEqual(get_notes('fastpeer-dev-1'), '')
+        self.assertEqual(get_notes('fastpeer-v' + UI_VERSION + '-rc1'), '')
+        path = PUBLISH.parent.parent / 'ui' / 'releases' / (UI_VERSION + '.md')
+        self.assertEqual(get_notes('fastpeer-v' + UI_VERSION),
+                         path.read_text(encoding='utf-8').strip() if path.is_file() else '')
+
     def test_packages_and_update_binaries(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -4,7 +4,7 @@
 
 FastPeer 把不同网络中的电脑和服务器连成一个虚拟 IPv4 网络。两台设备即使都位于 NAT 后，也可以尝试建立直连，再通过组网 IP 使用 SSH、远程桌面或其他服务。只需要访问个别端口时，也可以配置 TCP/UDP 端口转发或 SOCKS5 代理。
 
-默认网关是 `fastpeer.cslee.cc:27183`。网关负责设备登录、分配组网配置并交换打洞信令。客户端通过 UDP/QUIC 或 TCP 建立隧道，业务流量直接在设备间传输。默认网关只提供直连，两端网络都无法打通时，该链路会保持未连接。
+默认网关是 `fastpeer.cslee.cc:27183`。网关负责设备登录、分配组网配置并交换打洞信令。客户端通过 UDP/QUIC 或 TCP 尝试直连。启用[中继策略](docs/node-relay.zh-CN.md)的 Mesh 组网可先用私有站点传输对端组网流量。授权节点中继就绪后优先使用节点，直连验证成功后优先直连。路径失效时客户端会选择仍可用的路径。未获授权的设备继续尝试直连。
 
 ## 安装
 
@@ -34,7 +34,7 @@ curl -fsSL 'https://gh.cslee.cc/fastpeer/install' | bash
 
 1. 在两台设备上分别安装 FastPeer，用各自的接入凭据登录同一组网。
 2. 由管理员在网关为两台设备分别分配唯一的虚拟 IP，并配置为对端。
-3. 在托盘或终端界面打开「节点」，找到对端的名称、组网 IP 和链路状态。「已登录网关」表示控制连接正常；对端显示「直连」后，用它的组网 IP 测试 `ping` 或连接 SSH 等实际服务。
+3. 在托盘或终端界面打开「节点」，找到对端的名称、组网 IP 和链路状态。「已登录网关」表示控制连接正常。对端显示直连或正在使用中继时，用它的组网 IP 测试 `ping` 或连接 SSH 等实际服务。
 
 关闭托盘或退出终端界面后，后台服务继续运行。要临时停用网络，可以在「后台服务」中选择停止；重新启动会沿用配置和节点身份。Linux 普通用户可以查看状态，修改连接配置需要 root 或 `fastpeer` 组权限。
 
@@ -66,5 +66,7 @@ sudo fastpeer update
 FastPeer 的网络核心使用 C，桌面托盘和 Linux 终端界面使用 Go 与 NSGo。核心源自 [FastP2P](https://github.com/windows0041/fastp2p)，其设计借鉴了 [OpenP2P](https://github.com/openp2p-cn/openp2p) 和 [EasyTier](https://github.com/EasyTier/EasyTier)。项目使用 [MIT 许可证](LICENSE)。
 
 - 嵌入网络核心可参考 [C SDK 头文件](include/fastp2p.h) 和[最小示例](examples/embed.c)。
+- 0.4.0 开发分支的 [IPv4 接口与状态](docs/ip-io.zh-CN.md) 支持宿主收发原始 IPv4 包，无需由 FastPeer 创建系统虚拟网卡。
+- 0.4.0 开发分支支持[普通用户无 TUN 接入](docs/no-tun.zh-CN.md)，可通过本地 SOCKS5 或 TCP、UDP 端口转发访问组网设备。
 - 界面开发、服务权限和本机控制接口见[界面开发文档](ui/README.md)。
 - 各平台的依赖安装、编译、测试和打包命令见 [GitHub Actions 工作流](.github/workflows/build.yml)。正式发布使用 `fastpeer-vX.Y.Z` 标签，版本号与 `ui/VERSION`、`ui/nsgo.yaml` 保持一致。

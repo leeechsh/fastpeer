@@ -82,7 +82,7 @@ static void check_reply(SOCKET fd, int ok, int view) {
         assert(s && get(s, "peers") && get(s, "state"));
         assert(json_object_get_boolean(get(s, "readOnly")) == view);
         if (view)
-            assert(!get(s, "host") && !get(s, "port") && !get(s, "configured"));
+            assert(!get(s, "host") && !get(s, "port") && !get(s, "configured") && !get(s, "socksPort"));
         else
             assert(!strcmp(str(s, "host"), "private.invalid") && get(s, "configured"));
     } else if (!ok)
@@ -186,6 +186,7 @@ int main(void) {
     check_reply(watch, 1, 1);
     once(status, "status", 1, 1);
     once(status, "configure", 0, -1);
+    once(status, "setMode", 0, -1);
     once(status, "connect", 0, -1);
     once(status, "disconnect", 0, -1);
     once(status, "unknown", 0, -1);

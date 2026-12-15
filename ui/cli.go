@@ -24,6 +24,7 @@ var cliCommands = [][2]string{
 	{"ping <节点名 | 组网 IP | --all>", "测试单个或全部直连节点的隧道延迟"},
 	{"update [--check | [--rollback] [--yes]]", "检查或更新核心和界面，或恢复上一版"},
 	{"configure --server 主机[:端口] [--token-stdin]", "设置网关和 Token。默认端口 27183；Token 从标准输入读取，或在终端中输入（不回显）；同一服务器可留空，沿用已保存的 Token"},
+	{"mode [tun | no-tun [--port 1080]] [--reconnect]", "查看或切换接入模式。在线切换需附加 --reconnect，现有连接会中断。无 TUN 开启本机免密 SOCKS5"},
 	{"connect [--wait 秒]", "连接并等待登录网关，默认最多 30 秒"},
 	{"disconnect", "断开，后台服务继续运行"},
 }
@@ -75,7 +76,7 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) (bool, int
 		}
 		code := 0
 		for _, p := range results {
-			fmt.Fprintln(stdout, linkText(p))
+			fmt.Fprintln(stdout, tunnelText(p))
 			if p.RTTUs == 0 {
 				code = 1
 			}
@@ -88,6 +89,8 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) (bool, int
 		}
 		printStatus(stdout, s)
 		return true, 0
+	case "mode":
+		return modeCLI(ctx, c, args[1:], stdout, stderr)
 	case "configure":
 		f := flag.NewFlagSet("configure", flag.ContinueOnError)
 		f.SetOutput(stderr)
@@ -162,7 +165,7 @@ func cliName() string {
 // pass other arguments when it opens the app.
 func cliCommand(arg string) bool {
 	switch arg {
-	case "version", "--version", "help", "-h", "--help", "update", "status", "ping", "configure", "connect", "disconnect":
+	case "version", "--version", "help", "-h", "--help", "update", "status", "ping", "mode", "configure", "connect", "disconnect":
 		return true
 	}
 	return false
@@ -230,6 +233,9 @@ func waitFor(ctx context.Context, c control.Client, limit time.Duration, done fu
 
 func printStatus(w io.Writer, s control.Status) {
 	fmt.Fprintln(w, "状态："+stateText(s, inspect()))
+	if hasModes(s) {
+		fmt.Fprintln(w, modeText(s))
+	}
 	if s.LocalIP != "" {
 		fmt.Fprintln(w, localIPText(s))
 	}
@@ -244,7 +250,13 @@ func printStatus(w io.Writer, s control.Status) {
 	if s.Error != "" {
 		fmt.Fprintln(w, "错误："+s.Error)
 	}
+	if text := providerText(s.NodeProvider); text != "" {
+		fmt.Fprintln(w, text)
+	}
 	for _, p := range s.Peers {
 		fmt.Fprintln(w, "节点："+linkText(p))
+		if text := trafficDetails(p.Traffic); text != "" {
+			fmt.Fprintln(w, "  "+strings.ReplaceAll(text, "\n", "\n  "))
+		}
 	}
 }

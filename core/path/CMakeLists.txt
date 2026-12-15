@@ -1,0 +1,16 @@
+cmake_minimum_required(VERSION 3.18)
+if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
+  project(fastpeer_path LANGUAGES C)
+  include(CTest)
+endif()
+
+add_library(fp_path STATIC fp_path.c)
+target_compile_features(fp_path PUBLIC c_std_11)
+target_include_directories(fp_path PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+set_target_properties(fp_path PROPERTIES C_VISIBILITY_PRESET hidden POSITION_INDEPENDENT_CODE ON)
+
+if(BUILD_TESTING)
+  add_executable(test-path tests/test_path.c)
+  target_link_libraries(test-path PRIVATE fp_path)
+  add_test(NAME path-selection COMMAND test-path)
+endif()

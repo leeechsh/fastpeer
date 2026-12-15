@@ -15,13 +15,37 @@ import (
 	"time"
 )
 
+type TrafficBytes struct{ Tx, Rx uint64 }
+
+// Traffic is optional for older daemons and non-mesh peers. Link still
+// describes the native tunnel used by the manual latency probe.
+type Traffic struct {
+	SiteState                           string `json:"siteState,omitempty"`
+	NodeState                           string `json:"nodeState,omitempty"`
+	Preferred, LastTx, Previous, Reason string
+	Switches, IdleMs                    uint64
+	FallbackMs, ReturnMs                *uint64
+	Site, Node, Direct, Relay           TrafficBytes
+}
+
 type Peer struct {
+	Traffic           *Traffic `json:"traffic,omitempty"`
 	Name, IP, Link    string
 	RTTUs             int64 `json:"rttUs,omitempty"`
 	Testing, TimedOut bool
 }
+
+// NodeProvider reports live sessions and process-wide forwarding totals.
+type NodeProvider struct {
+	Waiting, Paired, Packets, Bytes, Probes uint64
+}
+
 type Status struct {
-	LocalIP                              string `json:"localIP,omitempty"`
+	Mode                                 string        `json:"mode,omitempty"`
+	SocksPort                            int           `json:"socksPort,omitempty"`
+	SocksListening                       bool          `json:"socksListening,omitempty"`
+	NodeProvider                         *NodeProvider `json:"nodeProvider,omitempty"`
+	LocalIP                              string        `json:"localIP,omitempty"`
 	CanPing                              bool
 	State, Host, Node, Error, ReleaseTag string
 	Port                                 int
@@ -33,12 +57,15 @@ type Status struct {
 	Peers     []Peer
 }
 type Request struct {
-	Peer  string `json:"peer,omitempty"`
-	All   bool   `json:"all,omitempty"`
-	Op    string `json:"op"`
-	Host  string `json:"host,omitempty"`
-	Port  int    `json:"port,omitempty"`
-	Token string `json:"token,omitempty"`
+	Mode      string `json:"mode,omitempty"`
+	SocksPort int    `json:"socksPort,omitempty"`
+	Reconnect bool   `json:"reconnect,omitempty"`
+	Peer      string `json:"peer,omitempty"`
+	All       bool   `json:"all,omitempty"`
+	Op        string `json:"op"`
+	Host      string `json:"host,omitempty"`
+	Port      int    `json:"port,omitempty"`
+	Token     string `json:"token,omitempty"`
 }
 type Client struct {
 	Path       string
@@ -106,6 +133,7 @@ func (c Client) stream(ctx context.Context, req Request, consume func(Status) bo
 		return errors.New("本机请求发送失败")
 	}
 	lines := bufio.NewScanner(conn)
+	lines.Buffer(nil, 1<<20) // Full mesh snapshots may exceed the default 64 KiB.
 	for lines.Scan() {
 		var msg struct {
 			OK     bool
@@ -120,7 +148,7 @@ func (c Client) stream(ctx context.Context, req Request, consume func(Status) bo
 		}
 		if view || msg.Status.ReadOnly {
 			msg.Status.ReadOnly = true
-			msg.Status.Host, msg.Status.Port, msg.Status.Configured = "", 0, false
+			msg.Status.Host, msg.Status.Port, msg.Status.Configured, msg.Status.SocksPort = "", 0, false, 0
 		}
 		if !consume(msg.Status) {
 			return nil

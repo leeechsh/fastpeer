@@ -3,6 +3,7 @@
 package main
 
 import (
+	"fmt"
 	"github.com/leeechsh/fastpeer/ui/internal/control"
 	"github.com/leeechsh/fastpeer/ui/internal/service"
 	"github.com/nsgo-dev/nsgo"
@@ -64,16 +65,25 @@ func trayApp(cx *core.Scope) {
 	desktop.NewTray(cx, desktop.TrayOptions{Icon: icon(), Template: true, Tooltip: productLabel, Menu: func() []desktop.MenuItem {
 		s, v, busy := m.state.Get(), m.svc.Get(), m.busy.Get()
 		rows := []desktop.MenuItem{{Label: productLabel, Disabled: true}, {Label: stateText(s, v), Disabled: true}}
+		if hasModes(s) {
+			rows = append(rows, desktop.MenuItem{Label: modeText(s), Disabled: true})
+		}
 		if s.LocalIP != "" {
 			rows = append(rows, desktop.MenuItem{Label: localIPText(s), Disabled: true})
 		}
 		if text := message(m); text != "" {
 			rows = append(rows, desktop.MenuItem{Label: text, Disabled: true})
 		}
+		if v := s.NodeProvider; v != nil {
+			rows = append(rows, desktop.MenuItem{Label: fmt.Sprintf("本机提供中继 · 已配对 %d · 已转发 %s", v.Paired, byteText(v.Bytes)), Disabled: true})
+		}
 		var peers []desktop.MenuItem
 		for _, p := range s.Peers {
 			item := desktop.MenuItem{Label: linkText(p), Disabled: true}
-			if s.CanPing && p.Link == "direct" {
+			if t := p.Traffic; t != nil && (t.Preferred == "site" || t.Preferred == "node" || t.Preferred == "relay") {
+				item.Disabled = false
+				item.OnSelect = settings
+			} else if s.CanPing && p.Link == "direct" {
 				item.Disabled = busy || p.Testing
 				item.OnSelect = func() { m.ping(p.Name) }
 			}
@@ -96,6 +106,25 @@ func trayApp(cx *core.Scope) {
 			} else if canEdit(s) {
 				lbl, op := action(s)
 				rows = append(rows, desktop.MenuItem{Label: lbl, Disabled: busy || !s.Configured, OnSelect: func() { m.send(cx, control.Request{Op: op}, nil) }})
+				if hasModes(s) {
+					rows = append(rows, desktop.MenuItem{Label: switchLabel(s) + "…", Disabled: busy, OnSelect: func() {
+						description := "恢复使用系统虚拟网卡，关闭本机 SOCKS5。"
+						if s.Mode == "tun" {
+							description = fmt.Sprintf("在 127.0.0.1:%d 开启免密 SOCKS5。本机其他用户也能使用。应用需单独设置代理。", s.SocksPort)
+						}
+						if s.Wanted {
+							description += " 切换会中断现有连接，客户端将自动重连。"
+						}
+						label := switchLabel(s)
+						base.ShowAlertDialog(cx, base.AlertDialog{Title: label + "？", Description: description,
+							Actions: []core.AlertAction{{Label: "取消", Role: core.AlertCancel}, {Label: label}}},
+							func(choice string) {
+								if choice == label {
+									m.send(cx, switchRequest(s), nil)
+								}
+							})
+					}})
+				}
 				if v.Outdated {
 					rows = append(rows, desktop.MenuItem{Label: "更新后台服务…", Disabled: busy, OnSelect: install})
 				}

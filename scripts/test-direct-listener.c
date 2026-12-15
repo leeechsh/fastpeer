@@ -64,6 +64,110 @@ static int has_endpoint(const op_addr *targets, unsigned n, const char *ip, uint
     return 0;
 }
 
+/* Replay the 62418/4741 discrepancy with synthetic public endpoints. */
+static void test_udp_verification(void) {
+    fastp2p_client *c = calloc(1, sizeof(*c));
+    assert(c);
+    tunnel *t = &c->tunnels[0], *peer = &c->tunnels[1];
+    const uint64_t now = mono();
+    t->peer_id = 42;
+    t->transport = FASTP2P_TRANSPORT_QUIC;
+    strcpy(t->mode, "udppunch");
+    t->family = OP_FAM_V4;
+    t->state = T_PUNCH;
+    t->local_port = 62418;
+    t->mapped_port = t->mapped_ports[OP_FAM_V4] = 4741;
+    strcpy(t->mapped_ip, "203.0.113.7");
+    c->nat[OP_FAM_V4].type = NAT_UNKNOWN;
+    c->gateway_addr[OP_FAM_V4] = endpoint("198.18.0.5", 27180);
+    assert(udp_verify_needed(c, t));
+    t->lan = 1;
+    assert(!udp_verify_needed(c, t));
+    t->lan = 0;
+    t->family = OP_FAM_V6;
+    assert(!udp_verify_needed(c, t));
+    t->family = OP_FAM_V4;
+    c->gateway_addr[OP_FAM_V4] = endpoint("192.0.2.1", 27180);
+    assert(!udp_verify_needed(c, t));
+    c->udp_multi_egress_preserved = 1;
+    assert(udp_verify_needed(c, t));
+    c->udp_multi_egress_preserved = 0;
+    /* A delayed STUN reply must
+     * neither consume the first-packet log nor inhibit fallback. */
+    int pair[2];
+    assert(!socketpair(AF_UNIX, SOCK_DGRAM, 0, pair));
+    assert(!fcntl(pair[0], F_SETFL, O_NONBLOCK));
+    t->id = 42;
+    t->fd = pair[0];
+    uint8_t stun[32] = {1, 1, 0, 12, 0x21, 0x12, 0xa4, 0x42};
+    assert(send(pair[1], stun, sizeof(stun), 0) == sizeof(stun));
+    op_addr other = endpoint("203.0.113.1", 3000);
+    read_udp_punch(c, 0, other, NULL, now);
+    assert(!t->punch_rx_logged && t->state == T_PUNCH);
+    op_close(pair[0]);
+    op_close(pair[1]);
+    t->fd = -1;
+    t->punch_rx_logged = 1;
+    assert(!mapping_retry(c, t, now, 1));
+    t->punch_rx_logged = 0;
+    t->path_count = 1;
+    assert(!mapping_retry(c, t, now, 1));
+    t->path_count = 0;
+    assert(mapping_retry(c, t, now, 1) == 1);
+    assert(mapping_retry(c, t, now, 1) == 2);
+    t->peer_id = 43;
+    assert(!mapping_retry(c, t, now, 0));
+    t->peer_id = 42;
+    t->node_grant = 1;
+    assert(!mapping_retry(c, t, now, 0));
+    t->node_grant = 0;
+    t->mapping_misses = (uint8_t)mapping_retry(c, t, now, 0);
+    assert(udp_verify_needed(c, t));
+    assert(!mapping_retry(c, t, now + 121 * NS, 0));
+    mapping_retry(c, t, now, -1);
+    assert(!mapping_retry(c, t, now, 0));
+
+    udp_blade_sample *s = &t->udp_sample;
+    s->verify_mapping = 1;
+    s->probe_count = s->blade_count = 3;
+    s->blade_done[0] = 1;
+    s->blade_mapped[0] = endpoint("203.0.113.7", 62418);
+    assert(!udp_direct_mapping(c, t, now));
+    s->blade_done[1] = 1;
+    s->blade_mapped[1] = endpoint("198.51.100.3", 7012);
+    assert(!udp_direct_mapping(c, t, now) && t->mapped_port == 4741);
+    s->blade_done[2] = 1;
+    s->blade_mapped[2] = endpoint("198.51.100.4", 62418);
+    assert(udp_direct_mapping(c, t, now));
+    assert(t->mapped_port == 62418 && t->verified_exits == 2);
+    assert(!strcmp(t->mapped_ip, "198.51.100.4"));
+    assert(t->udp_pool_blade_count == 3 && t->udp_pool_blades[2].port == 4741);
+    json_object *j = json_object_new_object();
+    assert(announce_sym_window(c, t, j, OP_FAM_V4) == 2);
+    learn_sym_window_client(c, peer, j);
+    assert(peer->peer_udp_blade_count == 3 && peer->sym_base == 62418);
+    assert(!peer->peer_udp_multi_egress_preserved && !peer->peer_udp_addr_only);
+    assert(peer->peer_path_check && !t->own_udp_multi_egress_preserved);
+    t->peer_path_check = t->udp_punch_order = t->udp_punch_role = 1;
+    t->udp_punch_kind = t->udp_peer_kind = 2;
+    t->sym_count = t->peer_udp_blade_count = 1;
+    assert(udp_path_enabled(t));
+    json_object_put(j);
+    j = json_object_new_object();
+    t->mapping_misses = 0;
+    assert(announce_sym_window(c, t, j, OP_FAM_V4) == 2);
+    assert(op_integer(j, "udpAddrOnly") == 1);
+    json_object_put(j);
+    /* Only an entirely port-preserving pool may opt out of path checks. */
+    j = json_object_new_object();
+    t->udp_pool_blade_count = t->verified_exits;
+    assert(announce_sym_window(c, t, j, OP_FAM_V4) == 2);
+    assert(op_integer(j, "udpMultiEgressPreserved") == 1);
+    assert(t->own_udp_multi_egress_preserved && !udp_path_enabled(t));
+    json_object_put(j);
+    free(c);
+}
+
 static void test_egress(void) {
     fastp2p_client *c = calloc(1, sizeof(*c));
     assert(c);
@@ -292,7 +396,7 @@ static void test_mixed_tcp_connect(void) {
 }
 
 /* Drive the legacy UDP receiver with real datagrams and a synthetic clock. */
-static void test_udp_nomination(int confirmed) {
+static void test_udp_nomination(int confirmed, int via_node) {
     fastp2p_client *c = calloc(1, sizeof(*c));
     assert(c);
     tunnel *t = &c->tunnels[0];
@@ -300,6 +404,8 @@ static void test_udp_nomination(int confirmed) {
     t->id = 42;
     t->transport = FASTP2P_TRANSPORT_QUIC;
     t->udp_punch_role = UDP_PUNCH_RECEIVE;
+    t->relay_wait = via_node;
+    t->node_grant = via_node ? 7 : 0;
     t->fd = socket_bound(1, "127.0.0.1", 0, 0);
     t->udp_candidates[0] = socket_bound(1, "127.0.0.1", 0, 0);
     t->udp_candidate_count = 1;
@@ -334,12 +440,458 @@ static void test_udp_nomination(int confirmed) {
     free(c);
 }
 
+/* The gateway grants a separate QUIC leg. Its relay frame state must not
+ * force legacy punching when R advertises an ordered mapping window. */
+static void test_node_udp_role(void) {
+    fastp2p_client *c = calloc(1, sizeof(*c));
+    assert(c);
+    tunnel *t = &c->tunnels[0];
+    t->family = OP_FAM_V4;
+    t->transport = FASTP2P_TRANSPORT_QUIC;
+    strcpy(t->mode, "udppunch");
+    t->peer_ready[OP_FAM_V4] = 1;
+    strcpy(t->peer_text[OP_FAM_V4], "203.0.113.9");
+    strcpy(t->mapped_text[OP_FAM_V4], "198.51.100.7");
+    t->local_port = t->mapped_port = t->mapped_ports[OP_FAM_V4] = 32000;
+    t->udp_punch_order = 1;
+    t->udp_peer_kind = 2;
+    t->sym_base = t->remote_ports[OP_FAM_V4] = 34000;
+    t->sym_count = 128;
+    assert(ordered_udp_role(c, t) == UDP_PUNCH_SEND && udp_window_allowed(t));
+    t->relay_wait = 1;
+    assert(ordered_udp_role(c, t) == UDP_PUNCH_LEGACY && !udp_window_allowed(t));
+    t->node_grant = 7;
+    assert(ordered_udp_role(c, t) == UDP_PUNCH_SEND && !udp_window_allowed(t));
+    t->mapped_port = t->mapped_ports[OP_FAM_V4] = 32001;
+    assert(udp_window_allowed(t));
+    t->sym_count = 0;
+    assert(ordered_udp_role(c, t) == UDP_PUNCH_LEGACY);
+    t->udp_punch_kind = 2;
+    assert(ordered_udp_role(c, t) == UDP_PUNCH_RECEIVE);
+    t->state = T_PUNCH;
+    t->initiator = t->keyed = 1;
+    assert(node_can_retry(t));
+    fp_node_dial *d = node_dial(c, 0);
+    assert(d && !node_dial(c, 99));
+    d->grant = 99;
+    d->until = 100;
+    d->session = 7;
+    assert(node_dial(c, 99) == d);
+    node_redial(c, d, 100);
+    assert(!node_dial(c, 99) && !d->session);
+    t->node_fast_at = 10;
+    assert(!node_fast_retry_due(t, 9) && node_fast_retry_due(t, 10));
+    t->node_progress = true;
+    assert(!node_fast_retry_due(t, 11));
+    t->node_progress = false;
+    t->state = T_REPLY;
+    assert(node_fast_retry_due(t, 11));
+    t->state = T_QUIC;
+    assert(!node_can_retry(t));
+    t->state = T_PUNCH;
+    t->node_retries = FP_NODE_QUICK_TRIES;
+    assert(node_can_retry(t) && !node_fast_retry_due(t, 11));
+    t->node_retries = FP_NODE_RETRIES;
+    assert(!node_can_retry(t) && node_can_rebind(t));
+    t->state = T_PROBE;
+    assert(node_can_rebind(t));
+    t->state = T_TIME;
+    assert(node_can_rebind(t));
+    t->state = T_QUIC;
+    assert(!node_can_rebind(t));
+    t->state = T_PUNCH;
+    t->node_retries = FP_NODE_RETRIES - 1;
+    assert(node_can_retry(t));
+    t->crypto.tx_seq = 1;
+    assert(!node_can_retry(t) && !node_can_rebind(t));
+    t->crypto.tx_seq = 0;
+    t->crypto.rx_started = 1;
+    assert(!node_can_retry(t));
+    t->crypto.rx_started = 0;
+    t->state = T_ACTIVE;
+    assert(!node_can_retry(t));
+    t->transport = FASTP2P_TRANSPORT_TCP;
+    assert(ordered_udp_role(c, t) == UDP_PUNCH_LEGACY && !udp_window_allowed(t));
+    free(c);
+}
+
+/* Feed authenticated outer frames through the real parser. A and B share
+ * carriers with independent sessions. No network service is involved. */
+static void mux_input(fastp2p_client *c, int i, fp_crypto *peer, uint8_t *msg, size_t n) {
+    uint8_t wire[2048];
+    size_t used;
+    assert(!fp_seal(peer, TUN_NODE_MUX, 0, msg, n, wire, sizeof(wire), &used));
+    tunnel_message(c, i, TUN_NODE_MUX, wire, used);
+}
+
+/* Pump the real sealed MUX frames between a consumer and a provider. */
+static void move_frame(tunnel *from, fastp2p_client *to) {
+    uint16_t main, sub;
+    uint8_t *body;
+    size_t n;
+    assert(op_frame_take(&from->tx, &main, &sub, &body, &n) == 1);
+    assert(main == 4 && sub == TUN_NODE_MUX);
+    tunnel_message(to, 0, sub, body, n);
+    free(body);
+}
+
+static void test_paired_move(opq *quic) {
+    fastp2p_client *a = calloc(1, sizeof(*a)), *r = calloc(1, sizeof(*r));
+    assert(a && r);
+    a->node_id = op_node_id("a");
+    r->node_id = op_node_id("r");
+    a->node_use = r->node_serve = true;
+    a->login_ok = a->ws_connected = r->login_ok = r->ws_connected = 1;
+    uint64_t now = mono();
+    uint8_t key[32] = {4}, request[FP_SITE_REQUEST_SIZE], reply[66] = {0};
+    fp_sdwan mesh = {0};
+    a->sdwan = &mesh;
+    mesh.peer_count = mesh.table.count = 1;
+    mesh.address = 0x0a000001;
+    mesh.table.routes[0] = (fp_sdwan_route){.network = mesh.address + 1, .bits = 32, .owner = 0};
+    strcpy(mesh.peers[0].node, "b");
+    a->site_mesh = fp_site_mesh_create(NULL, site_deliver, a);
+    assert(fp_site_mesh_request(a->site_mesh, &mesh, a->node_id, now, request) == 8);
+    memcpy(reply, request, 8);
+    op_put64(reply + 10, op_node_id("b"));
+    reply[18] = reply[22] = 10;
+    reply[21] = 1;
+    reply[25] = 2;
+    op_put64(reply + 26, 42);
+    memcpy(reply + 34, key, sizeof(key));
+    fp_site_mesh_apply(a->site_mesh, &mesh, a->node_id, now, reply, sizeof(reply));
+    assert(fp_site_mesh_grant(a->site_mesh, &mesh, 0, now) == 42);
+    tunnel *pa = &a->tunnels[0], *pr = &r->tunnels[0], *u = &a->tunnels[1], *v = &r->tunnels[1];
+    for (int i = 0; i < 4; ++i) {
+        tunnel *t = (i & 1 ? r : a)->tunnels + (i / 2);
+        tunnel_reset_empty(t);
+        t->state = T_ACTIVE;
+        t->transport = FASTP2P_TRANSPORT_QUIC;
+        t->quic = quic;
+        t->id = i < 2 ? 11 : 12;
+        t->peer_id = (i & 1 ? a : r)->node_id;
+        strcpy(t->peer, i & 1 ? "a" : "r");
+        t->site_verified_until = now + 10 * NS;
+        t->site_last_proof = now;
+        if (i < 2) {
+            t->keyed = t->key_acked = t->cert_checked = 1;
+            assert(!fp_crypto_init(&t->crypto, key, 11, a->node_id, r->node_id, i == 0));
+        }
+    }
+    u->relay_ready = v->relay_ready = u->relay_wait = u->keyed = 1;
+    strcpy(u->relay_peer, "b");
+    u->node_until = now + 10 * NS;
+    u->node_grant = 42;
+    u->session = v->node_pair = 100;
+    v->relay_link = 0;
+    r->relays[0] = (relay_link){.used = 1, .session = 100, .ta = 1, .tb = 2};
+    fp_node_permit *permit = &r->node_permits.permits[0];
+    permit->session = 100;
+    permit->expires = now + 10 * NS;
+    permit->joined[0] = permit->joined[1] = true;
+    assert(!fp_crypto_init(&u->crypto, key, 100, a->node_id, op_node_id("b"), 1));
+    u->crypto.tx_seq = 57;
+    u->crypto.rx_started = 1;
+    u->crypto.rx_max = 83;
+    fp_crypto saved = u->crypto;
+    pa->mux.capable = true;
+    mux_move_start(a, u, now);
+    assert(!op_buffer_size(&pa->tx)); /* FPM1 only */
+    pa->mux.movable = true;
+    a->relay_gap_until = now + NS;
+    mux_move_start(a, u, now + 100 * MS);
+    assert(!op_buffer_size(&pa->tx));
+    a->relay_gap_until = 0;
+    mux_move_start(a, u, now + 200 * MS);
+    permit->expires = now;
+    move_frame(pa, r);
+    assert(!op_buffer_size(&pr->tx) && !v->mux.carrier);
+    permit->expires = now + 10 * NS;
+    mux_move_start(a, u, now + 3 * NS);
+    move_frame(pa, r);
+    /* A recycled parent slot cannot confirm the old proposal. */
+    ++pa->id;
+    move_frame(pr, a);
+    --pa->id;
+    assert(!op_buffer_size(&pa->tx) && !u->mux.carrier);
+    mux_move_start(a, u, now + 5 * NS);
+    move_frame(pa, r);
+    move_frame(pr, a);
+    assert(!u->mux.carrier && !v->mux.carrier && u->mux.move.phase == FP_MUX_COMMIT);
+    /* Losing proof before commit leaves the working pair untouched. */
+    pr->site_verified_until = 0;
+    move_frame(pa, r);
+    move_frame(pr, a);
+    assert(!u->mux.carrier && !v->mux.carrier && !u->mux.move.phase);
+    pr->site_verified_until = now + 10 * NS;
+    mux_move_start(a, u, now + 6 * NS);
+    move_frame(pa, r);
+    move_frame(pr, a);
+    move_frame(pa, r);
+    assert(!u->mux.carrier && v->mux.carrier);
+    move_frame(pr, a);
+    assert(fp_mux_bound(&u->mux, 0, 11, 100) && fp_mux_bound(&v->mux, 0, 11, 100));
+    assert(!memcmp(&saved, &u->crypto, sizeof(saved)) && u->node_grant == 42);
+    assert(v->relay_link == 0 && r->relays[0].ta == 1 && r->relays[0].tb == 2);
+    assert(permit->joined[0] && permit->joined[1] && u->mux.drain_until && v->mux.drain_until);
+    assert(u->site_test_next == 0 && u->site_verified_until > now);
+    /* Carrier and old QUIC objects are borrowed from the listener fixture. */
+    pa->quic = pr->quic = u->quic = v->quic = NULL;
+    close_tunnel(a, 0, NULL);
+    close_tunnel(r, 0, NULL);
+    assert(!u->state && !v->state && !r->relays[0].used);
+    fp_site_mesh_free(a->site_mesh);
+    free(a);
+    free(r);
+}
+
+static void test_node_mux(opq *quic) {
+    fastp2p_client *c = calloc(1, sizeof(*c));
+    assert(c);
+    c->node_serve = c->login_ok = 1;
+    uint8_t secret[FP_SESSION_SECRET] = {9};
+    fp_crypto peers[2] = {0};
+    for (int i = 0; i < 2; ++i) {
+        tunnel *t = &c->tunnels[i];
+        tunnel_reset_empty(t);
+        t->state = T_ACTIVE;
+        t->id = 30 + i;
+        t->peer_id = 8 + i;
+        t->transport = FASTP2P_TRANSPORT_QUIC;
+        t->quic = quic;
+        t->keyed = t->key_acked = t->cert_checked = true;
+        assert(!fp_crypto_init(&t->crypto, secret, t->id, 7, t->peer_id, 1));
+        assert(!fp_crypto_init(&peers[i], secret, t->id, 7, t->peer_id, 0));
+        assert(mux_direct(t));
+    }
+    c->node_sync = c->ws_connected = true;
+    c->node_next = 3 * NS;
+    assert(node_due(c, 0, 1, 0, 0) && c->node_next == 270 * MS);
+    assert(node_due(c, 1, 2, 99, 0));
+    c->node_held[1] = 99;
+    assert(!node_due(c, 1, 2, 99, 270 * MS));
+    assert(node_due(c, 0, 1, 0, 270 * MS) && c->node_ask[0].next == 720 * MS);
+    assert(node_due(c, 0, 1, 0, 720 * MS) && c->node_ask[0].next == 2220 * MS);
+    assert(node_due(c, 1, 2, 0, 730 * MS));
+    tunnel *p = &c->tunnels[0];
+    strcpy(p->peer, "provider");
+    p->peer_id = op_node_id(p->peer);
+    p->site_verified_until = 100;
+    p->site_last_proof = 3;
+    p->mux.capable = true;
+    c->mux_backoff[0].grant = 9;
+    c->mux_backoff[0].failed = 4;
+    c->mux_backoff[0].until = 7;
+    assert(node_shared_slot(c, 9, p->peer, 8) < 0);
+    p->site_last_proof = 5;
+    assert(node_shared_slot(c, 9, p->peer, 6) < 0);
+    assert(node_shared_slot(c, 9, p->peer, 7) == 0);
+    c->relay_gap_until = 25;
+    assert(node_shared_slot(c, 9, p->peer, 8) < 0);
+    c->relay_gap_until = 0;
+    assert(node_shared_slot(c, 9, "provider2", 8) < 0);
+    assert(node_shared_slot(c, 9, p->peer, 100) < 0);
+    tunnel retry = {0};
+    retry.state = T_ACTIVE;
+    retry.node_grant = 9;
+    retry.session = 100;
+    mux_attach(&retry, p, 0, 100, NS);
+    assert(!mux_join_due(&retry, NS + 59 * MS));
+    assert(mux_join_due(&retry, NS + 60 * MS));
+    retry.mux.join_retries++;
+    assert(!mux_join_due(&retry, NS + 159 * MS));
+    assert(mux_join_due(&retry, NS + 160 * MS));
+    retry.mux.accepted = NS + 170 * MS;
+    assert(!mux_join_due(&retry, 2 * NS));
+    retry.mux.accepted = 0;
+    assert(!mux_join_due(&retry, 3 * NS));
+    retry.mux.join_retries = 5;
+    assert(!mux_join_due(&retry, NS + 1500 * MS));
+    p->peer_id = 8;
+    p->peer[0] = 0;
+    uint8_t m[128] = {0};
+    for (int j = 0; j < 2; ++j) {
+        uint8_t permit[56] = {0};
+        op_put64(permit, 100 + j);
+        op_put64(permit + 8, 8);
+        op_put64(permit + 16, 9);
+        permit[24] = 5;
+        permit[40] = 6;
+        op_put64(m, 100 + j);
+        op_put16(m + 8, TUN_RELAY_JOIN);
+        op_put64(m + 10, 100 + j);
+        op_put64(m + 18, 9);
+        /* Before control delivery, even a valid JOIN cannot allocate a slot.
+         * A later identical request is accepted once, after the permit. */
+        m[26] = 5;
+        mux_input(c, 0, &peers[0], m, 42);
+        assert(!c->relays[0].used && !c->tunnels[2].state);
+        assert(fp_node_allow(&c->node_permits, permit, sizeof(permit), mono()));
+        m[26] = 1;
+        mux_input(c, 0, &peers[0], m, 42);
+        assert(!c->relays[0].used);
+        m[26] = 5;
+        mux_input(c, 0, &peers[0], m, 42);
+        assert(c->relays[0].used && c->relays[0].tb < 0);
+        mux_input(c, 0, &peers[0], m, 42);
+        assert(!c->tunnels[3].state);
+        if (!j) {
+            op_put64(m + 18, 8);
+            m[26] = 6;
+            mux_input(c, 1, &peers[1], m, 42);
+        } else {
+            /* A shared leg must interoperate with B's dedicated JOIN. */
+            tunnel *b = &c->tunnels[3];
+            tunnel_reset_empty(b);
+            b->state = T_ACTIVE;
+            b->peer_id = 9;
+            op_put64(m + 18, 8);
+            m[26] = 6;
+            relay_receive(c, 3, m + 10, 32);
+        }
+        assert(c->relays[0].tb == 3 && c->tunnels[2].relay_ready);
+        assert(fp_mux_bound(&c->tunnels[2].mux, 0, 30, 100 + j));
+        assert(!fp_mux_bound(&c->tunnels[2].mux, 0, 31, 100 + j));
+        op_put16(m + 8, TUN_NODE_MUX);
+        mux_input(c, 0, &peers[0], m, 54);
+        op_put16(m + 8, TUN_SDWAN_IPV4);
+        mux_input(c, 0, &peers[0], m, 53);
+        assert(c->node_forwarded_packets == (unsigned)j);
+        mux_input(c, 0, &peers[0], m, 54);
+        assert(c->node_forwarded_bytes == (unsigned)(j + 1) * 20);
+        op_put16(m + 8, FP_MUX_CLOSE);
+        mux_input(c, 0, &peers[0], m, 10);
+        assert(!c->relays[0].used && !c->tunnels[2].state && !c->tunnels[3].state);
+        assert(mux_direct(&c->tunnels[0]) && mux_direct(&c->tunnels[1]));
+    }
+    for (int i = 0; i < 2; ++i) {
+        c->tunnels[i].quic = NULL;
+        close_tunnel(c, i, NULL);
+        fp_crypto_clear(&peers[i]);
+    }
+    free(c);
+}
+
+/* Every half-open JOIN consumes capacity. A renewing pair can still
+ * complete after a shrink; unrelated new sessions must wait. */
+static void test_provider_capacity(void) {
+    fastp2p_client *c = calloc(1, sizeof(*c));
+    assert(c);
+    c->node_serve = true;
+    c->node_capacity = FP_NODE_CAPACITY;
+    for (int i = 0; i < FP_NODE_CAPACITY; ++i) {
+        uint8_t permit[56] = {0}, join[32] = {0};
+        op_put64(permit, 100 + i);
+        op_put64(permit + 8, 8);
+        op_put64(permit + 16, 9 + i);
+        permit[24] = 1;
+        permit[40] = 2;
+        assert(fp_node_allow(&c->node_permits, permit, sizeof(permit), mono()));
+        op_put64(join, 100 + i);
+        op_put64(join + 8, 9 + i);
+        join[16] = 1;
+        tunnel *t = &c->tunnels[i];
+        tunnel_reset_empty(t);
+        t->state = T_ACTIVE;
+        t->peer_id = 8;
+        relay_receive(c, i, join, sizeof(join));
+        assert(t->relay_link == i && count_active_relays(c) == (unsigned)i + 1);
+    }
+    c->node_capacity = 1;
+    assert(count_active_relays(c) == FP_NODE_CAPACITY);
+    for (int i = 0; i < FP_NODE_CAPACITY; ++i)
+        close_tunnel(c, i, NULL);
+    assert(!count_active_relays(c));
+    free(c);
+}
+
 int main(void) {
+    test_provider_capacity();
+    fastp2p_client *on_demand = calloc(1, sizeof(*on_demand));
+    fp_sdwan group = {0};
+    group.peer_count = 1;
+    strcpy(group.peers[0].node, "remote-a");
+    on_demand->sdwan = &group;
+    on_demand->node_use = true;
+    on_demand->node_next = 3 * NS;
+    node_activity(on_demand, 0, NS);
+    assert(!on_demand->node_next && on_demand->node_wakes == 1);
+    node_activity(on_demand, 0, 2 * NS);
+    assert(on_demand->node_wakes == 1);
+    on_demand->node_request[0] = on_demand->node_held[0] = 12;
+    on_demand->node_ask[0].grant = on_demand->node_dials[0].grant = 99;
+    on_demand->node_dials[0].secret[0] = 1;
+    node_retire(on_demand, 0, -1, &on_demand->node_dials[0]);
+    assert(!on_demand->node_request[0] && !on_demand->node_held[0]);
+    assert(!on_demand->node_ask[0].grant && !on_demand->node_dials[0].secret[0]);
+    assert(on_demand->node_reclaims == 1);
+    tunnel *setup = &on_demand->tunnels[0];
+    setup->state = T_PROBE;
+    for (int i = 0; i < 3; ++i)
+        assert(!setup_yield(on_demand, true, 1000));
+    assert(setup_yield(on_demand, true, 1000));
+    for (int i = 0; i < 5; ++i) {
+        assert(!setup_yield(on_demand, false, 10));
+        assert(!setup_yield(on_demand, true, 300000));
+    }
+    setup->state = T_FREE;
+    for (int i = 0; i < 3; ++i)
+        assert(!setup_yield(on_demand, true, 10));
+    assert(setup_yield(on_demand, true, 10));
+    on_demand->login_ok = 1;
+    for (int i = 0; i < 5; ++i)
+        assert(!setup_yield(on_demand, true, 10));
+    group.table.routes[0] = (fp_sdwan_route){.network=0x0a000001, .bits=32, .owner=FP_SDWAN_LOCAL};
+    group.table.routes[1] = (fp_sdwan_route){.network=0x0a000002, .bits=32, .owner=0};
+    group.table.count = 2;
+    on_demand->login_ok = 1;
+    on_demand->auto_site = 1;
+    on_demand->apps[0].tunnel_index = -1;
+    uint8_t warm[20] = {0x45,0,0,20,0,0,0,0,64,17,0,0,10,0,0,1,10,0,0,2};
+    for (unsigned i = 0; i < 8; ++i)
+        assert(mesh_buffer(on_demand, 0, warm, sizeof(warm), NS));
+    assert(!mesh_buffer(on_demand, 0, warm, sizeof(warm), NS));
+    assert(!mesh_buffer(on_demand, 1, warm, sizeof(warm), NS));
+    mesh_flush(on_demand, 2 * NS);
+    assert(group.backlog.count == 8 && !on_demand->discarded);
+    mesh_flush(on_demand, 2500 * MS);
+    assert(group.backlog.count == 0 && on_demand->discarded == 8 && !group.backlog.items[0].data[0]);
+    assert(mesh_buffer(on_demand, 0, warm, sizeof(warm), 3 * NS));
+    on_demand->opening_until = 9 * NS;
+    for (int i = 1; i < 20; ++i)
+        assert(mesh_buffer(on_demand, 0, warm, sizeof(warm), 3 * NS));
+    assert(!mesh_buffer(on_demand, 0, warm, sizeof(warm), 3 * NS));
+    mesh_flush(on_demand, 7 * NS);
+    assert(group.backlog.count == 19);
+    group.peers[0].app_index = -1;
+    mesh_flush(on_demand, 7 * NS);
+    assert(!group.backlog.count && on_demand->discarded == 28);
+    free(on_demand);
+    tunnel *probe = calloc(1, sizeof(*probe));
+    assert(probe && node_probe_size(probe, NS) == FP_SDWAN_MTU);
+    probe->node_grant = 1;
+    probe->site_verified_until = 20 * NS;
+    assert(node_probe_size(probe, NS) == FP_SDWAN_MTU);
+    assert(node_probe_size(probe, 2 * NS) == FP_SDWAN_MTU);
+    probe->compact_capable = true;
+    assert(node_probe_size(probe, 3 * NS) == 32);
+    assert(node_probe_size(probe, 4 * NS) == FP_SDWAN_MTU);
+    probe->compact_proven = true;
+    assert(node_probe_size(probe, 5 * NS) == 32);
+    assert(node_probe_size(probe, 11 * NS) == FP_SDWAN_MTU);
+    assert(node_probe_size(probe, 20 * NS) == FP_SDWAN_MTU);
+    assert(!probe->compact_proven);
+    assert(fp_mux_length(16, 56, 1280, 24) && !fp_mux_length(17, 57, 1280, 24));
+    free(probe);
+    test_udp_verification();
     test_egress();
     test_mixed_tcp_mapping();
     test_mixed_tcp_connect();
-    test_udp_nomination(0);
-    test_udp_nomination(1);
+    test_node_udp_role();
+    for (int via_node = 0; via_node <= 1; ++via_node) {
+        test_udp_nomination(0, via_node);
+        test_udp_nomination(1, via_node);
+    }
     assert(try_tcp("198.51.100.10"));
     assert(!try_tcp("203.0.113.8"));
     int tcp = try_tcp("203.0.113.7");
@@ -368,6 +920,8 @@ int main(void) {
     op_put64(id, t->id);
     opq *dial = opq_dial_listener(tx, &dst.u.sa, dst.len, id, NULL);
     assert(dial && !opq_step(dial));
+    test_node_mux(dial);
+    test_paired_move(dial);
     op_addr observed = {0};
     observed.len = sizeof(observed.u.storage);
     op_pollfd pfd = {rx, POLLIN, 0};

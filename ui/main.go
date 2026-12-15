@@ -191,7 +191,7 @@ func stateText(s control.Status, v service.State) string {
 func localIPText(s control.Status) string {
 	return "本机组网 IP：" + s.LocalIP
 }
-func linkText(p control.Peer) string {
+func tunnelText(p control.Peer) string {
 	v := map[string]string{"direct": "直连", "relay": "中继", "pending": "建链中", "none": "未建链"}[p.Link]
 	if p.Link == "direct" {
 		switch {
@@ -256,6 +256,8 @@ func settings(cx *core.Scope, m *model) core.Node {
 	toggle := func() { _, op := action(m.state.Get()); m.send(cx, control.Request{Op: op}, nil) }
 	field := "h-9 px-2 rounded border border-neutral-400 text-neutral-900 bg-white"
 	return core.View{Class: "gap-2", Children: []core.Node{
+		core.Show{When: func() bool { return hasModes(m.state.Get()) },
+			Then: func(scope *core.Scope) core.Node { return modeSettings(scope, m, field) }},
 		core.Text{Content: "服务器地址（主机:端口）"},
 		core.Input{TestID: "server", Value: addr.Get, OnChange: func(v string) { edited = true; addr.Set(v) }, Placeholder: "vpn.example.com:27183", Class: field, MaxLength: 258},
 		core.Text{ContentFunc: func() string {
@@ -274,6 +276,9 @@ func screen(cx *core.Scope, m *model) core.Node {
 	return core.Scroll{Class: "flex-1", Children: []core.Node{core.View{Class: "p-4 gap-2", Children: []core.Node{
 		core.Text{Content: productLabel, Class: "text-xl font-semibold"},
 		core.Text{ContentFunc: func() string { return stateText(m.state.Get(), m.svc.Get()) }},
+		core.Show{When: func() bool { return hasModes(m.state.Get()) }, Then: func(*core.Scope) core.Node {
+			return core.Text{ContentFunc: func() string { return modeText(m.state.Get()) }, Class: "font-semibold"}
+		}},
 		core.Show{When: func() bool { return m.state.Get().LocalIP != "" }, Then: func(*core.Scope) core.Node {
 			return core.Text{ContentFunc: func() string { return localIPText(m.state.Get()) }}
 		}},
@@ -294,6 +299,9 @@ func screen(cx *core.Scope, m *model) core.Node {
 				return "更新至 " + service.ShortTag(m.updateTag.Get()) + " 并重启服务（隧道将断开）"
 			}, m.installUpdate)
 		}},
+		core.Show{When: func() bool { return m.state.Get().NodeProvider != nil }, Then: func(*core.Scope) core.Node {
+			return core.Text{ContentFunc: func() string { return providerText(m.state.Get().NodeProvider) }, Class: "text-sm"}
+		}},
 		core.Text{Content: "本机可见的对端", Class: "font-semibold"},
 		core.Show{When: func() bool { return canPingAll(m.state.Get()) }, Then: func(*core.Scope) core.Node {
 			return button("ping-all", func() string { return "测试全部直连节点延迟" }, func() { m.ping("") })
@@ -304,10 +312,21 @@ func screen(cx *core.Scope, m *model) core.Node {
 		core.Each(func() []control.Peer { return m.state.Get().Peers }, func(p control.Peer) string { return p.Name },
 			func(_ *core.Scope, peer func() control.Peer, _ func() int) core.Node {
 				label := func() string { return linkText(peer()) }
-				return core.View{Class: "flex-row gap-2", Children: []core.Node{
-					core.Text{ContentFunc: label},
-					core.Show{When: func() bool { return m.state.Get().CanPing && peer().Link == "direct" }, Then: func(*core.Scope) core.Node {
-						return button("ping-"+peer().Name, func() string { return "测延迟" }, func() { m.ping(peer().Name) })
+				details := func() string { return trafficDetails(peer().Traffic) }
+				return core.View{Class: "gap-1", Children: []core.Node{
+					core.View{Class: "flex-row gap-2", Children: []core.Node{
+						core.Text{ContentFunc: label},
+						core.Show{When: func() bool { return m.state.Get().CanPing && peer().Link == "direct" }, Then: func(*core.Scope) core.Node {
+							return button("ping-"+peer().Name, func() string {
+								if t := peer().Traffic; t != nil && t.Preferred != "direct" {
+									return "测直连延迟"
+								}
+								return "测延迟"
+							}, func() { m.ping(peer().Name) })
+						}},
+					}},
+					core.Show{When: func() bool { return details() != "" }, Then: func(*core.Scope) core.Node {
+						return core.Text{ContentFunc: details, Class: "text-sm"}
 					}},
 				}}
 			}),

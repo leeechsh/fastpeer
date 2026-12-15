@@ -8,3 +8,4 @@ dist/
 /tests/
 
 /ui/version_windows_amd64.syso
+*.relay-id

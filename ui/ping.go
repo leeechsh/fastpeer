@@ -98,7 +98,7 @@ func (m *model) ping(target string) {
 				return
 			}
 			if len(results) == 1 {
-				m.notice.Set(linkText(results[0]))
+				m.notice.Set(tunnelText(results[0]))
 				return
 			}
 			ok := 0

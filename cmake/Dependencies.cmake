@@ -25,7 +25,7 @@ if(FASTP2P_DEPS_ROOT)
   set_property(TARGET fastp2p_ngtcp2_crypto PROPERTY INTERFACE_LINK_LIBRARIES "fastp2p_ngtcp2;fastp2p_ssl")
   if(WIN32)
     set_property(TARGET fastp2p_crypto PROPERTY INTERFACE_LINK_LIBRARIES "ws2_32;crypt32;bcrypt;advapi32")
-    set_property(TARGET fastp2p_curl PROPERTY INTERFACE_LINK_LIBRARIES "ws2_32;crypt32;bcrypt;secur32;normaliz;iphlpapi;advapi32;wldap32")
+    set_property(TARGET fastp2p_curl PROPERTY INTERFACE_LINK_LIBRARIES "fastp2p_ssl;ws2_32;crypt32;bcrypt;secur32;normaliz;iphlpapi;advapi32;wldap32")
     # miniupnpc's static archive calls Winsock and the IP helper API directly
     # (in6addr_any, getnameinfo, GetAdaptersAddresses). A static archive only
     # resolves those when the system libraries follow it on the link line, so

@@ -4,7 +4,7 @@
 
 FastPeer connects computers and servers on different networks through a virtual IPv4 network. Two devices behind NAT can establish a direct tunnel and reach each other by their overlay IPs for SSH, remote desktop, or other services. To expose individual services, the client also supports TCP/UDP port forwarding and a SOCKS5 proxy.
 
-The default gateway at `fastpeer.cslee.cc:27183` authenticates devices, distributes overlay configuration, and exchanges connection signals. Clients use UDP/QUIC or TCP hole punching to establish a tunnel. Traffic then flows directly between the devices. The default gateway supports direct connections only. If neither transport succeeds, the peers stay disconnected.
+The default gateway at `fastpeer.cslee.cc:27183` authenticates devices, distributes overlay configuration, and exchanges connection signals. Clients try a direct UDP/QUIC or TCP tunnel. In a mesh with [relaying enabled](docs/node-relay.zh-CN.md), authorized peers can use a private relay while the direct tunnel is being established. Clients prefer a verified direct path, then an available relay node, then the private relay. If a path fails, the client can switch to another available path.
 
 ## Install
 
@@ -34,7 +34,7 @@ To download and verify the package only, replace the final `bash` with `bash -s 
 
 1. Install FastPeer on both devices and sign in to the same overlay using the access credentials for each device.
 2. Have the gateway administrator assign a unique virtual IP to each device and configure them as peers.
-3. Open the peer list in the tray or terminal UI. It shows each known peer's name, overlay IP, and link state. Gateway login confirms the control connection. Once the peer shows a direct link, try pinging its overlay IP or connecting to a service such as SSH.
+3. Open the peer list in the tray or terminal UI. It shows each known peer's name, overlay IP, and link state. Gateway login confirms the control connection. Once the peer shows an active direct or relayed path, try pinging its overlay IP or connecting to a service such as SSH.
 
 Closing the tray or terminal UI leaves the background service running. To take a device offline temporarily, stop the service from the background service menu. Starting it again restores the saved configuration and node identity. On Linux, any local user can view status. Changing connection settings requires root or membership in the `fastpeer` group.
 
@@ -66,5 +66,7 @@ The background core executable retains the name `fastp2p`. Its log is at `/tmp/f
 FastPeer uses a C networking core and a Go/NSGo interface for the desktop tray and Linux terminal. The core is based on [FastP2P](https://github.com/windows0041/fastp2p), which draws on [OpenP2P](https://github.com/openp2p-cn/openp2p) and [EasyTier](https://github.com/EasyTier/EasyTier). FastPeer is distributed under the [MIT License](LICENSE).
 
 - To embed the core, see the [C SDK header](include/fastp2p.h) and [minimal example](examples/embed.c).
+- The 0.4.0 development branch supports [raw IPv4 callbacks and network status (Chinese)](docs/ip-io.zh-CN.md) for hosts that manage their own packet I/O without a system TUN.
+- On the 0.4.0 development branch, [run without a TUN (Chinese)](docs/no-tun.zh-CN.md) to reach overlay peers via local SOCKS5 or TCP/UDP forwarding as an unprivileged user.
 - For UI development, service permissions, and the local control interface, see the [UI guide](ui/README.md).
 - For the dependency, build, test, and packaging commands used for each platform, see the [GitHub Actions workflow](.github/workflows/build.yml). Stable releases use a `fastpeer-vX.Y.Z` tag matching `ui/VERSION` and `ui/nsgo.yaml`.
