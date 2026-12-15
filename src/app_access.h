@@ -29,7 +29,10 @@ typedef struct {
     char peer[32];
 } fp_access_target;
 int fp_access_lookup(const fastp2p_client *, const char *host, fp_access_target *);
-int fp_access_bind(fastp2p_client *, fastp2p_ip_read_fn, fastp2p_ip_write_fn, void *);
+struct curl_waitfd;
+typedef unsigned (*fp_access_wait_fn)(void *, struct curl_waitfd *, unsigned);
+int fp_access_bind(fastp2p_client *, fastp2p_ip_read_fn, fastp2p_ip_write_fn,
+                   fp_access_wait_fn, void *);
 op_socket fp_access_listener(int udp, uint16_t port);
 int fp_forward_flush(op_socket, op_buffer *);
 #endif

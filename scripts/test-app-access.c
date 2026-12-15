@@ -94,11 +94,9 @@ static void stream(bool socks) {
     }
     peer.flags = FP_ACK;
     peer.ack += 3;
-    peer.seq += 2;
+    peer.seq += 1;
     peer.data = (const uint8_t *)"reply";
     peer.length = 5;
-    assert(inject(peer)); /* gap */
-    --peer.seq;
     assert(!inject(peer));
     assert(inject(peer)); /* duplicate */
     take(fd, peer.data, peer.length);
@@ -156,6 +154,128 @@ static void lost_burst(void) {
     peer.flags |= FP_RST;
     assert(!inject(peer));
     assert(recv(fd, packet, 1, 0) <= 0);
+    close(fd);
+}
+
+/* The reverse path can deliver a later segment (including FIN) first.
+ * Exercise wrap, ACK progress behind a gap, overlap and stale ACKs. */
+static void reordered(void) {
+    int fd = local_socket(fp_access_port(access_port, 1), 0);
+    fp_segment syn = read_ip();
+    fp_segment peer = {.src = syn.dst, .dst = syn.src, .sport = syn.dport, .dport = syn.sport,
+                       .seq = UINT32_MAX - 4, .ack = syn.seq + 1, .flags = FP_SYN|FP_ACK,
+                       .window = 4096};
+    assert(!inject(peer));
+    uint32_t start = ++peer.seq;
+    assert(read_ip().ack == start);
+    assert(send(fd, "abc", 3, 0) == 3);
+    assert(read_ip().length == 3);
+    peer.flags = FP_ACK;
+    peer.ack += 3;
+    peer.seq = start + 32768;
+    peer.data = (const uint8_t *)"EFGH";
+    peer.length = 4;
+    assert(inject(peer)); /* outside the receive window */
+    assert(read_ip().ack == start);
+    peer.seq = start + 4;
+    peer.flags |= FP_FIN;
+    assert(!inject(peer));
+    assert(read_ip().ack == start);
+    assert(!inject(peer)); /* same data twice */
+    assert(read_ip().ack == start);
+    assert(recv(fd, packet, 1, MSG_DONTWAIT) < 0);
+    peer.seq = start + 2;
+    peer.flags = FP_ACK;
+    peer.ack -= 3; /* delayed data bearing a stale ACK */
+    peer.data = (const uint8_t *)"CDEF";
+    assert(!inject(peer));
+    assert(read_ip().ack == start);
+    peer.seq = start;
+    peer.data = (const uint8_t *)"ABCD";
+    assert(!inject(peer));
+    fp_segment ack = read_ip();
+    assert(ack.seq == syn.seq + 4 && ack.ack == start + 9);
+    take(fd, (const uint8_t *)"ABCDEFGH", 8);
+    assert(recv(fd, packet, 1, 0) == 0);
+    shutdown(fd, SHUT_WR);
+    fp_segment fin = read_ip();
+    assert(fin.flags == (FP_FIN|FP_ACK));
+    peer.seq = start + 9;
+    peer.ack = fin.seq + 1;
+    peer.length = 0;
+    assert(!inject(peer));
+    close(fd);
+}
+
+static void fast_retransmit(void) {
+    int fd = local_socket(fp_access_port(access_port, 1), 0);
+    fp_segment syn = read_ip();
+    fp_segment peer = {.src = syn.dst, .dst = syn.src, .sport = syn.dport, .dport = syn.sport,
+                       .seq = 900, .ack = syn.seq + 1, .flags = FP_SYN|FP_ACK,
+                       .mss = 536, .window = 4096};
+    assert(!inject(peer));
+    ++peer.seq;
+    peer.flags = FP_ACK;
+    assert(read_ip().flags == FP_ACK);
+    uint8_t payload[2144] = {1};
+    assert(send(fd, payload, sizeof(payload), 0) == sizeof(payload));
+    for (unsigned i = 0; i < 4; ++i)
+        assert(read_ip().seq == peer.ack + i * 536);
+    ++peer.window;
+    assert(!inject(peer)); /* not a duplicate ACK */
+    for (unsigned i = 0; i < 2; ++i)
+        assert(!inject(peer));
+    assert(!fp_ip_read(&client->ip_port, client->sdwan, packet));
+    assert(!inject(peer));
+    int n = fp_ip_read(&client->ip_port, client->sdwan, packet);
+    fp_segment seg;
+    assert(n == 576 && !fp_segment_decode(&seg, packet, (size_t)n));
+    assert(seg.seq == peer.ack && !memcmp(seg.data, payload, 536));
+    for (unsigned i = 0; i < 5; ++i)
+        assert(!inject(peer));
+    assert(!fp_ip_read(&client->ip_port, client->sdwan, packet));
+    peer.ack += sizeof(payload);
+    assert(!inject(peer));
+    peer.flags |= FP_RST;
+    assert(!inject(peer));
+    close(fd);
+}
+
+/* A full receive window delivered backwards, crossing the ring and the
+ * sequence wrap. An off-sequence reset cannot discard the pending bytes. */
+static void reverse_window(void) {
+    int fd = local_socket(fp_access_port(access_port, 1), 0);
+    fp_segment syn = read_ip();
+    fp_segment peer = {.src = syn.dst, .dst = syn.src, .sport = syn.dport, .dport = syn.sport,
+                       .seq = UINT32_MAX - 8705, .ack = syn.seq + 1, .flags = FP_SYN|FP_ACK,
+                       .window = 4096};
+    assert(!inject(peer));
+    uint32_t start = ++peer.seq;
+    assert(read_ip().ack == start);
+    static uint8_t payload[32768], result[32768];
+    for (size_t i = 0; i < sizeof(payload); ++i)
+        payload[i] = (uint8_t)(i ^ (i >> 9));
+    for (int round = 0; round < 3; ++round) {
+        for (int i = 31; i >= 0; --i) {
+            peer.seq = start + i * 1024;
+            peer.data = payload + i * 1024;
+            peer.length = 1024;
+            peer.flags = FP_ACK;
+            assert(!inject(peer));
+            if (i == 16) {
+                peer.flags |= FP_RST;
+                assert(inject(peer));
+            }
+        }
+        start += sizeof(payload);
+        assert(read_ip().ack == start);
+        receive_local(fd, result, sizeof(result));
+        assert(!memcmp(payload, result, sizeof(result)));
+    }
+    peer.flags = FP_RST|FP_ACK;
+    peer.seq = start;
+    peer.length = 0;
+    assert(!inject(peer));
     close(fd);
 }
 
@@ -237,6 +357,9 @@ int main(void) {
     stream(true);
     stream(false);
     lost_burst();
+    reordered();
+    fast_retransmit();
+    reverse_window();
     datagrams();
     fd = local_socket(fp_access_port(access_port, 1), 0);
     fp_segment s = read_ip();

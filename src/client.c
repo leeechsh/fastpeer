@@ -1026,6 +1026,7 @@ struct fastp2p_client {
     fp_sdwan *sdwan;
     fp_ip_port ip_port;
     bool app_only;
+    fp_access_wait_fn access_wait;
     sdwan_lan_probe sdwan_probes[SDWAN_LAN_PROBE_SLOTS];
     uint64_t sdwan_report_at;
     uint64_t sdwan_retry_at, sdwan_retry_delay;
@@ -31631,10 +31632,11 @@ int fp_access_lookup(const fastp2p_client *c, const char *host, fp_access_target
 }
 
 int fp_access_bind(fastp2p_client *c, fastp2p_ip_read_fn read_ip,
-                   fastp2p_ip_write_fn write_ip, void *user) {
+                   fastp2p_ip_write_fn write_ip, fp_access_wait_fn wait, void *user) {
     int rc = fastp2p_client_set_ip_io(c, read_ip, write_ip, user);
     if (!rc) {
         c->app_only = true;
+        c->access_wait = wait;
         c->auto_port_mapping = 0;
     }
     return rc;
@@ -31670,6 +31672,7 @@ int fastp2p_client_set_ip_io(fastp2p_client *c, fastp2p_ip_read_fn read_ip,
         return FASTP2P_EINVAL;
     if (c->running || c->in_callback || c->stepping || fp_sdwan_active(c->sdwan))
         return FASTP2P_ESTATE;
+    c->access_wait = NULL;
     c->ip_port = (fp_ip_port){read_ip, write_ip, read_ip ? user : NULL};
     return FASTP2P_OK;
 }
@@ -33215,6 +33218,8 @@ int fastp2p_client_step(fastp2p_client *c, unsigned wait_ms) {
                 }
             }
         }
+        if (c->access_wait && count < POLL_EXTRA_CAP)
+            count += c->access_wait(c->ip_port.user, extra + count, POLL_EXTRA_CAP - count);
         int events;
         int poll_ms = (int)wait_ms;
 #if defined(_WIN32)

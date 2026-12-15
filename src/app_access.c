@@ -4,12 +4,24 @@
 #include "app_packet.h"
 #include "secure.h"
 #include "socks.h"
+#include <curl/curl.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define SECOND UINT64_C(1000000000)
 #define RETRY (SECOND / 2)
 #define WINDOW 32768u
+/* Only allocate for a stream with a hole. Index by sequence number modulo
+ * WINDOW so gaps spanning UINT32_MAX need no special case. The right edge
+ * stays fixed when contiguous bytes move from this cache into down. */
+_Static_assert((WINDOW & (WINDOW - 1)) == 0, "receive ring size");
+typedef struct {
+    uint8_t bytes[WINDOW], present[WINDOW / 8];
+    unsigned count;
+    uint32_t fin_seq;
+    bool fin;
+} reorder;
+
 enum phase { UNUSED, GREETING, OPENING, STREAM, DRAIN, ASSOC, DATAGRAM };
 typedef struct {
     enum phase phase;
@@ -19,7 +31,12 @@ typedef struct {
     fp_access_target target;
     uint16_t local_port, port;
     uint64_t deadline, retry, rto;
+    uint64_t sample_at, srtt, variance;
+    uint32_t sample_end;
+    unsigned dupacks;
+    bool resend;
     op_buffer up, down;
+    reorder *pending;
     uint32_t base, next_rx;
     /* flight is the ACK high-water mark relative to base. During recovery
      * cursor can move back without invalidating a delayed cumulative ACK. */
@@ -87,6 +104,7 @@ static void release(fp_access *a, flow *f) {
     }
     if (f->fd >= 0)
         op_close(f->fd);
+    free(f->pending);
     op_buffer_clear(&f->up);
     op_buffer_clear(&f->down);
     *f = (flow){0};
@@ -229,7 +247,7 @@ static void pump_flow(fp_access *a, flow *f, uint64_t now) {
     size_t space = WINDOW - op_buffer_size(&f->up);
     if (!space || f->eof)
         return;
-    uint8_t buf[8192];
+    uint8_t buf[WINDOW];
     op_ssize n = op_recv(f->fd, buf, space < sizeof(buf) ? space : sizeof(buf), MSG_DONTWAIT);
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
         return;
@@ -277,6 +295,32 @@ void fp_access_pump(fp_access *a) {
         pump_flow(a, &a->flows[i], now);
 }
 
+/* Take at most one unambiguous RTT sample per flight. Retransmissions
+ * invalidate the sample. Keep conservative bounds for a sudden path change. */
+static uint64_t retry_delay(const flow *f) {
+    if (!f->srtt)
+        return RETRY;
+    uint64_t delay = f->srtt + 4 * f->variance;
+    if (delay < SECOND / 5)
+        return SECOND / 5;
+    return delay > 4 * SECOND ? 4 * SECOND : delay;
+}
+
+static void sample_ack(flow *f, uint32_t ack, uint64_t now) {
+    if (!f->sample_at || (int32_t)(ack - f->sample_end) < 0)
+        return;
+    uint64_t rtt = now - f->sample_at;
+    f->sample_at = 0;
+    if (!f->srtt) {
+        f->srtt = rtt;
+        f->variance = rtt / 2;
+    } else {
+        uint64_t error = f->srtt > rtt ? f->srtt - rtt : rtt - f->srtt;
+        f->variance = (3 * f->variance + error) / 4;
+        f->srtt = (7 * f->srtt + rtt) / 8;
+    }
+}
+
 /* Active-open TCP only. Keep unacknowledged bytes across route changes.
  * Go back to the first unacknowledged segment on timeout. No SACK or scaling. */
 static int tcp_out(flow *f, uint8_t *packet, size_t cap, uint64_t now) {
@@ -295,11 +339,13 @@ static int tcp_out(flow *f, uint8_t *packet, size_t cap, uint64_t now) {
         s.flags = FP_ACK;
         s.ack = f->next_rx;
         if (timeout) {
+            f->resend = false;
             f->cursor = 0;
             f->cwnd = f->mss;
             limit = f->window < f->cwnd ? f->window : f->cwnd;
         }
-        unsigned offset = f->cursor;
+        bool fast = f->resend && limit && f->flight;
+        unsigned offset = fast ? 0 : f->cursor;
         s.seq += offset;
         if (offset < size && (offset < limit || (timeout && !limit))) {
             size_t room = limit ? limit - offset : 1;
@@ -309,7 +355,21 @@ static int tcp_out(flow *f, uint8_t *packet, size_t cap, uint64_t now) {
             if (s.length > f->mss)
                 s.length = f->mss;
             s.data = f->up.data + f->up.offset + offset;
-            f->cursor += (unsigned)s.length;
+            if (fast) {
+                /* Repair only the hole. Do not rewind the send cursor. */
+                if (s.length > f->flight)
+                    s.length = f->flight;
+                f->resend = false;
+                f->retry = now + f->rto;
+            } else {
+                f->cursor += (unsigned)s.length;
+            }
+            if (offset < f->flight || timeout) {
+                f->sample_at = 0;
+            } else if (!f->sample_at) {
+                f->sample_at = now;
+                f->sample_end = s.seq + (uint32_t)s.length;
+            }
             if (f->cursor > f->flight)
                 f->flight = f->cursor;
             s.flags |= FP_PSH;
@@ -325,14 +385,80 @@ static int tcp_out(flow *f, uint8_t *packet, size_t cap, uint64_t now) {
         }
     }
     if (s.length || (s.flags & (FP_SYN | FP_FIN))) {
-        if (timeout && f->rto < 4 * SECOND)
-            f->rto *= 2;
+        if (timeout)
+            f->rto = f->rto < 2 * SECOND ? 2 * f->rto : 4 * SECOND;
         if (!f->retry || timeout)
             f->retry = now + f->rto;
     }
     f->advertised = s.window;
     f->ack = false;
     return fp_segment_encode(&s, packet, cap);
+}
+
+static int receive_data(flow *f, const fp_segment *s) {
+    f->ack = true;
+    if (f->peer_fin)
+        return -1;
+    unsigned skip = 0;
+    if ((int32_t)(s->seq - f->next_rx) < 0)
+        skip = f->next_rx - s->seq;
+    if (skip > s->length || (skip == s->length && !(s->flags & FP_FIN)))
+        return -1;
+    size_t space = WINDOW - op_buffer_size(&f->down);
+    unsigned offset = s->seq + skip - f->next_rx;
+    if (offset >= space)
+        return -1;
+    size_t n = s->length - skip;
+    bool fin = (s->flags & FP_FIN) && offset + n < space;
+    if (n > space - offset)
+        n = space - offset;
+    if (!offset && !f->pending) {
+        if (n && op_buffer_add(&f->down, s->data + skip, n, WINDOW))
+            return -1;
+        f->next_rx += (uint32_t)n + fin;
+        f->peer_fin = fin;
+        return 0;
+    }
+    if (!f->pending && !(f->pending = calloc(1, sizeof(reorder))))
+        return -1;
+    reorder *q = f->pending;
+    if (fin && !q->fin) {
+        q->fin = true;
+        q->fin_seq = s->seq + (uint32_t)s->length;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        unsigned pos = (f->next_rx + offset + i) & (WINDOW - 1);
+        uint8_t bit = (uint8_t)(1u << (pos & 7));
+        if (!(q->present[pos / 8] & bit)) {
+            q->present[pos / 8] |= bit;
+            q->bytes[pos] = s->data[skip + i];
+            ++q->count;
+        }
+    }
+    while (q->count && (!q->fin || f->next_rx != q->fin_seq)) {
+        unsigned pos = f->next_rx & (WINDOW - 1);
+        unsigned end = pos;
+        while (end < WINDOW && (q->present[end / 8] & (1u << (end & 7))) &&
+               (!q->fin || f->next_rx + (end - pos) != q->fin_seq))
+            ++end;
+        if (end == pos)
+            break;
+        if (op_buffer_add(&f->down, q->bytes + pos, end - pos, WINDOW))
+            return -1;
+        q->count -= end - pos;
+        f->next_rx += end - pos;
+        for (unsigned j = pos; j < end; ++j)
+            q->present[j / 8] &= (uint8_t)~(1u << (j & 7));
+    }
+    if (q->fin && f->next_rx == q->fin_seq) {
+        ++f->next_rx;
+        f->peer_fin = true;
+    }
+    if (f->peer_fin || (!q->count && !q->fin)) {
+        free(q);
+        f->pending = NULL;
+    }
+    return 0;
 }
 
 static int tcp_in(fp_access *a, flow *f, const fp_segment *s, uint64_t now) {
@@ -359,7 +485,13 @@ static int tcp_in(fp_access *a, flow *f, const fp_segment *s, uint64_t now) {
         f->rto = RETRY;
         f->ack = true;
     } else {
-        if (s->seq != f->next_rx || (s->flags & FP_SYN)) {
+        /* An in-window segment may acknowledge outbound bytes even if it
+         * doesn't fill the current receive hole. Never accept an off-seq RST. */
+        int32_t delta = (int32_t)(s->seq - f->next_rx);
+        size_t space = WINDOW - op_buffer_size(&f->down);
+        if ((s->flags & FP_SYN) || (delta && ((s->flags & FP_RST) ||
+            (delta > 0 ? (unsigned)delta >= space :
+             f->next_rx - s->seq >= s->length + !!(s->flags & FP_FIN))))) {
             f->ack = true;
             return -1;
         }
@@ -368,10 +500,27 @@ static int tcp_in(fp_access *a, flow *f, const fp_segment *s, uint64_t now) {
             return 0;
         }
         unsigned advanced = s->ack - f->base;
-        if (!(s->flags & FP_ACK) || advanced > f->flight + (f->fin_sent && !f->fin_acked))
+        if (!(s->flags & FP_ACK) || (int32_t)advanced > (int32_t)(f->flight + (f->fin_sent && !f->fin_acked)))
             return -1;
-        f->window = s->window;
+        /* Count only pure duplicate ACKs. Ignore window updates, stale ACKs,
+         * and extra duplicates for a hole already retransmitted. */
+        if (!advanced && !delta && !s->length && s->flags == FP_ACK &&
+            f->flight && f->window && s->window == f->window && f->dupacks < 3 &&
+            ++f->dupacks == 3) {
+            f->resend = true;
+            f->cwnd = f->flight / 2;
+            if (f->cwnd < 2 * f->mss)
+                f->cwnd = 2 * f->mss;
+        }
+        /* A delayed segment may carry an obsolete ACK and useful data. */
+        if ((int32_t)advanced < 0)
+            advanced = 0;
+        else if (advanced || !delta)
+            f->window = s->window;
         if (advanced) {
+            sample_ack(f, s->ack, now);
+            f->dupacks = 0;
+            f->resend = false;
             f->base = s->ack;
             if (f->fin_sent) {
                 f->fin_acked = true;
@@ -382,21 +531,13 @@ static int tcp_in(fp_access *a, flow *f, const fp_segment *s, uint64_t now) {
                 if (f->cwnd < WINDOW)
                     f->cwnd += advanced < f->mss ? advanced : f->mss;
             }
-            f->rto = RETRY;
-            f->retry = f->flight ? now + RETRY : 0;
+            f->rto = retry_delay(f);
+            f->retry = f->flight ? now + f->rto : 0;
         }
     }
     f->deadline = now + 600 * SECOND;
-    if (s->length || (s->flags & FP_FIN)) {
-        f->ack = true;
-        if (f->peer_fin || op_buffer_add(&f->down, s->data, s->length, WINDOW))
-            return -1;
-        f->next_rx += (uint32_t)s->length;
-        if (s->flags & FP_FIN) {
-            f->peer_fin = true;
-            ++f->next_rx;
-        }
-    }
+    if (s->length || (s->flags & FP_FIN))
+        return receive_data(f, s);
     return 0;
 }
 
@@ -522,6 +663,29 @@ static int write_packet(void *user, const uint8_t *packet, size_t length) {
     return -1;
 }
 
+/* The SDK core borrows this callback only for the CLI IP adapter. Include
+ * local readiness in the existing curl poll instead of shortening idle sleeps.
+ * A full send buffer or half-closed socket must not spin the main loop. */
+static unsigned access_wait(void *user, struct curl_waitfd *out, unsigned cap) {
+    fp_access *a = user;
+    unsigned n = 0;
+    for (unsigned i = 0; i < a->config.count && n < cap; ++i)
+        if (a->config.rules[i].kind != FP_ACCESS_UDP)
+            out[n++] = (struct curl_waitfd){.fd = (curl_socket_t)a->sockets[i],
+                                           .events = CURL_WAIT_POLLIN};
+    for (unsigned i = 0; i < FP_ACCESS_FLOWS && n < cap; ++i) {
+        const flow *f = &a->flows[i];
+        if (!f->phase || f->fd < 0)
+            continue;
+        short events = op_buffer_size(&f->down) ? CURL_WAIT_POLLOUT : 0;
+        if (f->phase != DRAIN && !f->eof && op_buffer_size(&f->up) < WINDOW)
+            events |= CURL_WAIT_POLLIN;
+        if (events)
+            out[n++] = (struct curl_waitfd){.fd = (curl_socket_t)f->fd, .events = events};
+    }
+    return n;
+}
+
 fp_access *fp_access_open(fastp2p_client *client, const fp_access_config *cfg) {
     if (!cfg || !cfg->count || cfg->count > FP_ACCESS_LISTENERS)
         return NULL;
@@ -539,7 +703,7 @@ fp_access *fp_access_open(fastp2p_client *client, const fp_access_config *cfg) {
         }
         a->config.rules[a->config.count++] = *r;
     }
-    if (fp_access_bind(client, read_packet, write_packet, a)) {
+    if (fp_access_bind(client, read_packet, write_packet, access_wait, a)) {
         fp_access_close(a);
         return NULL;
     }
