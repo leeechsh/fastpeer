@@ -64,6 +64,110 @@ static int has_endpoint(const op_addr *targets, unsigned n, const char *ip, uint
     return 0;
 }
 
+/* Replay the 62418/4741 discrepancy with synthetic public endpoints. */
+static void test_udp_verification(void) {
+    fastp2p_client *c = calloc(1, sizeof(*c));
+    assert(c);
+    tunnel *t = &c->tunnels[0], *peer = &c->tunnels[1];
+    const uint64_t now = mono();
+    t->peer_id = 42;
+    t->transport = FASTP2P_TRANSPORT_QUIC;
+    strcpy(t->mode, "udppunch");
+    t->family = OP_FAM_V4;
+    t->state = T_PUNCH;
+    t->local_port = 62418;
+    t->mapped_port = t->mapped_ports[OP_FAM_V4] = 4741;
+    strcpy(t->mapped_ip, "203.0.113.7");
+    c->nat[OP_FAM_V4].type = NAT_UNKNOWN;
+    c->gateway_addr[OP_FAM_V4] = endpoint("198.18.0.5", 27180);
+    assert(udp_verify_needed(c, t));
+    t->lan = 1;
+    assert(!udp_verify_needed(c, t));
+    t->lan = 0;
+    t->family = OP_FAM_V6;
+    assert(!udp_verify_needed(c, t));
+    t->family = OP_FAM_V4;
+    c->gateway_addr[OP_FAM_V4] = endpoint("192.0.2.1", 27180);
+    assert(!udp_verify_needed(c, t));
+    c->udp_multi_egress_preserved = 1;
+    assert(udp_verify_needed(c, t));
+    c->udp_multi_egress_preserved = 0;
+    /* A delayed STUN reply must
+     * neither consume the first-packet log nor inhibit fallback. */
+    int pair[2];
+    assert(!socketpair(AF_UNIX, SOCK_DGRAM, 0, pair));
+    assert(!fcntl(pair[0], F_SETFL, O_NONBLOCK));
+    t->id = 42;
+    t->fd = pair[0];
+    uint8_t stun[32] = {1, 1, 0, 12, 0x21, 0x12, 0xa4, 0x42};
+    assert(send(pair[1], stun, sizeof(stun), 0) == sizeof(stun));
+    op_addr other = endpoint("203.0.113.1", 3000);
+    read_udp_punch(c, 0, other, NULL, now);
+    assert(!t->punch_rx_logged && t->state == T_PUNCH);
+    op_close(pair[0]);
+    op_close(pair[1]);
+    t->fd = -1;
+    t->punch_rx_logged = 1;
+    assert(!mapping_retry(c, t, now, 1));
+    t->punch_rx_logged = 0;
+    t->path_count = 1;
+    assert(!mapping_retry(c, t, now, 1));
+    t->path_count = 0;
+    assert(mapping_retry(c, t, now, 1) == 1);
+    assert(mapping_retry(c, t, now, 1) == 2);
+    t->peer_id = 43;
+    assert(!mapping_retry(c, t, now, 0));
+    t->peer_id = 42;
+    t->node_grant = 1;
+    assert(!mapping_retry(c, t, now, 0));
+    t->node_grant = 0;
+    t->mapping_misses = (uint8_t)mapping_retry(c, t, now, 0);
+    assert(udp_verify_needed(c, t));
+    assert(!mapping_retry(c, t, now + 121 * NS, 0));
+    mapping_retry(c, t, now, -1);
+    assert(!mapping_retry(c, t, now, 0));
+
+    udp_blade_sample *s = &t->udp_sample;
+    s->verify_mapping = 1;
+    s->probe_count = s->blade_count = 3;
+    s->blade_done[0] = 1;
+    s->blade_mapped[0] = endpoint("203.0.113.7", 62418);
+    assert(!udp_direct_mapping(c, t, now));
+    s->blade_done[1] = 1;
+    s->blade_mapped[1] = endpoint("198.51.100.3", 7012);
+    assert(!udp_direct_mapping(c, t, now) && t->mapped_port == 4741);
+    s->blade_done[2] = 1;
+    s->blade_mapped[2] = endpoint("198.51.100.4", 62418);
+    assert(udp_direct_mapping(c, t, now));
+    assert(t->mapped_port == 62418 && t->verified_exits == 2);
+    assert(!strcmp(t->mapped_ip, "198.51.100.4"));
+    assert(t->udp_pool_blade_count == 3 && t->udp_pool_blades[2].port == 4741);
+    json_object *j = json_object_new_object();
+    assert(announce_sym_window(c, t, j, OP_FAM_V4) == 2);
+    learn_sym_window_client(c, peer, j);
+    assert(peer->peer_udp_blade_count == 3 && peer->sym_base == 62418);
+    assert(!peer->peer_udp_multi_egress_preserved && !peer->peer_udp_addr_only);
+    assert(peer->peer_path_check && !t->own_udp_multi_egress_preserved);
+    t->peer_path_check = t->udp_punch_order = t->udp_punch_role = 1;
+    t->udp_punch_kind = t->udp_peer_kind = 2;
+    t->sym_count = t->peer_udp_blade_count = 1;
+    assert(udp_path_enabled(t));
+    json_object_put(j);
+    j = json_object_new_object();
+    t->mapping_misses = 0;
+    assert(announce_sym_window(c, t, j, OP_FAM_V4) == 2);
+    assert(op_integer(j, "udpAddrOnly") == 1);
+    json_object_put(j);
+    /* Only an entirely port-preserving pool may opt out of path checks. */
+    j = json_object_new_object();
+    t->udp_pool_blade_count = t->verified_exits;
+    assert(announce_sym_window(c, t, j, OP_FAM_V4) == 2);
+    assert(op_integer(j, "udpMultiEgressPreserved") == 1);
+    assert(t->own_udp_multi_egress_preserved && !udp_path_enabled(t));
+    json_object_put(j);
+    free(c);
+}
+
 static void test_egress(void) {
     fastp2p_client *c = calloc(1, sizeof(*c));
     assert(c);
@@ -669,6 +773,7 @@ static void test_node_mux(opq *quic) {
 }
 
 int main(void) {
+    test_udp_verification();
     test_egress();
     test_mixed_tcp_mapping();
     test_mixed_tcp_connect();

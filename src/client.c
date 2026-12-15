@@ -418,6 +418,7 @@ typedef struct {
     op_socket fd_alt;
     uint8_t has_fd_alt;
     uint8_t borrowed_probe_fd;
+    uint8_t verify_mapping;
     uint8_t wave2_pending;
     uint8_t wave2_sent;
     int subpool_mode;
@@ -596,6 +597,7 @@ typedef struct {
     int udp_peer_kind;
     int punch_logged;
     int punch_rx_logged, punch_tx_logged;
+    uint8_t verified_exits, mapping_misses;
     int udp_dual_punch, udp_peer_cone;
     int udp_own_addr_only, peer_udp_addr_only, peer_udp_dest_hashed;
     uint8_t own_udp_multi_egress_preserved, peer_udp_multi_egress_preserved;
@@ -1042,6 +1044,11 @@ struct fastp2p_client {
     uint8_t tcp_upstream_cap_low;
     uint64_t tcp_upstream_cap_until;
     char tcp_upstream_cap_ip[OP_ADDR_TEXT];
+    struct {
+        uint64_t peer, until;
+        unsigned misses;
+        bool node;
+    } mapping_retry[32];
     uint64_t udp_s17_peer_id;
     uint64_t udp_s17_until;
     char udp_s17_peer[32];
@@ -4148,6 +4155,11 @@ static void report_mapping_probe(fastp2p_client *c, tunnel *t, int family, const
 static int start_probe(fastp2p_client *c, int index) {
     tunnel *t = &c->tunnels[index];
     probe_socket_close(t);
+    if (t->verified_exits) {
+        t->udp_pool_blade_count = 0;
+        t->udp_sample_at = 0;
+    }
+    t->verified_exits = t->mapping_misses = 0;
     t->egress_count = 0;
     for (int i = 0; i < OP_FAM_COUNT; ++i) {
         t->probes[i] = (nat_probe){.fd = -1};
@@ -4552,6 +4564,60 @@ static fp_tcp_family *tcp_mixed_sample_start(const fastp2p_client *c, const op_a
     return s;
 }
 
+/* A failed relay leg must not change the direct path's mapping strategy. */
+static unsigned mapping_retry(fastp2p_client *c, const tunnel *t, uint64_t now, int change) {
+    uint64_t key = priv_probe_peer_key(t);
+    if (!key || t->lan || !udp_punch_allowed(t) || strcmp(t->mode, "udppunch") ||
+        t->transport != FASTP2P_TRANSPORT_QUIC || t->family != OP_FAM_V4)
+        return 0;
+    unsigned slot = 0;
+    for (unsigned i = 0; i < sizeof(c->mapping_retry) / sizeof(c->mapping_retry[0]); ++i) {
+        if (c->mapping_retry[i].peer == key && c->mapping_retry[i].node == !!t->node_grant) {
+            slot = i;
+            break;
+        }
+        if (c->mapping_retry[i].until < c->mapping_retry[slot].until)
+            slot = i;
+    }
+    bool hit = c->mapping_retry[slot].peer == key &&
+               c->mapping_retry[slot].node == !!t->node_grant && now < c->mapping_retry[slot].until;
+    unsigned misses = hit ? c->mapping_retry[slot].misses : 0;
+    if (change < 0 && hit) {
+        memset(&c->mapping_retry[slot], 0, sizeof(c->mapping_retry[slot]));
+        return 0;
+    }
+    if (change > 0 && t->state == T_PUNCH && !t->punch_rx_logged && !t->node_progress &&
+        !t->path_count && !t->feedback_count && !t->udp_sub0_seen && !t->udp_sub1_seen) {
+        c->mapping_retry[slot].peer = key;
+        c->mapping_retry[slot].node = !!t->node_grant;
+        c->mapping_retry[slot].until = now + 120 * NS;
+        if (misses < 255u)
+            ++misses;
+        c->mapping_retry[slot].misses = misses;
+    }
+    return misses;
+}
+
+static bool udp_verify_needed(const fastp2p_client *c, const tunnel *t) {
+    if (t->transport != FASTP2P_TRANSPORT_QUIC || t->lan || t->family != OP_FAM_V4 ||
+        !udp_punch_allowed(t) || strcmp(t->mode, "udppunch") || !t->mapped_port ||
+        !fastp2p_env_enabled("FASTP2P_UDP_RECOVERY", 1))
+        return false;
+    if (op_addr_is_fake_ipv4(&c->gateway_addr[OP_FAM_V4]) || t->mapping_misses >= 2)
+        return true;
+    if (!t->local_port || t->local_port == t->mapped_port)
+        return false;
+    if (c->udp_multi_egress_preserved)
+        return true;
+    unsigned preserved = 0;
+    for (unsigned i = 0; i < c->udp_pool_witness_count && i < FP_TCP_PROBE_MAX; ++i)
+        if (c->udp_pool_witness_local_port >= 1024 &&
+            op_addr_port(&c->udp_pool_witness_mapped[i]) == c->udp_pool_witness_local_port)
+            ++preserved;
+    return preserved >= 2;
+}
+
+static int udp_verify_start(fastp2p_client *, tunnel *, uint64_t);
 static int probe_round(fastp2p_client *c, int index, uint64_t now) {
     tunnel *t = &c->tunnels[index];
     int pending = 0, answered = 0;
@@ -5049,6 +5115,18 @@ static int probe_round(fastp2p_client *c, int index, uint64_t now) {
                                        : 2 * NS);
             return 0;
         }
+    }
+    t->mapping_misses = (uint8_t)mapping_retry(c, t, now, 0);
+    if (udp_verify_needed(c, t)) {
+        char note[160];
+        int started = udp_verify_start(c, t, now);
+        snprintf(note, sizeof(note), "UDP verification %s: fake=%u nat=%d targets=%u misses=%u leg=%s",
+                 started ? "started" : "unavailable", (unsigned)op_addr_is_fake_ipv4(&c->gateway_addr[OP_FAM_V4]),
+                 (int)c->nat[OP_FAM_V4].type, started ? (unsigned)t->udp_sample.probe_count : 0u,
+                 t->mapping_misses, t->node_grant ? "node" : "direct");
+        emit(c, FASTP2P_EVENT_TUNNEL, t->id, 0, note);
+        if (started)
+            return 0;
     }
     if (adopt == OP_FAM_V4 && t->transport == FASTP2P_TRANSPORT_QUIC && !t->lan &&
         udp_window_allowed(t) && !strcmp(t->mode, "udppunch") &&
@@ -10473,6 +10551,40 @@ static unsigned detect_udp_multi_pba_blocks(const fastp2p_client *c, const tunne
         return 0;
     return bcnt;
 }
+static void publish_udp_blades(const fastp2p_client *c, tunnel *t, json_object *j) {
+    if (!t->udp_pool_blade_count)
+        return;
+    json_object *ublades = json_object_new_array();
+    if (!ublades)
+        return;
+    /* The legacy preserved flag disables negotiated path confirmation on
+     * both sides. A gateway fallback with another port is a mixed pool. */
+    bool preserved = t->verified_exits ? t->verified_exits > 1 : c->udp_multi_egress_preserved;
+    for (unsigned i = 0; i < t->udp_pool_blade_count && i < TCP_POOL_ADDR_MAX; ++i) {
+        const tcp_blade *blade = &t->udp_pool_blades[i];
+        char text[OP_ADDR_TEXT];
+        if (!blade->port || !valid_egress_v4(c, &blade->addr) ||
+            op_addr_text(&blade->addr, text, sizeof(text)))
+            continue;
+        if (t->verified_exits && blade->port != t->local_port)
+            preserved = false;
+        json_object_array_add(ublades, json_object_new_string(text));
+        json_object_array_add(ublades, json_object_new_int((int32_t)blade->port));
+        json_object_array_add(ublades, json_object_new_int((int32_t)blade->rate));
+    }
+    if (json_object_array_length(ublades) < 3) {
+        json_object_put(ublades);
+        return;
+    }
+    json_object_object_add(j, "udpPoolBlades", ublades);
+    if (t->transport == FASTP2P_TRANSPORT_QUIC && fastp2p_env_enabled("FASTP2P_UDP_RECOVERY", 1))
+        op_ju(j, "udpPathCheck", 1);
+    if (preserved) {
+        t->own_udp_multi_egress_preserved = 1;
+        op_ju(j, "udpMultiEgressPreserved", 1);
+    }
+}
+
 static int announce_sym_window(fastp2p_client *c, tunnel *t, json_object *j, int family) {
     t->udp_own_addr_only = 0;
     t->own_udp_split_eim = 0;
@@ -10489,6 +10601,21 @@ static int announce_sym_window(fastp2p_client *c, tunnel *t, json_object *j, int
     if (t->transport != FASTP2P_TRANSPORT_QUIC || t->lan || !udp_window_allowed(t) || !t->mapped_port)
         return 0;
     int index = family >= 0 && family < OP_FAM_COUNT ? family : OP_FAM_V4;
+    if (index == OP_FAM_V4 && t->verified_exits) {
+        op_ju(j, "symBase", t->mapped_port);
+        op_ju(j, "symCount", SYM_WINDOW_HARD);
+        op_ju(j, "symUp", 1);
+        op_ju(j, "symSplit", 1);
+        publish_udp_blades(c, t, j);
+        /* Withdraw the sender preference after two misses. Both peers then
+         * use the same ordered planner, including peers running 0.3.0. */
+        if (t->local_port == t->mapped_port && !(t->mapping_misses & 2u)) {
+            t->udp_own_addr_only = 1;
+            op_ju(j, "udpAddrOnly", 1);
+        }
+        publish_sample_age(t->udp_sample_at, j);
+        return 2;
+    }
     if (index == OP_FAM_V4 && t->mapped_ip[0] && t->udp_pool_blade_count == 0) {
         udp_pba_env_note(c, t->mapped_ip, t->mapped_port);
         for (int i = 0; i < UDP_MAPPING_SAMPLES; ++i)
@@ -10676,31 +10803,7 @@ static int announce_sym_window(fastp2p_client *c, tunnel *t, json_object *j, int
         if (index == OP_FAM_V4 && t->udp_pool_blade_count == 0 && pub_rate > 0)
             op_ju(j, "symRate", pub_rate);
     }
-    if (t->udp_pool_blade_count > 0) {
-        json_object *ublades = json_object_new_array();
-        if (ublades) {
-            for (unsigned i = 0; i < t->udp_pool_blade_count && i < TCP_POOL_ADDR_MAX; ++i) {
-                char text[OP_ADDR_TEXT];
-                if (!t->udp_pool_blades[i].port || !valid_egress_v4(c, &t->udp_pool_blades[i].addr) ||
-                    op_addr_text(&t->udp_pool_blades[i].addr, text, sizeof(text)))
-                    continue;
-                json_object_array_add(ublades, json_object_new_string(text));
-                json_object_array_add(ublades, json_object_new_int((int32_t)t->udp_pool_blades[i].port));
-                json_object_array_add(ublades, json_object_new_int((int32_t)t->udp_pool_blades[i].rate));
-            }
-            if (json_object_array_length(ublades) >= 3) {
-                json_object_object_add(j, "udpPoolBlades", ublades);
-                if (t->transport == FASTP2P_TRANSPORT_QUIC &&
-                    fastp2p_env_enabled("FASTP2P_UDP_RECOVERY", 1))
-                    op_ju(j, "udpPathCheck", 1);
-                if (c->udp_multi_egress_preserved) {
-                    t->own_udp_multi_egress_preserved = 1;
-                    op_ju(j, "udpMultiEgressPreserved", 1);
-                }
-            } else
-                json_object_put(ublades);
-        }
-    }
+    publish_udp_blades(c, t, j);
     if (index == OP_FAM_V4) {
         if (c->nat[OP_FAM_V4].udp_addr_only == 1) {
             t->udp_own_addr_only = 1;
@@ -16544,6 +16647,7 @@ static void tunnel_active(fastp2p_client *c, int index) {
         c->tcp_syn_drain_armed = 0;
     if (t->transport == FASTP2P_TRANSPORT_QUIC && !t->lan && !t->relay_wait)
         clear_peer_udp_s17(c, t);
+    mapping_retry(c, t, mono(), -1);
     op_buffer_clear(&t->alternate_rx);
     emit(c, FASTP2P_EVENT_TUNNEL, t->id, 0,
          t->transport == FASTP2P_TRANSPORT_TCP ? "TCP tunnel connected" : "QUIC tunnel connected");
@@ -17088,6 +17192,8 @@ static bool node_park(fastp2p_client *c, int ti, uint64_t now, bool shared) {
     fp_node_dial *d = node_dial(c, 0);
     if (!d || node_dial(c, old->node_grant))
         return false;
+    if (!shared)
+        mapping_retry(c, old, now, 1);
     d->grant = old->node_grant;
     d->session = old->session;
     d->until = old->node_until;
@@ -21516,13 +21622,35 @@ static int udp_blade_sample_start(fastp2p_client *c, tunnel *t, uint64_t now) {
 static int udp_direct_mapping(fastp2p_client *c, tunnel *t, uint64_t now) {
     const udp_blade_sample *s = &t->udp_sample;
     tcp_blade fresh[TCP_POOL_ADDR_MAX] = {0};
-    unsigned count = 0;
+    unsigned count = 0, valid = 0, preserved = 0;
+    for (unsigned i = 0; i < s->blade_count && i < TCP_POOL_ADDR_MAX; ++i) {
+        const op_addr *a = &s->blade_mapped[i];
+        if (s->blade_done[i] && valid_egress_v4(c, a) && op_addr_port(a) >= 1024) {
+            ++valid;
+            preserved += op_addr_port(a) == t->local_port;
+        }
+    }
+    if (s->verify_mapping && (valid < 2 || (preserved && preserved * 2 <= valid))) {
+        char note[128];
+        snprintf(note, sizeof(note), "UDP verification rejected: %s valid=%u preserved=%u",
+                 valid < 2 ? "insufficient" : "mixed ports", valid, preserved);
+        emit(c, FASTP2P_EVENT_TUNNEL, t->id, 0, note);
+        return 0;
+    }
+    /* Only the dedicated sampler assigns one slot per distinct witness. */
+    bool keep_local = s->verify_mapping && s->probe_count == s->blade_count &&
+                      preserved >= 2 && preserved * 2 > valid;
     for (unsigned i = 0; i < s->blade_count && i < TCP_POOL_ADDR_MAX; ++i) {
         const op_addr *a = &s->blade_mapped[i];
         if (!s->blade_done[i] || !valid_egress_v4(c, a) || op_addr_port(a) < 1024)
             continue;
-        if (count && op_addr_port(a) != fresh[0].port)
+        if (keep_local && op_addr_port(a) != t->local_port)
+            continue;
+        if (count && op_addr_port(a) != fresh[0].port) {
+            if (s->verify_mapping)
+                emit(c, FASTP2P_EVENT_TUNNEL, t->id, 0, "UDP verification rejected: divergent ports");
             return 0;
+        }
         unsigned k = 0;
         while (k < count && !same_ip(a, &fresh[k].addr))
             ++k;
@@ -21530,14 +21658,34 @@ static int udp_direct_mapping(fastp2p_client *c, tunnel *t, uint64_t now) {
             fresh[count++] = (tcp_blade){.addr = *a, .port = op_addr_port(a),
                                         .local_port = t->local_port, .at = now};
     }
-    if (count < 2)
+    if (!count || (count < 2 && !keep_local)) {
+        if (s->verify_mapping)
+            emit(c, FASTP2P_EVENT_TUNNEL, t->id, 0, "UDP verification rejected: single translated exit");
         return 0;
-    char ip[OP_ADDR_TEXT] = "", note[160];
+    }
+    /* Rotate actual observed address/port pairs, never invent a cross product. */
+    unsigned primary = (t->mapping_misses / 2u) % count;
+    tcp_blade tmp = fresh[0];
+    fresh[0] = fresh[primary];
+    fresh[primary] = tmp;
+    char ip[OP_ADDR_TEXT] = "", note[192];
     if (op_addr_text(&fresh[0].addr, ip, sizeof(ip)))
         return 0;
-    snprintf(note, sizeof(note), "UDP direct mapping: local=%u gateway=%u selected=%s:%u (%u exits)",
-             (unsigned)t->local_port, (unsigned)t->mapped_port, ip, (unsigned)fresh[0].port, count);
+    snprintf(note, sizeof(note), "UDP direct mapping: local=%u gateway=%u selected=%s:%u (%u exits) votes=%u/%u misses=%u leg=%s",
+             (unsigned)t->local_port, (unsigned)t->mapped_port, ip, (unsigned)fresh[0].port, count,
+             preserved, valid, t->mapping_misses, t->node_grant ? "node" : "direct");
     emit(c, FASTP2P_EVENT_TUNNEL, t->id, 0, note);
+    t->verified_exits = (uint8_t)count;
+    op_addr gateway = {0};
+    if (count < TCP_POOL_ADDR_MAX && t->mapped_port >= 1024 &&
+        !op_addr_from_text(&gateway, t->mapped_ip, t->mapped_port) && valid_egress_v4(c, &gateway)) {
+        unsigned k = 0;
+        while (k < count && !(same_ip(&gateway, &fresh[k].addr) && t->mapped_port == fresh[k].port))
+            ++k;
+        if (k == count)
+            fresh[count++] = (tcp_blade){.addr = gateway, .port = t->mapped_port,
+                                         .local_port = t->local_port, .at = now};
+    }
     t->mapped_port = t->mapped_ports[OP_FAM_V4] = fresh[0].port;
     address_copy(t->mapped_ip, ip);
     address_copy(t->mapped_text[OP_FAM_V4], ip);
@@ -21640,6 +21788,23 @@ static void udp_blade_sample_tick(fastp2p_client *c, int ti, uint64_t now) {
         op_close(s->fd_alt);
         s->fd_alt = -1;
         s->has_fd_alt = 0;
+    }
+    if (s->verify_mapping) {
+        int verified = udp_direct_mapping(c, t, now);
+        s->verify_mapping = 0;
+        if (verified) {
+            probe_complete_at(c, ti, now);
+            return;
+        }
+        char note[128];
+        snprintf(note, sizeof(note), "UDP verification inconclusive: replies=%u/%u misses=%u",
+                 s->answered_blades, s->probe_count, t->mapping_misses);
+        emit(c, FASTP2P_EVENT_TUNNEL, t->id, 0, note);
+        if (udp_window_allowed(t) && sym_window_kind(c->nat[OP_FAM_V4].type) &&
+            udp_blade_sample_start(c, t, now))
+            return;
+        probe_complete_at(c, ti, now);
+        return;
     }
     if (direct_sample && udp_direct_mapping(c, t, now)) {
         probe_complete(c, ti);
@@ -22314,17 +22479,6 @@ static void read_udp_punch(fastp2p_client *c, int ti, op_addr peer, json_object 
                 }
                 continue;
             }
-            if (!t->punch_rx_logged) {
-                t->punch_rx_logged = 1;
-                char note[200], text[OP_ADDR_TEXT];
-                op_addr_text(&from, text, sizeof(text));
-                snprintf(note, sizeof(note),
-                         "punch rx: %zu bytes from %s:%u (peer %s:%u) main=%u sub=%u",
-                         (size_t)n, text, (unsigned)op_addr_port(&from), t->ip,
-                         (unsigned)t->remote_port, n >= 6 ? (unsigned)op_u16(data + 4) : 0,
-                         n >= 8 ? (unsigned)op_u16(data + 6) : 0);
-                emit(c, FASTP2P_EVENT_TUNNEL, t->id, 0, note);
-            }
             if (t->transport == FASTP2P_TRANSPORT_QUIC && t->server && n >= 1200 && (data[0] & 0x80) &&
                 opq_is_initial(data, (size_t)n) && udp_peer_addr_matches(t, &from, &peer)) {
                 uint8_t qid[OPQ_DIRECT_ID_LEN];
@@ -22354,6 +22508,19 @@ static void read_udp_punch(fastp2p_client *c, int ti, op_addr peer, json_object 
                 json_object_put(reply);
             if (id != t->id)
                 continue;
+            /* A late STUN response on this same socket is not peer progress.
+             * Only a validated punch for this tunnel can suppress a retry. */
+            if (!t->punch_rx_logged) {
+                t->punch_rx_logged = 1;
+                char note[200], text[OP_ADDR_TEXT];
+                op_addr_text(&from, text, sizeof(text));
+                snprintf(note, sizeof(note),
+                         "punch rx: %zu bytes from %s:%u (peer %s:%u) main=%u sub=%u",
+                         (size_t)n, text, (unsigned)op_addr_port(&from), t->ip,
+                         (unsigned)t->remote_port, (unsigned)op_u16(data + 4),
+                         (unsigned)sub);
+                emit(c, FASTP2P_EVENT_TUNNEL, t->id, 0, note);
+            }
             if ((t->node_grant || t->node_pending) && !t->node_progress) {
                 t->node_progress = true;
                 node_event(c, t, 0, FP_NR_CANDIDATE, "matched_udp");
@@ -25577,6 +25744,8 @@ static void tick_tunnel(fastp2p_client *c, int ti, uint64_t now) {
         }
         if (node_retry_punch(c, ti, now))
             return;
+        if (t->state == T_PUNCH)
+            mapping_retry(c, t, now, 1);
         if (t->state == T_PUNCH && t->path_check) {
             char note[150];
             snprintf(note, sizeof(note), "UDP path: expired candidates=%u hints=%u sockets=%u passes=%d",
@@ -28846,7 +29015,7 @@ static void udp_pool_probe_close(fastp2p_client *c) {
     c->udp_pool_probe_retry_at = 0;
 }
 static unsigned udp_pool_probe_collect_targets(fastp2p_client *c,
-                                               op_addr targets[FP_TCP_PROBE_MAX]) {
+                                               op_addr targets[FP_TCP_PROBE_MAX], bool stun_only) {
     if (!c || !targets)
         return 0;
     udp_stun_resolve_drain(c);
@@ -28901,6 +29070,8 @@ static unsigned udp_pool_probe_collect_targets(fastp2p_client *c,
                 targets[nt++] = dst;
         }
     }
+    if (stun_only)
+        return nt;
     const fp_tcp_family *cat = &c->tcp_nat.family[OP_FAM_V4];
     if (cat->collected) {
         for (unsigned i = 0; i < cat->samples && i < FP_TCP_PROBE_MAX && nt < FP_TCP_PROBE_MAX; ++i) {
@@ -28941,12 +29112,52 @@ static unsigned udp_pool_probe_collect_targets(fastp2p_client *c,
     return nt;
 }
 
+/* One observation per independent STUN server IP on the actual punch fd.
+ * Avoid importing stale port predictions or the gateway into this vote. */
+static int udp_verify_start(fastp2p_client *c, tunnel *t, uint64_t now) {
+    op_socket fd = t->probes[OP_FAM_V4].fd;
+    if (fd < 0)
+        return 0;
+    op_addr targets[FP_TCP_PROBE_MAX];
+    unsigned n = udp_pool_probe_collect_targets(c, targets, true);
+    if (n < 2)
+        return 0;
+    udp_blade_sample *s = &t->udp_sample;
+    memset(s, 0, sizeof(*s));
+    s->fd = fd;
+    s->borrowed_probe_fd = s->verify_mapping = 1;
+    for (unsigned i = 0; i < n && s->probe_count < 8u; ++i) {
+        const op_addr *dst = &targets[(i + 3u * t->mapping_misses) % n];
+        if (!valid_egress_v4(c, dst))
+            continue;
+        unsigned p = s->probe_count;
+        for (int k = 0; k < FP_STUN_NONCE; ++k)
+            s->tid[p][k] = (uint8_t)random_id();
+        uint8_t req[64];
+        size_t len = fp_stun_request(req, sizeof(req), s->tid[p], 0, 0);
+        if (!len || op_underlay_sendto(fd, req, len, MSG_DONTWAIT, &dst->u.sa, dst->len) < 0)
+            continue;
+        s->target[p] = *dst;
+        s->blade_idx[p] = p;
+        ++s->probe_count;
+    }
+    if (s->probe_count < 2) {
+        s->borrowed_probe_fd = s->verify_mapping = 0;
+        s->fd = -1;
+        return 0;
+    }
+    s->blade_count = s->probe_count;
+    t->state = T_UDP_SAMPLE;
+    t->deadline = now + 350 * MS;
+    return 1;
+}
+
 static void udp_pool_probe_start(fastp2p_client *c, uint64_t now) {
     if (!c || !family_wanted(c, OP_FAM_V4))
         return;
     udp_pool_probe_close(c);
     op_addr targets[FP_TCP_PROBE_MAX];
-    unsigned nt = udp_pool_probe_collect_targets(c, targets);
+    unsigned nt = udp_pool_probe_collect_targets(c, targets, false);
     if (nt < 2u)
         return;
     op_socket fd = socket_bound(1, source_text(c, OP_FAM_V4), 0, 0);
@@ -29671,6 +29882,7 @@ static void reset_path_nat_caches(fastp2p_client *c, int clear_punch_ports) {
     c->gateway_family_mode = 0;
     c->gateway_fast_fallback = 0;
     c->udp_pool_witness_count = 0;
+    memset(c->mapping_retry, 0, sizeof(c->mapping_retry));
     c->cgn_hop_calibrated = 0;
     c->cgn_hop_dist = 0;
     c->cgn_pub_transition_hop = 0;

@@ -1,4 +1,4 @@
-# FastPeer 0.3.0
+# FastPeer 0.3.1
 
 界面是独立的 Go 模块，使用 NSGo v0.6.0。Windows 与 macOS 使用系统托盘，Linux 使用终端界面。网络由 C 服务负责，安装包附带配套的 FastP2P C 核心。界面版本由 `ui/VERSION` 定义。设置显示已安装后台的版本，界面单独升级不会改变 Token、节点身份或后台的发布标签。
 
@@ -103,7 +103,7 @@ Windows 在管理员 PowerShell 中运行 `& ([scriptblock]::Create((irm 'https:
 python3 scripts/package.py --target macos-arm64 --ui fastpeer --core fastp2p --out dist
 ```
 
-目标为 `macos-arm64`、`macos-x86_64`、`windows-x86_64`、`linux-x86_64`、`linux-aarch64`，输出 `dist/fastpeer-0.3.0-<目标>.zip`（Linux 为 `.tar.gz`），内含界面、核心、README 和依赖许可证。macOS 包做本地签名，未公证。GitHub Actions 用同一个脚本打包。
+目标为 `macos-arm64`、`macos-x86_64`、`windows-x86_64`、`linux-x86_64`、`linux-aarch64`，输出 `dist/fastpeer-0.3.1-<目标>.zip`（Linux 为 `.tar.gz`），内含界面、核心、README 和依赖许可证。macOS 包做本地签名，未公证。GitHub Actions 用同一个脚本打包。
 
 ## 使用
 
