@@ -5,6 +5,8 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
+	"github.com/leeechsh/fastpeer/ui/internal/control"
 	"image/png"
 	"net"
 	"path/filepath"
@@ -84,7 +86,7 @@ func TestViewerMenu(t *testing.T) {
 		if !bufio.NewScanner(c).Scan() {
 			return
 		}
-		c.Write([]byte(`{"ok":true,"status":{"state":"online","node":"viewer","localIP":"10.20.30.40","readOnly":true,"peers":[{"name":"peer","link":"direct"}]}}` + "\n"))
+		c.Write([]byte(`{"ok":true,"status":{"state":"online","node":"viewer","mode":"tun","localIP":"10.20.30.40","readOnly":true,"peers":[{"name":"peer","link":"direct"}]}}` + "\n"))
 		<-stop
 	}()
 	app := nsgotest.StartApp(t, trayApp, desktopEnv)
@@ -209,5 +211,75 @@ func TestTrayStopThenStart(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatalf("did not dispatch %s", step.label)
 		}
+	}
+}
+
+func TestModeTrayConfirmation(t *testing.T) {
+	fakeService(t, service.State{Checked: true, Installed: true}, nil)
+	ln, err := net.Listen("unix", filepath.Join(t.TempDir(), "s"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	t.Setenv("FASTP2P_UI_SOCKET", ln.Addr().String())
+	got := make(chan control.Request, 2)
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				c.SetDeadline(time.Now().Add(5 * time.Second))
+				var r control.Request
+				if json.NewDecoder(c).Decode(&r) != nil {
+					return
+				}
+				if r.Op == "watch" {
+					json.NewEncoder(c).Encode(map[string]any{"ok": true, "status": control.Status{
+						Mode: "tun", SocksPort: 12080, State: "online", Configured: true, Wanted: true,
+					}})
+					<-stop
+					return
+				}
+				got <- r
+				json.NewEncoder(c).Encode(map[string]bool{"ok": true})
+			}(conn)
+		}
+	}()
+	app := nsgotest.StartApp(t, trayApp, desktopEnv)
+	choose := func() {
+		app.WaitUntil(3*time.Second, func() bool {
+			app.ClickTray("index:0", core.MouseButtonRight)
+			for _, row := range app.PopupMenu {
+				if row.Label == "切换到无 TUN…" && !row.Disabled {
+					return true
+				}
+			}
+			app.ClosePopup()
+			return false
+		})
+		app.ChoosePopup("切换到无 TUN…")
+		if len(app.Alerts()) != 1 {
+			t.Fatal("no confirmation")
+		}
+	}
+	choose()
+	app.Answer(0)
+	if len(got) > 0 {
+		t.Fatal("canceled switching sent a command")
+	}
+	choose()
+	app.Answer(1)
+	select {
+	case req := <-got:
+		if req.Op != "setMode" || req.Mode != "no-tun" || req.SocksPort != 12080 || !req.Reconnect {
+			t.Fatal("unexpected mode command")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("missing mode command")
 	}
 }

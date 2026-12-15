@@ -2,6 +2,7 @@
  * leave the service. All profile mutations run on the same thread as the core. */
 #include "platform.h"
 #include "ui_control.h"
+#include "app_access.h"
 #include "github_update.h"
 #include "install.h"
 #include "config_internal.h"
@@ -43,6 +44,13 @@ static session slots[SLOTS];
 static op_socket server = OP_INVALID_SOCKET;
 static char endpoint[108], profile_path[4096], intent_path[4108], host[256];
 static int port, configured, wanted, failed, machine;
+static int no_tun, socks_port = 1080, access_failed, switching;
+int fp_ui_socks_port(void) {
+    return no_tun ? socks_port : 0;
+}
+void fp_ui_access_failed(void) {
+    access_failed = 1;
+}
 /* Never share a serialized reply across access levels. */
 static char *snapshot[2];
 static uint64_t generation, next_sample, next_poll;
@@ -95,18 +103,63 @@ static void metadata(json_object *root) {
         port = 27183;
     configured = host[0] && t && json_object_get_uint64(t) != 0;
 }
-static int intent(int enabled) {
+/* Local preferences live beside connection intent, outside gateway sync. */
+static int save_intent(int enabled, int app, int proxy_port) {
     json_object *o = json_object_new_object();
     json_object_object_add(o, "connect", json_object_new_boolean(enabled));
+    json_object_object_add(o, "mode", json_object_new_string(app ? "no-tun" : "tun"));
+    json_object_object_add(o, "socksPort", json_object_new_int(proxy_port));
     int rc = persist(intent_path, o);
     json_object_put(o);
     if (!rc) {
+        no_tun = app;
+        socks_port = proxy_port;
+        access_failed = 0;
         wanted = enabled;
         failed = 0;
         rejected = 0;
         next_sample = 0;
     }
     return rc;
+}
+static int intent(int enabled) {
+    return save_intent(enabled, no_tun, socks_port);
+}
+
+static int valid_port(json_object *p) {
+    return json_object_is_type(p, json_type_int) && json_object_get_int64(p) >= 1024 &&
+           json_object_get_int64(p) <= 65535;
+}
+
+static const char *set_mode(json_object *q, int running) {
+    const char *mode = str(q, "mode");
+    int app = !strcmp(mode, "no-tun");
+    if (!app && strcmp(mode, "tun"))
+        return "请选择 TUN 或无 TUN 模式";
+    int next = socks_port;
+    json_object *p = NULL;
+    if (json_object_object_get_ex(q, "socksPort", &p)) {
+        if (!app || !valid_port(p))
+            return "无 TUN 的 SOCKS5 端口应为 1024–65535";
+        next = json_object_get_int(p);
+    }
+    if (app == no_tun && next == socks_port && !access_failed)
+        return NULL;
+    json_object *confirm = get(q, "reconnect");
+    if (wanted && (!json_object_is_type(confirm, json_type_boolean) || !json_object_get_boolean(confirm)))
+        return "切换模式会中断当前连接，请确认重连";
+    if (app) {
+        /* Check before tearing down the active tunnel. Startup binds again and
+         * fails closed if a different process has taken the port meanwhile. */
+        op_socket fd = fp_access_listener(0, (uint16_t)next);
+        if (fd < 0)
+            return "SOCKS5 端口不可用，请更换端口";
+        op_close(fd);
+    }
+    if (save_intent(wanted, app, next))
+        return "无法保存接入模式";
+    switching = running && wanted;
+    return NULL;
 }
 static int valid_host(const char *s) {
     size_t len = strlen(s);
@@ -205,6 +258,8 @@ static void sample(fastp2p_client *c) {
     json_object *o = json_object_new_object(), *v = json_object_new_object();
     json_object_object_add(o, "ok", json_object_new_boolean(1));
     json_object_object_add(o, "status", v);
+    if (switching)
+        c = NULL;
     const char *state = failed   ? "failed"
                         : c      ? states[fastp2p_client_state(c)]
                         : wanted ? "connecting"
@@ -216,6 +271,8 @@ static void sample(fastp2p_client *c) {
         json_object_object_add(v, "node", json_object_new_string(fastp2p_client_node(c)));
     json_object_object_add(v, "canPing", json_object_new_boolean(1));
     fp_ui_add_network_status(c, v);
+    json_object_object_add(v, "mode", json_object_new_string(no_tun ? "no-tun" : "tun"));
+    json_object_object_add(v, "socksListening", json_object_new_boolean(c && no_tun));
     /* Serialize the public view before adding any operator-only metadata. */
     json_object_object_add(v, "readOnly", json_object_new_boolean(1));
 #ifdef _WIN32
@@ -227,13 +284,15 @@ static void sample(fastp2p_client *c) {
             rejected ? "网关拒绝登录，请联系管理员" : "客户端无法启动，请联系管理员"));
     char *view = strdup(json_object_to_json_string_ext(o, JSON_C_TO_STRING_PLAIN));
     json_object_object_add(v, "readOnly", json_object_new_boolean(0));
+    json_object_object_add(v, "socksPort", json_object_new_int(socks_port));
     json_object_object_add(v, "host", json_object_new_string(host));
     json_object_object_add(v, "port", json_object_new_int(port));
     json_object_object_add(v, "configured", json_object_new_boolean(configured));
     if (failed || rejected)
         json_object_object_add(
             v, "error",
-            json_object_new_string(rejected ? "网关拒绝登录，请检查 Token 和服务器地址"
+            json_object_new_string(access_failed ? "无法启动本机 SOCKS5，请检查端口或切回 TUN"
+                                            : rejected ? "网关拒绝登录，请检查 Token 和服务器地址"
                                             : "客户端无法启动，请检查配置和服务日志"));
     char *full = strdup(json_object_to_json_string_ext(o, JSON_C_TO_STRING_PLAIN));
     if (full && view && (!snapshot[0] || strcmp(snapshot[0], full))) {
@@ -294,7 +353,9 @@ static void request(session *s, fastp2p_client *c) {
         fp_ui_node_trace(c, reply);
         queue(s, json_object_to_json_string_ext(reply, JSON_C_TO_STRING_PLAIN));
         json_object_put(reply);
-    } else if (!strcmp(cmd, "configure"))
+    } else if (!strcmp(cmd, "setMode"))
+        err = set_mode(q, c != NULL);
+    else if (!strcmp(cmd, "configure"))
         err = c ? "请先断开连接，再修改配置" : configure(q);
     else if (!strcmp(cmd, "disconnect")) {
         if (intent(0))
@@ -659,6 +720,15 @@ int fp_ui_begin(const char *profile, const char *path, int system) {
     json_object_put(r);
     r = fastp2p_profile_read(intent_path);
     wanted = configured && (r ? json_object_get_boolean(get(r, "connect")) : !exists(intent_path));
+    /* Older state only contained "connect". Never silently open a proxy. */
+    no_tun = !strcmp(str(r, "mode"), "no-tun");
+    json_object *saved = get(r, "socksPort");
+    socks_port = valid_port(saved) ? json_object_get_int(saved) : 1080;
+    switching = access_failed = failed = 0;
+    if (no_tun && !valid_port(saved)) {
+        wanted = 0;
+        failed = access_failed = 1;
+    }
     json_object_put(r);
     return 0;
 fail:
@@ -699,6 +769,10 @@ void fp_ui_tick(fastp2p_client *c, int wait) {
         if (now < next_poll)
             return;
         next_poll = now + 20000000;
+    }
+    if (switching) {
+        switching = 0;
+        next_sample = 0;
     }
     if (previously_running != (c != NULL)) {
         next_sample = 0;

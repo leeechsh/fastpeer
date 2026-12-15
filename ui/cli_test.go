@@ -28,7 +28,7 @@ func fakeControl(t *testing.T, readOnly bool) *[]control.Request {
 	inspect = func() service.State { return service.State{Checked: true, Installed: true} }
 	var mu sync.Mutex
 	var got []control.Request
-	state := control.Status{State: "stopped", ReadOnly: readOnly}
+	state := control.Status{State: "stopped", ReadOnly: readOnly, Mode: "tun", SocksPort: 1080}
 	go func() {
 		for {
 			c, err := ln.Accept()
@@ -41,6 +41,11 @@ func fakeControl(t *testing.T, readOnly bool) *[]control.Request {
 				got = append(got, r)
 				reply := map[string]any{"ok": true}
 				switch r.Op {
+				case "setMode":
+					state.Mode = r.Mode
+					if r.SocksPort != 0 {
+						state.SocksPort = r.SocksPort
+					}
 				case "configure":
 					if r.Host == "bad.example" {
 						reply = map[string]any{"ok": false, "error": "请为此服务器输入 Token"}
@@ -182,5 +187,32 @@ func TestPingCLI(t *testing.T) {
 	}
 	if code, _, _ := run(t, "", "ping", "unknown"); code == 0 {
 		t.Fatal("unknown peer accepted")
+	}
+}
+
+func TestModeCLI(t *testing.T) {
+	got := fakeControl(t, false)
+	if code, out, _ := run(t, "", "mode"); code != 0 || !strings.Contains(out, "TUN（系统网卡）") {
+		t.Fatal(out)
+	}
+	for _, args := range [][]string{{"mode", "auto"}, {"mode", "tun", "--port", "1080"}, {"mode", "no-tun", "--port", "1023"}, {"mode", "no-tun", "--port", "65536"}} {
+		if code, _, _ := run(t, "", args...); code != 2 {
+			t.Fatal(args)
+		}
+	}
+	if code, out, _ := run(t, "", "mode", "no-tun", "--port", "11080", "--reconnect"); code != 0 || !strings.Contains(out, "127.0.0.1:11080（未监听）") {
+		t.Fatal(out)
+	}
+	if r := (*got)[len(*got)-2]; r.Op != "setMode" || r.Mode != "no-tun" || r.SocksPort != 11080 || !r.Reconnect {
+		t.Fatal("incorrect mode command")
+	}
+	if code, out, _ := run(t, "", "mode", "tun"); code != 0 || !strings.Contains(out, "TUN（系统网卡）") {
+		t.Fatal(out)
+	}
+}
+func TestModeReadOnly(t *testing.T) {
+	got := fakeControl(t, true)
+	if code, _, _ := run(t, "", "mode", "no-tun"); code != 1 || len(*got) != 1 || (*got)[0].Op != "status" {
+		t.Fatal("viewer tried to change mode")
 	}
 }

@@ -1,6 +1,6 @@
 # FastPeer 0.4.0 · 逻辑网络与 IPv4 接口
 
-P0 将拓扑、包收发和设备分开判断。P1 为 C SDK 增加可选的原始 IPv4 接口。未注册回调的应用仍走原生 TUN、utun 或 Wintun。P3 提供可选的 [无 TUN 前台接入](no-tun.zh-CN.md)。托盘、安装脚本和 Android 附加 TUN 的方式保持原样。
+P0 将拓扑、包收发和设备分开判断。P1 为 C SDK 增加可选的原始 IPv4 接口。未注册回调的应用仍走原生 TUN、utun 或 Wintun。P3 提供 [无 TUN 应用接入](no-tun.zh-CN.md)。桌面客户端和 Linux 终端界面默认使用 TUN，操作员可以切换到本机 SOCKS5。Android 的 TUN 接入方式保持原样。
 
 ## 状态
 

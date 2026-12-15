@@ -1,6 +1,16 @@
-# FastPeer 0.3.1
+# FastPeer 0.4.0 开发版
 
 界面是独立的 Go 模块，使用 NSGo v0.6.0。Windows 与 macOS 使用系统托盘，Linux 使用终端界面。网络由 C 服务负责，安装包附带配套的 FastP2P C 核心。界面版本由 `ui/VERSION` 定义。设置显示已安装后台的版本，界面单独升级不会改变 Token、节点身份或后台的发布标签。
+
+## 接入模式
+
+默认使用 TUN。macOS、Windows 托盘及连接设置、Linux 终端界面均可切到无 TUN。应用需使用本机 SOCKS5（默认 `127.0.0.1:1080`，本机所有用户可免密使用）。切换会断开现有业务并按原连接状态重新登录。选择会在本机保存。查看[切换说明与普通用户前台用法](../docs/no-tun.zh-CN.md)。
+
+```sh
+fastpeer mode
+fastpeer mode no-tun --port 1080 --reconnect
+fastpeer mode tun --reconnect
+```
 
 ## 安装和管理后台服务
 

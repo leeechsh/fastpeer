@@ -5,6 +5,9 @@
 /* All entry points run on the client's owning thread. */
 int fp_ui_begin(const char *profile, const char *socket_path, int system);
 int fp_ui_wanted(void);
+/* Zero selects the native TUN. Positive values select a loopback SOCKS5 listener. */
+int fp_ui_socks_port(void);
+void fp_ui_access_failed(void);
 void fp_ui_failed(void);
 void fp_ui_login_result(int denied);
 void fp_ui_tick(fastp2p_client *client, int wait);

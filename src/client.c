@@ -30669,7 +30669,10 @@ int fastp2p_client_add_forward(fastp2p_client *c, const fastp2p_forward *f, uint
             a->udp = !strcmp(f->protocol, "udp");
             a->transport = f->transport;
             a->local = a->used = 1;
-            a->fd = c->validate_only ? -1 : socket_bound_addr(a->udp, &bind_address, a->port, 0);
+            /* A reconnect can immediately re-open a TCP forward after an
+             * accepted stream entered TIME_WAIT. Never share a live port. */
+            a->fd = c->validate_only ? -1 : socket_bound_addr(a->udp, &bind_address, a->port,
+                                                              a->udp ? BIND_DEFAULT : BIND_PEER_LISTENER);
             if(c->validate_only) {if(id)*id=a->id;return FASTP2P_OK;}
             if (a->fd < 0 || (!a->udp && op_listen(a->fd, 64))) {
                 if (a->fd >= 0)
@@ -30763,7 +30766,7 @@ static unsigned rule_update_slot_count(const fp_rule_update *update) {
 }
 
 static int stage_listener(app *next) {
-    next->fd = socket_bound(next->udp, next->bind_ip, next->port, BIND_DEFAULT);
+    next->fd = socket_bound(next->udp, next->bind_ip, next->port, next->udp ? BIND_DEFAULT : BIND_PEER_LISTENER);
     if (next->fd < 0)
         return -1;
     if (!next->udp && op_listen(next->fd, 64)) {
@@ -32580,7 +32583,7 @@ int fp_client_start(fastp2p_client *c, int retry_gateway_dns) {
     for (int i = 0; i < NA; ++i)
         if (c->apps[i].used && c->apps[i].local && !c->apps[i].sdwan && c->apps[i].fd < 0) {
             app *a = &c->apps[i];
-            a->fd = socket_bound(a->udp, a->bind_ip, a->port, 0);
+            a->fd = socket_bound(a->udp, a->bind_ip, a->port, a->udp ? BIND_DEFAULT : BIND_PEER_LISTENER);
             if (a->fd < 0 || (!a->udp && op_listen(a->fd, 64))) {
                 emit(c, FASTP2P_EVENT_ERROR, a->id, FASTP2P_EIO, "cannot bind forwarding listener");
                 fastp2p_client_stop(c);

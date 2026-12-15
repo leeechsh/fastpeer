@@ -321,6 +321,14 @@ static int client_main(int argc, char **argv) {
         fputs("Use foreground run --config PATH --no-tun for local access rules.\n", stderr);
         return 2;
     }
+    int managed_port = managed_ui ? fp_ui_socks_port() : 0;
+    if (managed_port) {
+        char spec[6];
+        snprintf(spec, sizeof(spec), "%u", (unsigned)managed_port);
+        if (fp_access_add(&access_config, FP_ACCESS_SOCKS, spec))
+            return 2;
+        no_tun = 1;
+    }
     if (no_tun && !access_config.count && fp_access_add(&access_config, FP_ACCESS_SOCKS, "1080"))
         return 2;
     if (optind != argc) {
@@ -422,6 +430,8 @@ static int client_main(int argc, char **argv) {
     if (no_tun && !fastp2p_runtime_stopping()) {
         access = fp_access_open(client, &access_config);
         if (!access) {
+            if (managed_ui)
+                fp_ui_access_failed();
             fputs("Cannot bind no-TUN loopback listeners. Check for a port conflict.\n", stderr);
             rv = FASTP2P_EIO;
             goto done;
@@ -445,6 +455,10 @@ static int client_main(int argc, char **argv) {
         if (managed_ui) {
             fp_ui_tick(client, 0);
             if (!fp_ui_wanted()) break;
+            if (managed_port != fp_ui_socks_port()) {
+                rv = FP_CONFIG_RELOAD;
+                break;
+            }
         }
 #ifndef _WIN32
         if (trial_expired()) { rv = FASTP2P_EIO; break; }

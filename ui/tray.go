@@ -65,6 +65,9 @@ func trayApp(cx *core.Scope) {
 	desktop.NewTray(cx, desktop.TrayOptions{Icon: icon(), Template: true, Tooltip: productLabel, Menu: func() []desktop.MenuItem {
 		s, v, busy := m.state.Get(), m.svc.Get(), m.busy.Get()
 		rows := []desktop.MenuItem{{Label: productLabel, Disabled: true}, {Label: stateText(s, v), Disabled: true}}
+		if hasModes(s) {
+			rows = append(rows, desktop.MenuItem{Label: modeText(s), Disabled: true})
+		}
 		if s.LocalIP != "" {
 			rows = append(rows, desktop.MenuItem{Label: localIPText(s), Disabled: true})
 		}
@@ -103,6 +106,25 @@ func trayApp(cx *core.Scope) {
 			} else if canEdit(s) {
 				lbl, op := action(s)
 				rows = append(rows, desktop.MenuItem{Label: lbl, Disabled: busy || !s.Configured, OnSelect: func() { m.send(cx, control.Request{Op: op}, nil) }})
+				if hasModes(s) {
+					rows = append(rows, desktop.MenuItem{Label: switchLabel(s) + "…", Disabled: busy, OnSelect: func() {
+						description := "恢复使用系统虚拟网卡，关闭本机 SOCKS5。"
+						if s.Mode == "tun" {
+							description = fmt.Sprintf("在 127.0.0.1:%d 开启免密 SOCKS5。本机其他用户也能使用。应用需单独设置代理。", s.SocksPort)
+						}
+						if s.Wanted {
+							description += " 切换会中断现有连接，客户端将自动重连。"
+						}
+						label := switchLabel(s)
+						base.ShowAlertDialog(cx, base.AlertDialog{Title: label + "？", Description: description,
+							Actions: []core.AlertAction{{Label: "取消", Role: core.AlertCancel}, {Label: label}}},
+							func(choice string) {
+								if choice == label {
+									m.send(cx, switchRequest(s), nil)
+								}
+							})
+					}})
+				}
 				if v.Outdated {
 					rows = append(rows, desktop.MenuItem{Label: "更新后台服务…", Disabled: busy, OnSelect: install})
 				}

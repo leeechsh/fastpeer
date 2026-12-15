@@ -41,6 +41,9 @@ type NodeProvider struct {
 }
 
 type Status struct {
+	Mode                                 string        `json:"mode,omitempty"`
+	SocksPort                            int           `json:"socksPort,omitempty"`
+	SocksListening                       bool          `json:"socksListening,omitempty"`
 	NodeProvider                         *NodeProvider `json:"nodeProvider,omitempty"`
 	LocalIP                              string        `json:"localIP,omitempty"`
 	CanPing                              bool
@@ -54,12 +57,15 @@ type Status struct {
 	Peers     []Peer
 }
 type Request struct {
-	Peer  string `json:"peer,omitempty"`
-	All   bool   `json:"all,omitempty"`
-	Op    string `json:"op"`
-	Host  string `json:"host,omitempty"`
-	Port  int    `json:"port,omitempty"`
-	Token string `json:"token,omitempty"`
+	Mode      string `json:"mode,omitempty"`
+	SocksPort int    `json:"socksPort,omitempty"`
+	Reconnect bool   `json:"reconnect,omitempty"`
+	Peer      string `json:"peer,omitempty"`
+	All       bool   `json:"all,omitempty"`
+	Op        string `json:"op"`
+	Host      string `json:"host,omitempty"`
+	Port      int    `json:"port,omitempty"`
+	Token     string `json:"token,omitempty"`
 }
 type Client struct {
 	Path       string
@@ -142,7 +148,7 @@ func (c Client) stream(ctx context.Context, req Request, consume func(Status) bo
 		}
 		if view || msg.Status.ReadOnly {
 			msg.Status.ReadOnly = true
-			msg.Status.Host, msg.Status.Port, msg.Status.Configured = "", 0, false
+			msg.Status.Host, msg.Status.Port, msg.Status.Configured, msg.Status.SocksPort = "", 0, false, 0
 		}
 		if !consume(msg.Status) {
 			return nil

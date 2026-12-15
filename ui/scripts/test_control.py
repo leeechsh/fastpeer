@@ -57,6 +57,12 @@ def main():
         def status():return req('status')['status']
         wait(lambda:status()['state']=='stopped','first-run idle')
         assert 'localIP' not in status()
+        assert status()['mode']=='tun' and status()['socksPort']==1080 and not status()['socksListening']
+        assert not req('setMode',mode='auto')['ok']
+        assert not req('setMode',mode='tun',socksPort=1080)['ok']
+        for bad in [0,1023,65536,True,None,1080.5,'1080']:
+            assert not req('setMode',mode='no-tun',socksPort=bad)['ok']
+        assert status()['mode']=='tun' and not profile.exists()
         if os.name!='nt':assert path.stat().st_mode&0o777==0o600
         assert not req('connect')['ok']
         token=str(secrets.randbelow(9*10**15)+10**15)
@@ -71,6 +77,57 @@ def main():
         stop(service);service=start(args)
         wait(lambda:status()['configured'] and status()['state']=='stopped','persisted state')
         print('PASS first-run, config, redaction, endpoint-scoped token, single instance, persisted pause',flush=True)
+        # Keep the control service and its existing identity. No external gateway,
+        # STUN or elevated TUN operations are needed to probe the loopback listener.
+        def greeting(p):
+            with socket.create_connection(('127.0.0.1',p),timeout=1) as c:
+                c.sendall(bytes([5,1,0]))
+                with c.makefile('rb') as reply:
+                    return reply.read(2)==bytes([5,0])
+        def closed(p):
+            with socket.socket() as sock:
+                return sock.connect_ex(('127.0.0.1',p))!=0
+        with socket.create_server(('127.0.0.1',0)) as occupied:
+            busy=occupied.getsockname()[1]
+            proxy=free_port()
+            old=profile.read_bytes()
+            assert req('setMode',mode='no-tun',socksPort=proxy)['ok']
+            assert profile.read_bytes()==old and closed(proxy)
+            assert not status()['socksListening'] and not status()['wanted']
+            stop(service)
+            seed=json.loads(old)
+            seed['network'].update(ServerHost='127.0.0.1',ServerPort=free_port(),AutoPortMapping=False,
+                                   TCPSTUNServers=[],UDPSTUNServers=[],TCPNatProbe='')
+            profile.write_text(json.dumps(seed))
+            service=start(args)
+            wait(lambda:status()['mode']=='no-tun' and status()['socksPort']==proxy,'saved mode')
+            assert req('connect')['ok']
+            wait(lambda:status()['socksListening'] and greeting(proxy),'managed SOCKS5')
+            assert not req('setMode',mode='tun')['ok']
+            assert not req('setMode',mode='tun',reconnect='true')['ok']
+            assert not req('setMode',mode='no-tun',socksPort=busy,reconnect=True)['ok']
+            assert status()['socksPort']==proxy and greeting(proxy)
+            new=free_port()
+            assert req('setMode',mode='no-tun',socksPort=new,reconnect=True)['ok']
+            wait(lambda:closed(proxy) and greeting(new),'new proxy port')
+            assert req('setMode',mode='tun',reconnect=True)['ok']
+            wait(lambda:closed(new) and status()['mode']=='tun' and status()['wanted'],'TUN selected')
+            assert req('setMode',mode='no-tun',reconnect=True)['ok']
+            wait(lambda:greeting(new),'remember proxy port')
+            stop(service)
+            with socket.create_server(('127.0.0.1',new)):
+                service=start(args)
+                wait(lambda:status()['state']=='failed','busy port after restart')
+                v=status()
+                assert v['mode']=='no-tun' and not v['socksListening'] and 'SOCKS5' in v['error']
+                assert req('setMode',mode='tun')['ok']
+                assert status()['state']=='stopped' and not status()['wanted']
+            stop(service)
+            profile.write_bytes(old)
+            Path(str(profile)+'.ui-state').write_text(json.dumps(dict(connect=False)))
+            service=start(args)
+            wait(lambda:status()['mode']=='tun' and status()['state']=='stopped','legacy default')
+        print('PASS modes, validation, port conflict, restart, switch, SOCKS5 and TUN default',flush=True)
         if not a.gateway:return
         gateway=a.gateway.resolve()
         subprocess.run([gateway,'init','-dir',d/'gw','-host','127.0.0.1','-listen','127.0.0.1'],
@@ -128,7 +185,17 @@ def main():
         assert req('disconnect')['ok'];wait(lambda:status()['state']=='stopped','stop after rejection')
         assert req('configure',host='127.0.0.1',port=gc['port'],token=str(base['network']['Token']))['ok']
         assert req('connect')['ok'];wait(lambda:status()['state']=='online','reconnect')
+        test_port=free_port()
+        for i in range(2):
+            assert req('setMode',mode='no-tun',socksPort=test_port,reconnect=True)['ok']
+            wait(lambda:status()['state']=='online' and greeting(test_port),'online with SOCKS5')
+            assert status()['node']=='uiTestAlpha'
+            wait(transfer,'existing TCP forward after no-TUN switch',50)
+            assert req('setMode',mode='tun',reconnect=True)['ok']
+            wait(lambda:closed(test_port) and status()['state']=='online','online with TUN selected')
+            assert status()['node']=='uiTestAlpha' and service.poll() is None
+            wait(transfer,'existing TCP forward after TUN switch',50)
         assert req('disconnect')['ok'];wait(lambda:status()['state']=='stopped','second disconnect')
         stop(service);service=start(args);wait(lambda:status()['state']=='stopped','restarted disconnected')
-        print('PASS watch, real gateway login, peer discovery, direct tunnel + echo, disconnect, reconnect, restart',flush=True)
+        print('PASS watch, gateway login, peer discovery, echo, authentication rejection, two mode cycles with TCP forwarding',flush=True)
 if __name__=='__main__':main()
