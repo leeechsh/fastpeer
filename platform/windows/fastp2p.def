@@ -24,3 +24,5 @@ EXPORTS
     fastp2p_client_destroy
     fastp2p_client_state
     fastp2p_client_last_error
+    fastp2p_client_set_ip_io
+    fastp2p_client_ip_state

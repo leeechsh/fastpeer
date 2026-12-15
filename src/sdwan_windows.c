@@ -886,15 +886,17 @@ int fp_sdwan_read(fp_sdwan *state, uint8_t packet[FP_SDWAN_MTU]) {
     }
 }
 
-void fp_sdwan_write(fp_sdwan *state, const uint8_t *packet, size_t length) {
+int fp_sdwan_write(fp_sdwan *state, const uint8_t *packet, size_t length) {
     fp_sdwan_windows *win = state->windows;
     if (!win || !win->session || length < 20 || length > FP_SDWAN_MTU)
-        return;
+        return -1;
     BYTE *data = win->allocate_packet(win->session, (DWORD)length);
     if (data) {
         memcpy(data, packet, length);
         win->send_packet(win->session, data);
+        return 0;
     }
+    return -1;
 }
 
 int fp_sdwan_sync_routes(fp_sdwan *state) {

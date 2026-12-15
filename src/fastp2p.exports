@@ -22,3 +22,5 @@ _fastp2p_client_stop
 _fastp2p_client_destroy
 _fastp2p_client_state
 _fastp2p_client_last_error
+_fastp2p_client_set_ip_io
+_fastp2p_client_ip_state

@@ -63,7 +63,7 @@ typedef struct {
     char pf_token[64];
     int permanent_error;
     unsigned read_errors;
-    uint64_t rx_from_peer, rx_packets, tx_packets;
+    uint64_t rx_from_peer, rx_packets, rx_to_tun, tx_packets;
     uint64_t drop_route, drop_link, drop_parse;
     int central, center_index;
     int transport;
@@ -144,6 +144,6 @@ int fp_sdwan_bind_physical_ipv4(const fp_sdwan *state, op_socket fd, uint32_t lo
 int fp_sdwan_reconfigure_inplace(fp_sdwan *old_state, fp_sdwan *new_state, const char **error_out);
 void fp_sdwan_stop(fp_sdwan *state);
 int fp_sdwan_read(fp_sdwan *state, uint8_t packet[FP_SDWAN_MTU]);
-void fp_sdwan_write(fp_sdwan *state, const uint8_t *packet, size_t length);
+int fp_sdwan_write(fp_sdwan *state, const uint8_t *packet, size_t length);
 
 #endif

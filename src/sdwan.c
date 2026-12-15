@@ -1564,8 +1564,8 @@ int fp_sdwan_read(fp_sdwan *state, uint8_t packet[FP_SDWAN_MTU]) {
     return (int)read(state->fd, packet, FP_SDWAN_MTU);
 }
 
-void fp_sdwan_write(fp_sdwan *state, const uint8_t *packet, size_t length) {
-    (void)write(state->fd, packet, length);
+int fp_sdwan_write(fp_sdwan *state, const uint8_t *packet, size_t length) {
+    return write(state->fd, packet, length) == (ssize_t)length ? 0 : -1;
 }
 #elif defined(__ANDROID__)
 #include <fcntl.h>
@@ -1592,8 +1592,8 @@ void fp_sdwan_stop(fp_sdwan *state) {
 int fp_sdwan_read(fp_sdwan *state, uint8_t packet[FP_SDWAN_MTU]) {
     return (int)read(state->fd, packet, FP_SDWAN_MTU);
 }
-void fp_sdwan_write(fp_sdwan *state, const uint8_t *packet, size_t length) {
-    (void)write(state->fd, packet, length);
+int fp_sdwan_write(fp_sdwan *state, const uint8_t *packet, size_t length) {
+    return write(state->fd, packet, length) == (ssize_t)length ? 0 : -1;
 }
 #elif defined(__APPLE__)
 #include <arpa/inet.h>
@@ -2127,13 +2127,13 @@ int fp_sdwan_read(fp_sdwan *state, uint8_t packet[FP_SDWAN_MTU]) {
     }
 }
 
-void fp_sdwan_write(fp_sdwan *state, const uint8_t *packet, size_t length) {
+int fp_sdwan_write(fp_sdwan *state, const uint8_t *packet, size_t length) {
     uint32_t family = (length > 0 && (packet[0] >> 4) == 6) ? htonl(AF_INET6) : htonl(AF_INET);
     struct iovec iov[2] = {
         {.iov_base = &family, .iov_len = sizeof(family)},
         {.iov_base = (void *)packet, .iov_len = length},
     };
-    (void)writev(state->fd, iov, 2);
+    return writev(state->fd, iov, 2) == (ssize_t)(length + sizeof(family)) ? 0 : -1;
 }
 
 int fp_sdwan_sync_routes(fp_sdwan *state) {
@@ -2242,10 +2242,11 @@ int fp_sdwan_read(fp_sdwan *state, uint8_t packet[FP_SDWAN_MTU]) {
     (void)packet;
     return -1;
 }
-void fp_sdwan_write(fp_sdwan *state, const uint8_t *packet, size_t length) {
+int fp_sdwan_write(fp_sdwan *state, const uint8_t *packet, size_t length) {
     (void)state;
     (void)packet;
     (void)length;
+    return -1;
 }
 #endif
 

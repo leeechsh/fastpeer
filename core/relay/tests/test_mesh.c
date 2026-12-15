@@ -38,8 +38,58 @@ static void cleanup_lab(void) {
     exit(1); } } while(0)
 
 #ifndef _WIN32
-static int tun;
+/* Exercise the same encrypted paths using raw datagrams, with no TUN fd
+ * on either endpoint (host), or only on the listener (mixed). */
+static int tun = -1;
+typedef struct {
+    uint8_t data[32][FP_SDWAN_MTU];
+    unsigned size[32], head, count;
+} ip_queue;
+static ip_queue inbound, outbound;
+
+static int enqueue(ip_queue *q, const uint8_t *p, size_t n) {
+    REQUIRE(n && n <= FP_SDWAN_MTU && q->count < 32);
+    unsigned slot = (q->head + q->count++) % 32;
+    memcpy(q->data[slot], p, n);
+    q->size[slot] = (unsigned)n;
+    return 0;
+}
+
+static int dequeue(ip_queue *q, uint8_t *p) {
+    if (!q->count)
+        return 0;
+    int n = (int)q->size[q->head];
+    memcpy(p, q->data[q->head], (size_t)n);
+    q->head = (q->head + 1) % 32;
+    --q->count;
+    return n;
+}
+
+static int host_read(void *ctx, uint8_t *p, size_t cap) {
+    REQUIRE(ctx == lab && lab->in_callback && cap == FP_SDWAN_MTU && mesh.fd < 0);
+    return dequeue(&outbound, p);
+}
+
+static int host_write(void *ctx, const uint8_t *p, size_t n) {
+    REQUIRE(ctx == lab && lab->in_callback && mesh.fd < 0);
+    return enqueue(&inbound, p, n);
+}
+
+static void close_ip(void) {
+    if (tun >= 0) {
+        REQUIRE(mesh.rx_to_tun && mesh.rx_to_tun == mesh.rx_packets);
+        close(mesh.fd);
+        close(tun);
+    } else {
+        REQUIRE(mesh.fd < 0 && !mesh.rx_to_tun && mesh.rx_packets);
+    }
+}
+
 static void put_ip(const uint8_t *pkt, size_t n) {
+    if (tun < 0) {
+        enqueue(&outbound, pkt, n);
+        return;
+    }
 #ifdef __APPLE__
     uint32_t af = htonl(AF_INET);
     struct iovec v[2] = {{&af,4},{(void *)pkt,n}};
@@ -49,6 +99,8 @@ static void put_ip(const uint8_t *pkt, size_t n) {
 #endif
 }
 static int get_ip(uint8_t *pkt) {
+    if (tun < 0)
+        return dequeue(&inbound, pkt);
 #ifdef __APPLE__
     uint32_t af;
     struct iovec v[2] = {{&af,4},{pkt,FP_SDWAN_MTU}};
@@ -275,19 +327,23 @@ static void check_egress(tunnel *d, tunnel *r) {
     check_traffic("node", "node", 1, "preferred");
     d->site_verified_until = now + NS;
     check_traffic("direct", "node", 1, "standby");
-    sdwan_send(lab, 0, NULL, pkt, sizeof(pkt));
+    put_ip(pkt, sizeof(pkt));
+    tick_sdwan(lab);
     d->site_verified_until = now;
     check_traffic("node", "direct", 2, "preferred");
-    sdwan_send(lab, 0, NULL, pkt, sizeof(pkt));
+    put_ip(pkt, sizeof(pkt));
+    tick_sdwan(lab);
     REQUIRE(s->measuring && !strcmp(s->reason, "direct_expired"));
     r->site_verified_until = now;
     check_traffic("site", "node", 3, "verifying");
     uint64_t before = s->bytes[FP_ROUTE_SITE].tx;
-    sdwan_send(lab, 0, NULL, pkt, sizeof(pkt));
+    put_ip(pkt, sizeof(pkt));
+    tick_sdwan(lab);
     check_traffic("site", "site", 4, "verifying");
     REQUIRE(s->bytes[FP_ROUTE_SITE].tx == before + sizeof(pkt));
     d->site_verified_until = now + NS;
-    sdwan_send(lab, 0, NULL, pkt, sizeof(pkt));
+    put_ip(pkt, sizeof(pkt));
+    tick_sdwan(lab);
     check_traffic("direct", "direct", 5, "verifying");
     REQUIRE(s->returned && !s->measuring && s->bytes[FP_ROUTE_NODE].tx == 40);
     REQUIRE(s->bytes[FP_ROUTE_DIRECT].tx == 40 && !strcmp(s->reason, "direct_verified"));
@@ -615,6 +671,11 @@ int main(int argc,char **argv) {
     lab->sdwan=&mesh;
     lab->sdwan_capable_cache=1;
     lab->gateway_families=FAM_V4;
+#ifndef _WIN32
+    const char *io = getenv("FASTPEER_TEST_IP_IO");
+    if (io && (!strcmp(io, "host") || (!strcmp(io, "mixed") && sender)))
+        REQUIRE(!fastp2p_client_set_ip_io(lab, host_read, host_write, lab));
+#endif
     lab->running=1;
     lab->port=(uint16_t)atoi(argv[2]);
     strcpy(lab->host,"127.0.0.1");
@@ -659,11 +720,17 @@ int main(int argc,char **argv) {
     u_long nb=1;
     REQUIRE(!ioctlsocket(sock,FIONBIO,&nb));
 #else
-    int pair[2];
-    REQUIRE(!socketpair(AF_UNIX,SOCK_DGRAM,0,pair));
-    REQUIRE(!fcntl(pair[0],F_SETFL,O_NONBLOCK) && !fcntl(pair[1],F_SETFL,O_NONBLOCK));
-    mesh.fd=pair[0];
-    tun=pair[1];
+    if (!fp_ip_external(&lab->ip_port)) {
+        int pair[2];
+        REQUIRE(!socketpair(AF_UNIX,SOCK_DGRAM,0,pair));
+        REQUIRE(!fcntl(pair[0],F_SETFL,O_NONBLOCK) && !fcntl(pair[1],F_SETFL,O_NONBLOCK));
+        mesh.fd=pair[0];
+        tun=pair[1];
+    }
+    REQUIRE(network_ready(lab) && ip_ready(lab));
+    REQUIRE(fp_sdwan_active(&mesh) == (tun >= 0));
+    REQUIRE(fastp2p_client_ip_state(lab, NULL) ==
+            (FASTP2P_NETWORK_READY | FASTP2P_IP_READY | (tun >= 0 ? FASTP2P_TUN_ACTIVE : 0)));
 #endif
     connect_gateway(lab);
     uint64_t start=mono(),next=0,done=0;
@@ -722,8 +789,7 @@ int main(int argc,char **argv) {
                         lab->node, sent, received, (unsigned long long)(max_gap / MS));
                 REQUIRE(received > 250 && max_gap < 1800 * MS && now - last_echo < 2 * NS);
                 REQUIRE(lab->site_revision == 3 && lab->login_ok);
-                close(mesh.fd);
-                close(tun);
+                close_ip();
                 return 0;
             }
             continue;
@@ -806,8 +872,7 @@ int main(int argc,char **argv) {
         check_empty_catalog();
         check_direct_policy();
     }
-    close(mesh.fd);
-    close(tun);
+    close_ip();
 #endif
     return 0;
 }

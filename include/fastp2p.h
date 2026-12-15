@@ -91,6 +91,30 @@ FASTP2P_API const char *fastp2p_client_device_id(const fastp2p_client *);
 FASTP2P_API const char *fastp2p_client_node(const fastp2p_client *);
 /* Bound peer port, or zero when the client is stopped. */
 FASTP2P_API uint16_t fastp2p_client_public_port(const fastp2p_client *);
+/* Optional raw IPv4 endpoint for a configured SD-WAN network. Install both
+ * callbacks before start, or pass two NULLs to restore the default system TUN.
+ * No device, routes or DNS are installed for this endpoint. Incompatible with
+ * an attached Android TUN. The host owns user through stop and any restart.
+ * Both callbacks run synchronously in step, must not block or reenter the
+ * client, and must not retain packet pointers. Buffers contain one IPv4
+ * datagram without link headers. read returns its length (<= capacity),
+ * zero when drained, or a negative error. write returns zero on acceptance,
+ * nonzero to drop. The client never retries a rejected write. */
+typedef int (*fastp2p_ip_read_fn)(void *user, uint8_t *packet, size_t capacity);
+typedef int (*fastp2p_ip_write_fn)(void *user, const uint8_t *packet, size_t length);
+FASTP2P_API int fastp2p_client_set_ip_io(fastp2p_client *, fastp2p_ip_read_fn,
+                                         fastp2p_ip_write_fn, void *user);
+/* Read-only state bits. NETWORK_READY means the running client has a
+ * local topology, not that login or any peer path has been verified.
+ * IP_READY means an adapter is attached to that network. TUN_ACTIVE refers
+ * only to the system adapter. addr, if supplied, receives the logical IPv4
+ * address in host byte order or zero when the network is not ready. */
+enum {
+    FASTP2P_NETWORK_READY = 1u,
+    FASTP2P_IP_READY = 2u,
+    FASTP2P_TUN_ACTIVE = 4u
+};
+FASTP2P_API unsigned fastp2p_client_ip_state(const fastp2p_client *, uint32_t *addr);
 /* Attach an Android SD-WAN TUN before start. The client duplicates the fd. */
 FASTP2P_API int fastp2p_client_attach_sdwan_tun(fastp2p_client *, int fd);
 /* Atomically swap the attached Android SD-WAN TUN fd while running (e.g. toggling VPN DNS). */
