@@ -244,8 +244,8 @@ static DWORD configure_link(fp_sdwan *state) {
         return error;
     row.NlMtu = FP_SDWAN_MTU;
     int want_fwd = 0;
-    for (unsigned i = 0; i < state->route_count; ++i)
-        if (state->routes[i].owner == FP_SDWAN_LOCAL && state->routes[i].network != state->address) {
+    for (unsigned i = 0; i < state->table.count; ++i)
+        if (state->table.routes[i].owner == FP_SDWAN_LOCAL && state->table.routes[i].network != state->address) {
             row.ForwardingEnabled = TRUE;
             want_fwd = 1;
         }
@@ -377,18 +377,17 @@ static DWORD add_routes(fp_sdwan *state) {
         return error;
     int dns_lpm = -1;
     if (state->dns) {
-        for (unsigned i = 0; i < state->route_count; ++i) {
-            uint32_t mask = state->routes[i].bits ? (UINT32_MAX << (32 - state->routes[i].bits)) : 0;
-            if ((state->dns & mask) == state->routes[i].network) {
+        for (unsigned i = 0; i < state->table.count; ++i) {
+            uint32_t mask = state->table.routes[i].bits ? (UINT32_MAX << (32 - state->table.routes[i].bits)) : 0;
+            if ((state->dns & mask) == state->table.routes[i].network) {
                 dns_lpm = (int)i;
                 break;
             }
         }
     }
-    memset(state->route_skipped, 0, sizeof(state->route_skipped));
-    memset(state->route_cache_valid, 0, sizeof(state->route_cache_valid));
-    for (unsigned i = 0; !error && i < state->route_count; ++i) {
-        const fp_sdwan_route *route = &state->routes[i];
+    fp_net_reset_skips(&state->table);
+    for (unsigned i = 0; !error && i < state->table.count; ++i) {
+        const fp_sdwan_route *route = &state->table.routes[i];
         if (route->owner >= 0) {
             MIB_IPFORWARD_ROW2 row = route_row(state, route);
             int skip_local = 0;
@@ -408,7 +407,7 @@ static DWORD add_routes(fp_sdwan *state) {
             }
             if (!error && skip_local) {
                 if (i < FP_SDWAN_MAX_ROUTES)
-                    state->route_skipped[i] = 1;
+                    fp_net_skip(&state->table, i);
                 if ((int)i == dns_lpm)
                     state->dns_skipped_local = 1;
                 snprintf(state->nat_warning, sizeof(state->nat_warning),
@@ -630,9 +629,9 @@ int fp_sdwan_reconfigure_inplace(fp_sdwan *old_state, fp_sdwan *new_state, const
 
     int dns_lpm = -1;
     if (new_state->dns) {
-        for (unsigned i = 0; i < new_state->route_count; ++i) {
-            uint32_t mask = new_state->routes[i].bits ? (UINT32_MAX << (32 - new_state->routes[i].bits)) : 0;
-            if ((new_state->dns & mask) == new_state->routes[i].network) {
+        for (unsigned i = 0; i < new_state->table.count; ++i) {
+            uint32_t mask = new_state->table.routes[i].bits ? (UINT32_MAX << (32 - new_state->table.routes[i].bits)) : 0;
+            if ((new_state->dns & mask) == new_state->table.routes[i].network) {
                 dns_lpm = (int)i;
                 break;
             }
@@ -641,16 +640,16 @@ int fp_sdwan_reconfigure_inplace(fp_sdwan *old_state, fp_sdwan *new_state, const
 
     unsigned char skip_local[FP_SDWAN_MAX_ROUTES] = {0};
     unsigned char already_on_win[FP_SDWAN_MAX_ROUTES] = {0};
-    for (unsigned i = 0; i < new_state->route_count && i < FP_SDWAN_MAX_ROUTES; ++i) {
-        const fp_sdwan_route *nr = &new_state->routes[i];
+    for (unsigned i = 0; i < new_state->table.count && i < FP_SDWAN_MAX_ROUTES; ++i) {
+        const fp_sdwan_route *nr = &new_state->table.routes[i];
         if (nr->owner < 0)
             continue;
-        for (unsigned k = 0; k < old_state->route_count && k < FP_SDWAN_MAX_ROUTES; ++k) {
-            if (win->route_installed[k] && old_state->routes[k].owner >= 0 &&
+        for (unsigned k = 0; k < old_state->table.count && k < FP_SDWAN_MAX_ROUTES; ++k) {
+            if (win->route_installed[k] && old_state->table.routes[k].owner >= 0 &&
                 !new_state->route_lan_bypass[i] &&
-                old_state->routes[k].shared == nr->shared &&
-                old_state->routes[k].network == nr->network &&
-                old_state->routes[k].bits == nr->bits) {
+                old_state->table.routes[k].shared == nr->shared &&
+                old_state->table.routes[k].network == nr->network &&
+                old_state->table.routes[k].bits == nr->bits) {
                 already_on_win[i] = 1;
                 break;
             }
@@ -680,22 +679,22 @@ int fp_sdwan_reconfigure_inplace(fp_sdwan *old_state, fp_sdwan *new_state, const
     }
     FreeMibTable(table);
 
-    for (unsigned k = 0; k < old_state->route_count && k < FP_SDWAN_MAX_ROUTES; ++k) {
-        if (!win->route_installed[k] || old_state->routes[k].owner < 0)
+    for (unsigned k = 0; k < old_state->table.count && k < FP_SDWAN_MAX_ROUTES; ++k) {
+        if (!win->route_installed[k] || old_state->table.routes[k].owner < 0)
             continue;
         int keep = 0;
-        for (unsigned i = 0; i < new_state->route_count && i < FP_SDWAN_MAX_ROUTES; ++i) {
-            if (new_state->routes[i].owner >= 0 &&
+        for (unsigned i = 0; i < new_state->table.count && i < FP_SDWAN_MAX_ROUTES; ++i) {
+            if (new_state->table.routes[i].owner >= 0 &&
                 !new_state->route_lan_bypass[i] &&
-                new_state->routes[i].shared == old_state->routes[k].shared &&
-                new_state->routes[i].network == old_state->routes[k].network &&
-                new_state->routes[i].bits == old_state->routes[k].bits) {
+                new_state->table.routes[i].shared == old_state->table.routes[k].shared &&
+                new_state->table.routes[i].network == old_state->table.routes[k].network &&
+                new_state->table.routes[i].bits == old_state->table.routes[k].bits) {
                 keep = 1;
                 break;
             }
         }
         if (!keep) {
-            MIB_IPFORWARD_ROW2 del_row = route_row(old_state, &old_state->routes[k]);
+            MIB_IPFORWARD_ROW2 del_row = route_row(old_state, &old_state->table.routes[k]);
             (void)DeleteIpForwardEntry2(&del_row);
             win->route_installed[k] = 0;
         }
@@ -716,6 +715,7 @@ int fp_sdwan_reconfigure_inplace(fp_sdwan *old_state, fp_sdwan *new_state, const
         snprintf(new_state->ifname, sizeof(new_state->ifname), "%s", old_state->ifname);
     new_state->rx_from_peer = old_state->rx_from_peer;
     new_state->rx_packets = old_state->rx_packets;
+    new_state->rx_to_tun = old_state->rx_to_tun;
     new_state->tx_packets = old_state->tx_packets;
     if (!dns_changed) {
         new_state->dns_applied = old_state->dns_applied;
@@ -723,11 +723,10 @@ int fp_sdwan_reconfigure_inplace(fp_sdwan *old_state, fp_sdwan *new_state, const
         new_state->dns_skipped_local = old_state->dns_skipped_local;
     }
 
-    memset(new_state->route_skipped, 0, sizeof(new_state->route_skipped));
-    memset(new_state->route_cache_valid, 0, sizeof(new_state->route_cache_valid));
+    fp_net_reset_skips(&new_state->table);
     unsigned char next_installed[FP_SDWAN_MAX_ROUTES] = {0};
-    for (unsigned i = 0; i < new_state->route_count && i < FP_SDWAN_MAX_ROUTES; ++i) {
-        const fp_sdwan_route *nr = &new_state->routes[i];
+    for (unsigned i = 0; i < new_state->table.count && i < FP_SDWAN_MAX_ROUTES; ++i) {
+        const fp_sdwan_route *nr = &new_state->table.routes[i];
         if (nr->owner < 0)
             continue;
         if (already_on_win[i]) {
@@ -735,7 +734,7 @@ int fp_sdwan_reconfigure_inplace(fp_sdwan *old_state, fp_sdwan *new_state, const
             continue;
         }
         if (skip_local[i]) {
-            new_state->route_skipped[i] = 1;
+            fp_net_skip(&new_state->table, i);
             if ((int)i == dns_lpm)
                 new_state->dns_skipped_local = 1;
             snprintf(new_state->nat_warning, sizeof(new_state->nat_warning),
@@ -762,9 +761,9 @@ int fp_sdwan_reconfigure_inplace(fp_sdwan *old_state, fp_sdwan *new_state, const
     memcpy(win->route_installed, next_installed, sizeof(win->route_installed));
 
     int want_fwd = 0;
-    for (unsigned i = 0; i < new_state->route_count; ++i)
-        if (new_state->routes[i].owner == FP_SDWAN_LOCAL &&
-            new_state->routes[i].network != new_state->address)
+    for (unsigned i = 0; i < new_state->table.count; ++i)
+        if (new_state->table.routes[i].owner == FP_SDWAN_LOCAL &&
+            new_state->table.routes[i].network != new_state->address)
             want_fwd = 1;
     if (want_fwd != win->forwarding_enabled)
         (void)configure_link(new_state);
@@ -834,10 +833,10 @@ void fp_sdwan_stop(fp_sdwan *state) {
         win->stop_event = NULL;
     }
     win->read_event = NULL;
-    for (unsigned i = 0; i < state->route_count && i < FP_SDWAN_MAX_ROUTES; ++i) {
-        if (!win->route_installed[i] || state->routes[i].owner < 0)
+    for (unsigned i = 0; i < state->table.count && i < FP_SDWAN_MAX_ROUTES; ++i) {
+        if (!win->route_installed[i] || state->table.routes[i].owner < 0)
             continue;
-        MIB_IPFORWARD_ROW2 row = route_row(state, &state->routes[i]);
+        MIB_IPFORWARD_ROW2 row = route_row(state, &state->table.routes[i]);
         (void)DeleteIpForwardEntry2(&row);
     }
     if (win->address_installed) {
@@ -906,11 +905,11 @@ int fp_sdwan_sync_routes(fp_sdwan *state) {
     PMIB_IPFORWARD_TABLE2 table = NULL;
     int table_loaded = 0;
     int changed = 0;
-    for (unsigned i = 0; i < state->route_count && i < FP_SDWAN_MAX_ROUTES; ++i) {
-        const fp_sdwan_route *route = &state->routes[i];
+    for (unsigned i = 0; i < state->table.count && i < FP_SDWAN_MAX_ROUTES; ++i) {
+        const fp_sdwan_route *route = &state->table.routes[i];
         if (route->owner < 0)
             continue;
-        int want = !state->route_skipped[i] && !state->route_lan_bypass[i];
+        int want = !state->table.skipped[i] && !state->route_lan_bypass[i];
         if (!want && win->route_installed[i]) {
             MIB_IPFORWARD_ROW2 row = route_row(state, route);
             DWORD rc = DeleteIpForwardEntry2(&row);
@@ -940,7 +939,7 @@ int fp_sdwan_sync_routes(fp_sdwan *state) {
                 }
             }
             if (local_conflict) {
-                state->route_skipped[i] = 1;
+                fp_net_skip(&state->table, i);
                 continue;
             }
             DWORD rc = CreateIpForwardEntry2(&row);

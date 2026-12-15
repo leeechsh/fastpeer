@@ -8,11 +8,8 @@
 #include "../core/peer/fp_route_stats.h"
 #include "../core/relay/fp_node.h"
 
-#define FP_SDWAN_MTU 1280
-#define FP_SDWAN_LOCAL (-1)
-#define FP_SDWAN_NO_ROUTE (-2)
-#define FP_SDWAN_MAX_PEERS 32
-#define FP_SDWAN_MAX_ROUTES 128
+#include "../core/network/fp_network.h"
+
 #define FP_SDWAN_SHARED_METRIC_WIN 500u
 #define FP_SDWAN_SHARED_METRIC_LINUX 2048u
 #define FP_SDWAN_PEER_LAN_MAX 8
@@ -23,13 +20,6 @@ enum {
     FP_SDWAN_ROUTE_LAN_DIRECT = 2,
     FP_SDWAN_ROUTE_ISOLATED = 3
 };
-
-typedef struct {
-    uint32_t network;
-    unsigned bits;
-    int owner;
-    unsigned char shared;
-} fp_sdwan_route;
 
 typedef struct {
     char node[32];
@@ -84,7 +74,6 @@ typedef struct {
 #if defined(__linux__) && !defined(__ANDROID__)
     unsigned char fw4_echo, fw4_skip_checks;
 #endif
-    unsigned char route_skipped[FP_SDWAN_MAX_ROUTES];
     unsigned char route_lan_bypass[FP_SDWAN_MAX_ROUTES];
     unsigned char route_installed[FP_SDWAN_MAX_ROUTES];
     unsigned char route_lan_state[FP_SDWAN_MAX_ROUTES];
@@ -97,28 +86,17 @@ typedef struct {
     uint32_t route_tested_peer_pub[FP_SDWAN_MAX_ROUTES];
     uint32_t route_tested_target_ip[FP_SDWAN_MAX_ROUTES];
     uint16_t route_tested_port[FP_SDWAN_MAX_ROUTES];
-    /* Only locally originated packets. Never copied across reconfiguration. */
-    struct {
-        uint64_t expires;
-        unsigned owner, length;
-        uint8_t data[FP_SDWAN_MTU];
-    } pending[64];
-    unsigned pending_count;
+    fp_net_queue backlog;
+    fp_net_table table;
     fp_sdwan_peer peers[FP_SDWAN_MAX_PEERS];
     unsigned peer_count;
-    fp_sdwan_route routes[FP_SDWAN_MAX_ROUTES];
-    unsigned route_count;
-    int routes_sorted;
-    uint32_t route_cache_ip[4];
-    int route_cache_owner[4];
-    unsigned char route_cache_valid[4];
 } fp_sdwan;
 
 int fp_sdwan_parse(fp_sdwan *state, json_object *config, char *why, size_t why_len);
-int fp_sdwan_owner(fp_sdwan *state, uint32_t address);
+static inline int fp_sdwan_owner(fp_sdwan *state, uint32_t address) {
+    return state ? fp_net_owner(&state->table, address) : FP_SDWAN_NO_ROUTE;
+}
 int fp_sdwan_private_or_overlay_ipv4(uint32_t address);
-int fp_sdwan_ipv4(const uint8_t *packet, size_t length, uint32_t *source, uint32_t *destination);
-void fp_sdwan_clamp_tcp_mss(uint8_t *packet, size_t length, uint16_t max_mss);
 int fp_sdwan_is_permanent_route_error(const char *detail);
 size_t fp_sdwan_format_pf_rules(const fp_sdwan *state, const char *const *ext_ifs,
                                 char *out, size_t cap);

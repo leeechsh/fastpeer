@@ -113,10 +113,10 @@ int main(void) {
     assert(mesh_buffer(c, 0, io.packet, 20, mono()));
     json_object *bad = json_object_new_object();
     assert(fp_client_sdwan_reconfigure(c, bad, NULL, 0) == FASTP2P_EINVAL);
-    assert(c->sdwan == s && s->pending_count == 1 && ip_ready(c));
+    assert(c->sdwan == s && s->backlog.count == 1 && ip_ready(c));
     json_object_put(bad);
     assert(!fp_client_sdwan_reconfigure(c, config, NULL, 0));
-    assert(ip_ready(c) && !fp_sdwan_active(c->sdwan) && !c->sdwan->pending_count);
+    assert(ip_ready(c) && !fp_sdwan_active(c->sdwan) && !c->sdwan->backlog.count);
     unsigned reads = io.reads;
     fp_client_sdwan_disable(c);
     tick_sdwan(c);

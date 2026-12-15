@@ -19489,17 +19489,19 @@ static void mesh_deliver(fastp2p_client *c, fp_route_kind ingress, uint64_t remo
     fp_sdwan *state = c->sdwan;
     if (!ip_ready(c))
         return;
-    uint32_t src, dst;
-    if (fp_sdwan_ipv4(packet, len, &src, &dst)) {
+    fp_net_packet route;
+    fp_net_result result = fp_net_inspect(&state->table, state->peer_count, FP_NET_RELAY,
+                                          packet, len, &route);
+    if (result == FP_NET_MALFORMED) {
         ++state->drop_parse;
         return;
     }
-    int owner = fp_sdwan_owner(state, src);
-    if (!fp_site_mesh_source(c->site_mesh, state, owner, remote, src, dst) ||
-        fp_sdwan_owner(state, dst) != FP_SDWAN_LOCAL) {
+    if (result != FP_NET_OK ||
+        !fp_site_mesh_source(c->site_mesh, state, route.from, remote, route.src, route.dst)) {
         ++state->drop_route;
         return;
     }
+    int owner = route.from;
     uint8_t copy[FP_SDWAN_MTU];
     memcpy(copy, packet, len);
     ++state->rx_from_peer;
@@ -19686,21 +19688,13 @@ static bool mesh_native_allowed(const fastp2p_client *c, const tunnel *t) {
 
 static mesh_choice mesh_choose(const fastp2p_client *c, int owner, const app *a, uint64_t now) {
     const tunnel *t = a->synced && a->tunnel_index >= 0 ? &c->tunnels[a->tunnel_index] : NULL;
-    mesh_choice pick = {t, -1, FP_ROUTE_NONE};
-    if (c->site_mesh) {
-        bool direct = t && !t->relay_wait && tunnel_ready(t) && t->site_verified_until > now;
-        if (!direct)
-            pick.node = node_selected(c, owner, NULL, now);
-        bool site = !direct && pick.node < 0 && site_preferred(c, owner, t, now);
-        switch (fp_path_prefer(direct, pick.node >= 0, site)) {
-        case FP_PATH_DIRECT: pick.kind = FP_ROUTE_DIRECT; break;
-        case FP_PATH_PEER_RELAY: pick.kind = FP_ROUTE_NODE; break;
-        case FP_PATH_SITE: pick.kind = FP_ROUTE_SITE; break;
-        default: break; /* Preserve legacy native fallback without relay proof. */
-        }
-    }
-    if (!pick.kind && t && tunnel_ready(t) && mesh_native_allowed(c, t))
-        pick.kind = native_kind(t);
+    bool ready = t && tunnel_ready(t);
+    fp_route_kind native = ready && mesh_native_allowed(c, t) ? native_kind(t) : FP_ROUTE_NONE;
+    bool direct = ready && !t->relay_wait && t->site_verified_until > now;
+    /* Keep grant and site lookups off the verified direct fast path. */
+    int node = c->site_mesh && !direct ? node_selected(c, owner, NULL, now) : -1;
+    bool site = c->site_mesh && !direct && node < 0 && site_preferred(c, owner, t, now);
+    mesh_choice pick = {t, node, fp_net_choose(native, direct, node >= 0, site)};
     return pick;
 }
 
@@ -19720,9 +19714,8 @@ static void sdwan_send(fastp2p_client *c, int owner, uint8_t *frame_headroom, ui
     fp_sdwan *state = c->sdwan;
     if (fastp2p_env_enabled("FASTP2P_SDWAN_MSS_CLAMP", 1))
         fp_sdwan_clamp_tcp_mss(packet, length, FP_SDWAN_MTU - 40);
-    if (state->central && state->center_index != FP_SDWAN_LOCAL)
-        owner = state->center_index;
-    if (owner < 0 || state->peers[owner].app_index < 0) {
+    owner = fp_net_hop(owner, state->central, state->center_index);
+    if ((unsigned)owner >= state->peer_count || (unsigned)state->peers[owner].app_index >= NA) {
         ++state->drop_route;
         sdwan_note_drop(c, "no route or rule slot for the destination peer");
         return;
@@ -19818,32 +19811,32 @@ static void sdwan_send(fastp2p_client *c, int owner, uint8_t *frame_headroom, ui
 static void sdwan_receive(fastp2p_client *c, const tunnel *t, uint8_t *frame_headroom,
                           uint8_t *packet, size_t length) {
     fp_sdwan *state = c->sdwan;
-    uint32_t source, destination;
     if (!mesh_native_allowed(c, t)) {
         ++state->drop_link;
         return;
     }
-    if (fp_sdwan_ipv4(packet, length, &source, &destination)) {
+    fp_net_packet route;
+    fp_net_result result = fp_net_inspect(&state->table, state->peer_count, FP_NET_NATIVE,
+                                          packet, length, &route);
+    if (result == FP_NET_MALFORMED) {
         ++state->drop_parse;
         return;
     }
-    int from = fp_sdwan_owner(state, source), to = fp_sdwan_owner(state, destination);
-    if (from < 0 || to == FP_SDWAN_NO_ROUTE) {
+    if (result != FP_NET_OK) {
         ++state->drop_route;
-        sdwan_note_drop(c, "received a packet from an unknown overlay source");
+        sdwan_note_drop(c, "received a packet with an unknown overlay route");
         return;
     }
-    int hub = state->central && state->center_index == FP_SDWAN_LOCAL;
-    int incoming = state->central && !hub ? state->center_index : from;
+    int incoming = fp_net_hop(route.from, state->central, state->center_index);
     const char *peer = t->relay_wait ? t->relay_peer : t->peer;
-    if (incoming < 0 || state->peers[incoming].app_index < 0 ||
+    if ((unsigned)incoming >= state->peer_count || (unsigned)state->peers[incoming].app_index >= NA ||
         strcmp(peer, c->apps[state->peers[incoming].app_index].peer)) {
         ++state->drop_route;
         sdwan_note_drop(c, "received a packet on a link that is not its route");
         return;
     }
     ++state->rx_from_peer;
-    if (to == FP_SDWAN_LOCAL) {
+    if (route.to == FP_SDWAN_LOCAL) {
         if (!state->central) {
             node_activity(c, incoming, mono());
             fp_route_received(&state->peers[incoming].traffic, native_kind(t), length);
@@ -19851,18 +19844,9 @@ static void sdwan_receive(fastp2p_client *c, const tunnel *t, uint8_t *frame_hea
         ip_deliver_local(c, packet, length);
         return;
     }
-    if (!hub || from == to || packet[8] <= 1)
-        return;
-    --packet[8];
-    packet[10] = packet[11] = 0;
-    unsigned sum = 0;
-    for (unsigned i = 0; i < (unsigned)(packet[0] & 15) * 4; i += 2)
-        sum += ((unsigned)packet[i] << 8) | packet[i + 1];
-    while (sum >> 16)
-        sum = (sum & 0xffff) + (sum >> 16);
-    packet[10] = (uint8_t)(~sum >> 8);
-    packet[11] = (uint8_t)~sum;
-    sdwan_send(c, to, frame_headroom, packet, length);
+    bool hub = state->central && state->center_index == FP_SDWAN_LOCAL;
+    if (fp_net_forward(&route, hub, packet, length))
+        sdwan_send(c, route.to, frame_headroom, packet, length);
 }
 
 static int topen(fastp2p_client *c, int ti, uint16_t sub, const uint8_t *data, size_t len,
@@ -27021,7 +27005,7 @@ static int await_site_start(const fastp2p_client *c, app *a, uint64_t now) {
             continue;
         /* Start direct setup in parallel when real traffic is waiting. */
         if (!fp_site_mesh_ready(c->site_mesh, state, (int)i, now) &&
-            !(state->pending_count && state->peers[i].demand.warm_until > now))
+            !(state->backlog.count && state->peers[i].demand.warm_until > now))
             return 1;
         a->site_start_deadline = now;
         break;
@@ -27747,11 +27731,10 @@ static int tunnel_survives_gateway_reconnect(const fastp2p_client *c, int index)
     return 0;
 }
 static void close_gateway(fastp2p_client *c) {
-    if (c->sdwan && c->sdwan->pending_count) {
-        c->discarded += c->sdwan->pending_count;
-        c->sdwan->drop_link += c->sdwan->pending_count;
-        OPENSSL_cleanse(c->sdwan->pending, sizeof(c->sdwan->pending));
-        c->sdwan->pending_count = 0;
+    if (c->sdwan) {
+        unsigned dropped = fp_net_clear(&c->sdwan->backlog);
+        c->discarded += dropped;
+        c->sdwan->drop_link += dropped;
     }
     uint64_t now = mono();
     bool resume = c->running && !c->stopping && c->relay_resume && c->relay_revision &&
@@ -31443,6 +31426,13 @@ static int sdwan_prepare_state(fastp2p_client *c, json_object *config, int repla
 }
 #endif
 
+static void sdwan_free_snapshot(fp_sdwan *state) {
+    if (state) {
+        fp_net_clear(&state->backlog);
+        free(state);
+    }
+}
+
 int fp_client_sdwan_reconfigure(fastp2p_client *c, json_object *config, char *detail,
                                 size_t detail_length) {
 #if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
@@ -31466,7 +31456,7 @@ int fp_client_sdwan_reconfigure(fastp2p_client *c, json_object *config, char *de
             sdwan_reconcile_apps_inplace(c, state);
         else
             sdwan_install_apps(c, state);
-        free(old);
+        sdwan_free_snapshot(old);
         c->sdwan_report_at = 0;
         if (detail && detail_length)
             snprintf(detail, detail_length, "host IP port, %u peers", state->peer_count);
@@ -31489,7 +31479,7 @@ int fp_client_sdwan_reconfigure(fastp2p_client *c, json_object *config, char *de
             c->sdwan = state;
             sdwan_reconcile(c);
             sdwan_reconcile_apps_inplace(c, state);
-            free(old);
+            sdwan_free_snapshot(old);
             sdwan_refresh_firewall(c);
             c->sdwan_retry_at = 0;
             c->sdwan_retry_delay = 0;
@@ -31547,7 +31537,7 @@ int fp_client_sdwan_reconfigure(fastp2p_client *c, json_object *config, char *de
         }
         return FASTP2P_EIO;
     }
-    free(old);
+    sdwan_free_snapshot(old);
     sdwan_refresh_firewall(c);
     c->sdwan_retry_at = 0;
     c->sdwan_retry_delay = 0;
@@ -31579,7 +31569,7 @@ int fp_client_sdwan_config(fastp2p_client *c, json_object *config) {
         sdwan_clear_apps(c);
         if (fp_sdwan_active(c->sdwan))
             fp_sdwan_stop(c->sdwan);
-        free(c->sdwan);
+        sdwan_free_snapshot(c->sdwan);
         c->sdwan = NULL;
     }
     sdwan_install_apps(c, state);
@@ -31602,7 +31592,7 @@ void fp_client_sdwan_disable(fastp2p_client *c) {
     sdwan_clear_apps(c);
     if (fp_sdwan_active(c->sdwan))
         fp_sdwan_stop(c->sdwan);
-    free(c->sdwan);
+    sdwan_free_snapshot(c->sdwan);
     c->sdwan = NULL;
     c->sdwan_retry_at = 0;
     c->sdwan_retry_delay = 0;
@@ -31911,14 +31901,14 @@ static void sdwan_carry_over_lan_state(const fp_sdwan *old_state, fp_sdwan *new_
             break;
         }
     }
-    for (unsigned nr = 0; nr < new_state->route_count && nr < FP_SDWAN_MAX_ROUTES; ++nr) {
-        const fp_sdwan_route *nroute = &new_state->routes[nr];
+    for (unsigned nr = 0; nr < new_state->table.count && nr < FP_SDWAN_MAX_ROUTES; ++nr) {
+        const fp_sdwan_route *nroute = &new_state->table.routes[nr];
         if (nroute->owner < 0 || !nroute->shared)
             continue;
         const char *nnode = new_state->peers[nroute->owner].node;
-        for (unsigned or_idx = 0; or_idx < old_state->route_count && or_idx < FP_SDWAN_MAX_ROUTES;
+        for (unsigned or_idx = 0; or_idx < old_state->table.count && or_idx < FP_SDWAN_MAX_ROUTES;
              ++or_idx) {
-            const fp_sdwan_route *oroute = &old_state->routes[or_idx];
+            const fp_sdwan_route *oroute = &old_state->table.routes[or_idx];
             if (oroute->owner < 0 || !oroute->shared)
                 continue;
             if (oroute->network != nroute->network || oroute->bits != nroute->bits)
@@ -32063,7 +32053,7 @@ static int sdwan_open_lan_probe_socket(const fp_sdwan *state, unsigned route_ind
 static int sdwan_launch_route_probes(fastp2p_client *c, unsigned r, uint32_t local_ip,
                                      uint32_t target_ip, uint64_t now) {
     fp_sdwan *state = c->sdwan;
-    const fp_sdwan_route *route = &state->routes[r];
+    const fp_sdwan_route *route = &state->table.routes[r];
     const fp_sdwan_peer *peer = &state->peers[route->owner];
     uint16_t ports[3];
     unsigned port_count = 0;
@@ -32105,7 +32095,7 @@ static int sdwan_launch_route_probes(fastp2p_client *c, unsigned r, uint32_t loc
 static void sdwan_mark_route_lan_direct(fastp2p_client *c, unsigned r, uint64_t now,
                                         int *bypass_changed) {
     fp_sdwan *state = c->sdwan;
-    const fp_sdwan_route *route = &state->routes[r];
+    const fp_sdwan_route *route = &state->table.routes[r];
     int was_direct = (state->route_lan_state[r] == FP_SDWAN_ROUTE_LAN_DIRECT);
     sdwan_close_lan_probes_for_route(c, (int)r);
     state->route_lan_state[r] = FP_SDWAN_ROUTE_LAN_DIRECT;
@@ -32136,9 +32126,9 @@ static void tick_sdwan_lan_bypass(fastp2p_client *c, uint64_t now) {
     if (c->state == FASTP2P_ONLINE && c->ws && c->ws_connected) {
         for (unsigned p = 0; p < state->peer_count; ++p) {
             int has_shared = 0;
-            for (unsigned r = 0; r < state->route_count && r < FP_SDWAN_MAX_ROUTES; ++r) {
-                if (state->routes[r].owner == (int)p && state->routes[r].shared &&
-                    !state->route_skipped[r]) {
+            for (unsigned r = 0; r < state->table.count && r < FP_SDWAN_MAX_ROUTES; ++r) {
+                if (state->table.routes[r].owner == (int)p && state->table.routes[r].shared &&
+                    !state->table.skipped[r]) {
                     has_shared = 1;
                     break;
                 }
@@ -32172,7 +32162,7 @@ static void tick_sdwan_lan_bypass(fastp2p_client *c, uint64_t now) {
         if (c->sdwan_probes[s].fd == OP_INVALID_SOCKET)
             continue;
         int r = c->sdwan_probes[s].route_index;
-        if (r < 0 || (unsigned)r >= state->route_count || (unsigned)r >= FP_SDWAN_MAX_ROUTES) {
+        if (r < 0 || (unsigned)r >= state->table.count || (unsigned)r >= FP_SDWAN_MAX_ROUTES) {
             op_close_reset(c->sdwan_probes[s].fd);
             c->sdwan_probes[s].fd = OP_INVALID_SOCKET;
             c->sdwan_probes[s].route_index = -1;
@@ -32187,9 +32177,9 @@ static void tick_sdwan_lan_bypass(fastp2p_client *c, uint64_t now) {
             c->sdwan_probes[s].route_index = -1;
         }
     }
-    for (unsigned r = 0; r < state->route_count && r < FP_SDWAN_MAX_ROUTES; ++r) {
-        const fp_sdwan_route *route = &state->routes[r];
-        if (route->owner < 0 || !route->shared || state->route_skipped[r] ||
+    for (unsigned r = 0; r < state->table.count && r < FP_SDWAN_MAX_ROUTES; ++r) {
+        const fp_sdwan_route *route = &state->table.routes[r];
+        if (route->owner < 0 || !route->shared || state->table.skipped[r] ||
             (unsigned)route->owner >= state->peer_count)
             continue;
         fp_sdwan_peer *peer = &state->peers[route->owner];
@@ -32351,80 +32341,62 @@ static bool mesh_waiting(fastp2p_client *c, int owner, uint64_t now) {
     if (ai < 0 || ai >= NA)
         return false;
     mesh_choice path = mesh_choose(c, owner, &c->apps[ai], now);
-    return path.kind == FP_ROUTE_NONE ||
-        (path.kind == FP_ROUTE_DIRECT && path.native && path.native->site_verified_until <= now &&
-         c->node_use && fp_site_mesh_grant(c->site_mesh, s, owner, now));
+    bool verified = path.native && path.native->site_verified_until > now;
+    bool grant = path.kind == FP_ROUTE_DIRECT && !verified && c->node_use &&
+                 fp_site_mesh_grant(c->site_mesh, s, owner, now);
+    return fp_net_wait(path.kind, verified, grant);
 }
 
 static bool mesh_buffer(fastp2p_client *c, unsigned owner, const uint8_t *packet,
                         unsigned length, uint64_t now) {
     fp_sdwan *s = c->sdwan;
-    if (owner >= s->peer_count || !length || length > FP_SDWAN_MTU ||
-        s->pending_count >= sizeof(s->pending) / sizeof(s->pending[0]))
+    if (!fp_net_enqueue(&s->backlog, s->peer_count, owner, packet, length, now, c->opening_until))
         return false;
-    bool opening = now < c->opening_until;
-    unsigned same = 0;
-    for (unsigned i = 0; i < s->pending_count; ++i)
-        if (s->pending[i].owner == owner && ++same >= (opening ? 20u : 8u))
-            return false;
-    unsigned k = s->pending_count++;
-    s->pending[k].expires = now + (opening ? 5 * NS : 1500 * MS);
-    s->pending[k].owner = owner;
-    s->pending[k].length = length;
-    memcpy(s->pending[k].data, packet, length);
     ++c->buffered;
     return true;
 }
 
+static fp_net_retry mesh_retry(void *user, unsigned owner, uint8_t *packet, unsigned len, uint64_t now) {
+    fastp2p_client *c = user;
+    fp_sdwan *s = c->sdwan;
+    if ((unsigned)s->peers[owner].app_index >= NA)
+        return FP_NET_REJECT;
+    if (site_ip_paused(c, now) || mesh_waiting(c, (int)owner, now))
+        return FP_NET_WAIT;
+    uint64_t before = s->tx_packets;
+    sdwan_send(c, (int)owner, NULL, packet, len);
+    return s->tx_packets != before ? FP_NET_SENT : FP_NET_FAILED;
+}
+
 static void mesh_flush(fastp2p_client *c, uint64_t now) {
     fp_sdwan *s = c->sdwan;
-    unsigned keep = 0;
-    for (unsigned i = 0; i < s->pending_count; ++i) {
-        unsigned owner = s->pending[i].owner, len = s->pending[i].length;
-        uint8_t *packet = s->pending[i].data;
-        uint32_t src, dst;
-        if (now >= s->pending[i].expires || !c->login_ok || s->central || s->no_relay ||
-            owner >= s->peer_count || s->peers[owner].app_index < 0 ||
-            fp_sdwan_ipv4(packet, len, &src, &dst) || fp_sdwan_owner(s, src) != FP_SDWAN_LOCAL ||
-            fp_sdwan_owner(s, dst) != (int)owner) {
-            ++s->drop_link;
-            ++c->discarded;
-        } else if (site_ip_paused(c, now) || mesh_waiting(c, (int)owner, now)) {
-            if (keep != i)
-                s->pending[keep] = s->pending[i];
-            ++keep;
-        } else {
-            uint64_t before = s->tx_packets;
-            sdwan_send(c, (int)owner, NULL, packet, len);
-            if (s->tx_packets != before)
-                ++c->released;
-            else
-                ++c->discarded;
-        }
-    }
-    if (keep < s->pending_count)
-        OPENSSL_cleanse(s->pending + keep, (s->pending_count - keep) * sizeof(s->pending[0]));
-    s->pending_count = keep;
+    fp_net_batch batch = {0};
+    if (!c->login_ok || s->central || s->no_relay)
+        batch.rejected = fp_net_clear(&s->backlog);
+    else
+        batch = fp_net_flush(&s->backlog, &s->table, s->peer_count, now, mesh_retry, c);
+    s->drop_link += batch.rejected;
+    c->released += batch.sent;
+    c->discarded += batch.rejected + batch.failed;
 }
 
 static void ip_submit_local(fastp2p_client *c, uint8_t *frame, uint8_t *packet,
                             size_t length, uint64_t now) {
     fp_sdwan *state = c->sdwan;
-    uint32_t source, destination;
-    if (fp_sdwan_ipv4(packet, length, &source, &destination)) {
+    fp_net_packet route;
+    fp_net_result result = fp_net_inspect(&state->table, state->peer_count, FP_NET_LOCAL,
+                                          packet, length, &route);
+    if (result == FP_NET_MALFORMED) {
         ++state->drop_parse;
         return;
     }
-    if (fp_sdwan_owner(state, source) != FP_SDWAN_LOCAL) {
+    if (result != FP_NET_OK) {
         ++state->drop_route;
+        if (result == FP_NET_BAD_DEST)
+            sdwan_note_drop(c, "no peer owns the destination");
         return;
     }
-    int owner = fp_sdwan_owner(state, destination);
-    if (owner < 0) {
-        ++state->drop_route;
-        sdwan_note_drop(c, "no peer owns the destination");
-        return;
-    }
+    int owner = route.to;
     if (c->login_ok && mesh_waiting(c, owner, now)) {
         node_activity(c, owner, now);
         app *a = &c->apps[state->peers[owner].app_index];
@@ -32506,7 +32478,7 @@ static void tick_sdwan(fastp2p_client *c) {
         tick_system_tun(c, now);
     if (!ip_ready(c))
         return;
-    if (state->pending_count)
+    if (state->backlog.count)
         mesh_flush(c, now);
     for (int i = 0; i < 128; ++i) {
         if (site_ip_paused(c, now))
@@ -33335,7 +33307,7 @@ void fastp2p_client_destroy(fastp2p_client *c) {
     if (!c || c->in_callback || c->stepping)
         return;
     fastp2p_client_stop(c);
-    free(c->sdwan);
+    sdwan_free_snapshot(c->sdwan);
     OPENSSL_cleanse(c, sizeof(*c));
     free(c);
 }
@@ -33619,10 +33591,10 @@ void fp_ui_add_network_status(const fastp2p_client *c, json_object *status) {
             json_object *p = ui_peer(index, s->peers[i].node);
             if (p && !s->central)
                 ui_mesh_traffic(c, i, p, now);
-            for (unsigned r = 0; p && r < s->route_count; ++r) {
-                if (s->routes[r].owner != (int)i || s->routes[r].bits != 32)
+            for (unsigned r = 0; p && r < s->table.count; ++r) {
+                if (s->table.routes[r].owner != (int)i || s->table.routes[r].bits != 32)
                     continue;
-                ipv4_to_text(s->routes[r].network, text);
+                ipv4_to_text(s->table.routes[r].network, text);
                 json_object_object_add(p, "ip", json_object_new_string(text));
                 break;
             }

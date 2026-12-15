@@ -546,9 +546,9 @@ static void test_paired_move(opq *quic) {
     uint8_t key[32] = {4}, request[FP_SITE_REQUEST_SIZE], reply[66] = {0};
     fp_sdwan mesh = {0};
     a->sdwan = &mesh;
-    mesh.peer_count = mesh.route_count = 1;
+    mesh.peer_count = mesh.table.count = 1;
     mesh.address = 0x0a000001;
-    mesh.routes[0] = (fp_sdwan_route){.network = mesh.address + 1, .bits = 32, .owner = 0};
+    mesh.table.routes[0] = (fp_sdwan_route){.network = mesh.address + 1, .bits = 32, .owner = 0};
     strcpy(mesh.peers[0].node, "b");
     a->site_mesh = fp_site_mesh_create(NULL, site_deliver, a);
     assert(fp_site_mesh_request(a->site_mesh, &mesh, a->node_id, now, request) == 8);
@@ -841,9 +841,9 @@ int main(void) {
     on_demand->login_ok = 1;
     for (int i = 0; i < 5; ++i)
         assert(!setup_yield(on_demand, true, 10));
-    group.routes[0] = (fp_sdwan_route){.network=0x0a000001, .bits=32, .owner=FP_SDWAN_LOCAL};
-    group.routes[1] = (fp_sdwan_route){.network=0x0a000002, .bits=32, .owner=0};
-    group.route_count = 2;
+    group.table.routes[0] = (fp_sdwan_route){.network=0x0a000001, .bits=32, .owner=FP_SDWAN_LOCAL};
+    group.table.routes[1] = (fp_sdwan_route){.network=0x0a000002, .bits=32, .owner=0};
+    group.table.count = 2;
     on_demand->login_ok = 1;
     on_demand->auto_site = 1;
     on_demand->apps[0].tunnel_index = -1;
@@ -853,19 +853,19 @@ int main(void) {
     assert(!mesh_buffer(on_demand, 0, warm, sizeof(warm), NS));
     assert(!mesh_buffer(on_demand, 1, warm, sizeof(warm), NS));
     mesh_flush(on_demand, 2 * NS);
-    assert(group.pending_count == 8 && !on_demand->discarded);
+    assert(group.backlog.count == 8 && !on_demand->discarded);
     mesh_flush(on_demand, 2500 * MS);
-    assert(group.pending_count == 0 && on_demand->discarded == 8 && !group.pending[0].data[0]);
+    assert(group.backlog.count == 0 && on_demand->discarded == 8 && !group.backlog.items[0].data[0]);
     assert(mesh_buffer(on_demand, 0, warm, sizeof(warm), 3 * NS));
     on_demand->opening_until = 9 * NS;
     for (int i = 1; i < 20; ++i)
         assert(mesh_buffer(on_demand, 0, warm, sizeof(warm), 3 * NS));
     assert(!mesh_buffer(on_demand, 0, warm, sizeof(warm), 3 * NS));
     mesh_flush(on_demand, 7 * NS);
-    assert(group.pending_count == 19);
+    assert(group.backlog.count == 19);
     group.peers[0].app_index = -1;
     mesh_flush(on_demand, 7 * NS);
-    assert(!group.pending_count && on_demand->discarded == 28);
+    assert(!group.backlog.count && on_demand->discarded == 28);
     free(on_demand);
     tunnel *probe = calloc(1, sizeof(*probe));
     assert(probe && node_probe_size(probe, NS) == FP_SDWAN_MTU);

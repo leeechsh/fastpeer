@@ -84,7 +84,7 @@ if(FASTP2P_BUILD_BENCHMARKS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_
   target_compile_options(bench-buffers PRIVATE -UNDEBUG)
 endif()
 set(FASTP2P_CORE_SOURCES
-  core/path/fp_path.c core/peer/fp_peer.c core/peer/fp_route_stats.c
+  core/network/fp_network.c core/path/fp_path.c core/peer/fp_peer.c core/peer/fp_route_stats.c
   core/relay/fp_site.c core/relay/fp_site_auth.c core/relay/fp_enroll.c
   core/relay/fp_site_connection.c core/relay/fp_site_mesh.c core/relay/fp_node.c core/relay/fp_node_trace.c
   src/client.c src/tcp_nat.c src/stun.c src/tcp_level.c src/wire.c
@@ -229,6 +229,7 @@ if(BUILD_TESTING AND NOT ANDROID)
   target_link_libraries(test-ip-sdk PRIVATE fastp2p)
   add_test(NAME ip-sdk COMMAND test-ip-sdk)
   add_subdirectory(core/path)
+  add_subdirectory(core/network)
   add_subdirectory(core/peer)
 endif()
 if(BUILD_TESTING AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))

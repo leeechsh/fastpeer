@@ -323,7 +323,7 @@ static void check_egress(tunnel *d, tunnel *r) {
     uint64_t previous = lab->released;
     REQUIRE(mesh_buffer(lab, 0, pkt, sizeof(pkt), now));
     mesh_flush(lab, now);
-    REQUIRE(!mesh.pending_count && lab->released == previous + 1);
+    REQUIRE(!mesh.backlog.count && lab->released == previous + 1);
     check_traffic("node", "node", 1, "preferred");
     d->site_verified_until = now + NS;
     check_traffic("direct", "node", 1, "standby");
