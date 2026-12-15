@@ -34,6 +34,8 @@ size_t fp_site_mesh_request(fp_site_mesh *m, fp_sdwan *state, uint64_t local,
                             uint64_t now, uint8_t out[FP_SITE_REQUEST_SIZE]);
 /* 5/13 can retain an existing binding, never create or renew it. */
 void fp_site_mesh_gap(fp_site_mesh *m);
+/* Bring a snapshot forward without discarding a live nonce or any grant. */
+bool fp_site_mesh_expedite(fp_site_mesh *m, uint64_t now);
 void fp_site_mesh_partial(fp_site_mesh *m, fp_sdwan *state, uint64_t local, uint64_t now,
                           const uint8_t *msg, size_t size);
 void fp_site_mesh_apply(fp_site_mesh *m, fp_sdwan *state, uint64_t local, uint64_t now,

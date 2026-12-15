@@ -45,6 +45,8 @@ typedef struct {
     uint64_t lookup_at;
     fp_route_stats traffic;
     fp_node_demand demand;
+    uint64_t retry_after, last_timeout;
+    unsigned timeout_streak;
 } fp_sdwan_peer;
 
 typedef struct {
@@ -95,6 +97,13 @@ typedef struct {
     uint32_t route_tested_peer_pub[FP_SDWAN_MAX_ROUTES];
     uint32_t route_tested_target_ip[FP_SDWAN_MAX_ROUTES];
     uint16_t route_tested_port[FP_SDWAN_MAX_ROUTES];
+    /* Only locally originated packets. Never copied across reconfiguration. */
+    struct {
+        uint64_t expires;
+        unsigned owner, length;
+        uint8_t data[FP_SDWAN_MTU];
+    } pending[64];
+    unsigned pending_count;
     fp_sdwan_peer peers[FP_SDWAN_MAX_PEERS];
     unsigned peer_count;
     fp_sdwan_route routes[FP_SDWAN_MAX_ROUTES];

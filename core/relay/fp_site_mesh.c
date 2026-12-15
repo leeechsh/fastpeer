@@ -342,6 +342,16 @@ static uint32_t ipv4(const uint8_t *p) {
     return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
 }
 
+bool fp_site_mesh_expedite(fp_site_mesh *m, uint64_t now) {
+    /* The gateway rate limits this operation to once per second. Leave
+     * margin for transit jitter, and never replace a pending challenge. */
+    if (!m || m->nonce || now >= m->next || now < m->sent ||
+        now - m->sent < SECOND + SECOND / 4)
+        return false;
+    m->next = now;
+    return true;
+}
+
 void fp_site_mesh_gap(fp_site_mesh *m) {
     if (m)
         m->next = m->nonce = 0;

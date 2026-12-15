@@ -252,7 +252,26 @@ static void check_egress(tunnel *d, tunnel *r) {
     d->site_verified_until = 0;
     r->site_verified_until = now + NS;
     check_traffic("node", "site", 0, "preferred");
-    sdwan_send(lab, 0, NULL, pkt, sizeof(pkt));
+    fp_sdwan_peer *target = &mesh.peers[0];
+    copy_string(d->peer, sizeof(d->peer), target->node);
+    int ai = target->app_index;
+    int saved_sdwan = lab->apps[ai].sdwan;
+    lab->apps[ai].sdwan = 1;
+    direct_timeout(lab, d, now);
+    direct_timeout(lab, d, now);
+    REQUIRE(!direct_backoff(lab, ai, now));
+    direct_timeout(lab, d, now);
+    REQUIRE(direct_backoff(lab, ai, now) && !direct_backoff(lab, ai, now + 15 * NS));
+    direct_timeout(lab, d, now);
+    REQUIRE(target->retry_after == now + 30 * NS);
+    direct_timeout(lab, d, now);
+    REQUIRE(target->retry_after == now + 60 * NS);
+    lab->apps[ai].sdwan = saved_sdwan;
+    target->retry_after = target->timeout_streak = 0;
+    uint64_t previous = lab->released;
+    REQUIRE(mesh_buffer(lab, 0, pkt, sizeof(pkt), now));
+    mesh_flush(lab, now);
+    REQUIRE(!mesh.pending_count && lab->released == previous + 1);
     check_traffic("node", "node", 1, "preferred");
     d->site_verified_until = now + NS;
     check_traffic("direct", "node", 1, "standby");
@@ -478,6 +497,11 @@ static void check_empty_catalog(void) {
     fp_random(reply + 34, 32);
     fp_site_mesh_apply(lab->site_mesh, &mesh, lab->node_id, now, reply, sizeof(reply));
     REQUIRE(fp_site_mesh_grant(lab->site_mesh, &mesh, 0, now) == 42);
+    REQUIRE(!fp_site_mesh_expedite(lab->site_mesh, now + NS));
+    REQUIRE(fp_site_mesh_expedite(lab->site_mesh, now + 1250 * MS));
+    REQUIRE(fp_site_mesh_request(lab->site_mesh, &mesh, lab->node_id, now + 1250 * MS, request) == 24);
+    REQUIRE(!fp_site_mesh_expedite(lab->site_mesh, now + 3 * NS));
+    REQUIRE(fp_site_mesh_grant(lab->site_mesh, &mesh, 0, now + 3 * NS) == 42);
     REQUIRE(!fp_site_mesh_ready(lab->site_mesh, &mesh, 0, now));
 }
 

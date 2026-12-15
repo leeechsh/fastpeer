@@ -1038,6 +1038,10 @@ struct fastp2p_client {
     char fw_applied_tun[32];
     int sdwan_capable_cache;
     int sdwan_more;
+    unsigned quick_steps;
+    uint64_t steps, fast_polls, yields, done_skips, deferred, direct_timeouts;
+    uint64_t sync_until, accelerated, login_steps, no_wait;
+    uint64_t buffered, released, discarded, opening_until;
     int tunnel_dirty_tx;
     int overlay_dirty_tx;
     uint64_t tcp_syn_drain_until;
@@ -18605,6 +18609,9 @@ static void control_message(fastp2p_client *c, uint16_t main, uint16_t sub, cons
             if (!c->relay_resume)
                 discard_resume(c);
             c->login_ok = 1;
+            c->login_steps = c->steps;
+            c->opening_until = mono() + 6 * NS;
+            c->sync_until = mono() + 4 * NS;
             /* Overlap the first witness batch with gateway reporting. Reuse
              * the shared probe instead of launching one batch per peer. */
             if (!c->validate_only && c->sdwan && c->sdwan->peer_count &&
@@ -19308,6 +19315,13 @@ static void control_message(fastp2p_client *c, uint16_t main, uint16_t sub, cons
         sdwan_note_peer_online(c, on_node);
         if (valid_node(on_node)) {
             uint64_t now_on = mono();
+            if (c->sdwan)
+                for (unsigned i = 0; i < c->sdwan->peer_count; ++i)
+                    if (!strcmp(c->sdwan->peers[i].node, on_node)) {
+                        c->sync_until = now_on + 4 * NS;
+                        c->sdwan->peers[i].retry_after = 0;
+                        c->sdwan->peers[i].timeout_streak = 0;
+                    }
             for (int i = 0; i < NA; ++i) {
                 app *a = &c->apps[i];
                 if (!a->used || !a->local || a->synced || strcmp(a->peer, on_node))
@@ -19514,6 +19528,15 @@ static void native_proof(fastp2p_client *c, int ti, const uint8_t *nonce, uint64
             if (sent < t->site_verified_until)
                 return;
             node_event(c, t, 0, FP_NR_VERIFIED, NULL);
+            if (!t->relay_wait && !t->node_grant && c->sdwan) {
+                for (unsigned i = 0; i < c->sdwan->peer_count; ++i) {
+                    fp_sdwan_peer *peer = &c->sdwan->peers[i];
+                    if (!strcmp(peer->node, t->peer)) {
+                        peer->timeout_streak = 0;
+                        peer->retry_after = peer->last_timeout = 0;
+                    }
+                }
+            }
             t->site_quick = t->site_low = 0;
             for (int i = 0; i < NA; ++i) {
                 app *a = &c->apps[i];
@@ -24956,6 +24979,27 @@ static void mux_drain_old(fastp2p_client *c, int ti, uint64_t now) {
     node_event(c, t, 0, FP_NR_CONNECTED, "mux_drained");
 }
 
+static void direct_timeout(fastp2p_client *c, const tunnel *t, uint64_t now) {
+    fp_sdwan *s = c->sdwan;
+    if (!s || s->central || !c->site_mesh || t->lan || t->relay_wait || t->node_pair ||
+        t->node_grant || t->node_pending)
+        return;
+    for (unsigned i = 0; i < s->peer_count; ++i) {
+        fp_sdwan_peer *peer = &s->peers[i];
+        if (strcmp(peer->node, t->peer))
+            continue;
+        ++c->direct_timeouts;
+        if (now > peer->last_timeout + 120 * NS)
+            peer->timeout_streak = 0;
+        peer->last_timeout = now;
+        if (peer->timeout_streak < 5)
+            ++peer->timeout_streak;
+        if (peer->timeout_streak >= 3)
+            peer->retry_after = now + (15ull << (peer->timeout_streak - 3)) * NS;
+        break;
+    }
+}
+
 static void tick_tunnel(fastp2p_client *c, int ti, uint64_t now) {
     if (c->tunnels[ti].mux.drain_until) {
         mux_drain_old(c, ti, now);
@@ -25886,6 +25930,7 @@ static void tick_tunnel(fastp2p_client *c, int ti, uint64_t now) {
         if (!t->lan && !t->relay_wait && t->transport == FASTP2P_TRANSPORT_QUIC &&
             t->state == T_QUIC && !strcmp(t->mode, "udppunch") && (!t->quic || !opq_ready(t->quic)))
             note_peer_udp_s17_timeout(c, t, now);
+        direct_timeout(c, t, now);
         char why[160];
         snprintf(why, sizeof(why), "tunnel establishment timed out (peer %s, mode %s, state %d)",
                  t->peer, t->mode, (int)t->state);
@@ -26948,12 +26993,32 @@ static int await_site_start(const fastp2p_client *c, app *a, uint64_t now) {
     for (unsigned i = 0; i < state->peer_count; ++i) {
         if (state->peers[i].app_index != (int)(a - c->apps))
             continue;
-        if (!fp_site_mesh_ready(c->site_mesh, state, (int)i, now))
+        /* Start direct setup in parallel when real traffic is waiting. */
+        if (!fp_site_mesh_ready(c->site_mesh, state, (int)i, now) &&
+            !(state->pending_count && state->peers[i].demand.warm_until > now))
             return 1;
         a->site_start_deadline = now;
         break;
     }
     return 0;
+}
+
+/* Only suppress new local rounds. Never delay an incoming request,
+ * an already established tunnel, or recovery without an alternative. */
+static bool direct_backoff(fastp2p_client *c, int ai, uint64_t now) {
+    fp_sdwan *s = c->sdwan;
+    if (!s || s->central || !c->site_mesh || !c->apps[ai].sdwan || c->force_relay ||
+        c->apps[ai].relay_requested || c->apps[ai].relay_node[0])
+        return false;
+    for (unsigned i = 0; i < s->peer_count; ++i) {
+        fp_sdwan_peer *peer = &s->peers[i];
+        if (peer->app_index != ai || peer->retry_after <= now)
+            continue;
+        if (fp_site_mesh_ready(c->site_mesh, s, (int)i, now) || node_selected(c, (int)i, NULL, now) >= 0)
+            return true;
+        peer->retry_after = 0;
+    }
+    return false;
 }
 
 static void tick_apps(fastp2p_client *c, uint64_t now) {
@@ -27021,6 +27086,9 @@ static void tick_apps(fastp2p_client *c, uint64_t now) {
                 a->tunnel_index = ti;
                 a->link_deadline = mono() + 20 * NS;
                 session_ready(c, ti);
+            } else if (direct_backoff(c, i, now)) {
+                ++c->deferred;
+                next_retry = now + NS;
             } else if (await_site_start(c, a, now)) {
                 next_retry = now + 50 * MS;
             } else if (a->relay_requested ||
@@ -27651,6 +27719,12 @@ static int tunnel_survives_gateway_reconnect(const fastp2p_client *c, int index)
     return 0;
 }
 static void close_gateway(fastp2p_client *c) {
+    if (c->sdwan && c->sdwan->pending_count) {
+        c->discarded += c->sdwan->pending_count;
+        c->sdwan->drop_link += c->sdwan->pending_count;
+        OPENSSL_cleanse(c->sdwan->pending, sizeof(c->sdwan->pending));
+        c->sdwan->pending_count = 0;
+    }
     uint64_t now = mono();
     bool resume = c->running && !c->stopping && c->relay_resume && c->relay_revision &&
                   c->auto_site && c->site && !c->refresh_ticket && !c->enroll_error &&
@@ -28059,6 +28133,8 @@ static void service_gateway(fastp2p_client *c) {
         uint64_t now = mono();
         if (c->login_ok && c->ws_connected && !c->relay_gap_until && fp_sdwan_active(c->sdwan)) {
             uint8_t request[FP_SITE_REQUEST_SIZE];
+            if (now < c->sync_until && fp_site_mesh_expedite(c->site_mesh, now))
+                ++c->accelerated;
             size_t n = fp_site_mesh_request(c->site_mesh, c->sdwan, c->node_id, now, request);
             if (n)
                 ws_frame(c, 5, 2, request, n);
@@ -32199,6 +32275,74 @@ static int site_tun_paused(const fastp2p_client *c, uint64_t now) {
     return node_selected(c, 0, t, now) < 0 && site_preferred(c, 0, t, now);
 }
 
+/* Queue only locally sourced mesh traffic. Preserve FIFO within each
+ * peer, bound both per-peer and total storage, and retry through the
+ * normal send path after fresh route, identity and proof checks. */
+static bool mesh_waiting(fastp2p_client *c, int owner, uint64_t now) {
+    fp_sdwan *s = c->sdwan;
+    if (s->central || s->no_relay || (!c->site_mesh && !c->auto_site) ||
+        owner < 0 || (unsigned)owner >= s->peer_count)
+        return false;
+    int ai = s->peers[owner].app_index;
+    if (ai < 0 || ai >= NA)
+        return false;
+    mesh_choice path = mesh_choose(c, owner, &c->apps[ai], now);
+    return path.kind == FP_ROUTE_NONE ||
+        (path.kind == FP_ROUTE_DIRECT && path.native && path.native->site_verified_until <= now &&
+         c->node_use && fp_site_mesh_grant(c->site_mesh, s, owner, now));
+}
+
+static bool mesh_buffer(fastp2p_client *c, unsigned owner, const uint8_t *packet,
+                        unsigned length, uint64_t now) {
+    fp_sdwan *s = c->sdwan;
+    if (owner >= s->peer_count || !length || length > FP_SDWAN_MTU ||
+        s->pending_count >= sizeof(s->pending) / sizeof(s->pending[0]))
+        return false;
+    bool opening = now < c->opening_until;
+    unsigned same = 0;
+    for (unsigned i = 0; i < s->pending_count; ++i)
+        if (s->pending[i].owner == owner && ++same >= (opening ? 20u : 8u))
+            return false;
+    unsigned k = s->pending_count++;
+    s->pending[k].expires = now + (opening ? 5 * NS : 1500 * MS);
+    s->pending[k].owner = owner;
+    s->pending[k].length = length;
+    memcpy(s->pending[k].data, packet, length);
+    ++c->buffered;
+    return true;
+}
+
+static void mesh_flush(fastp2p_client *c, uint64_t now) {
+    fp_sdwan *s = c->sdwan;
+    unsigned keep = 0;
+    for (unsigned i = 0; i < s->pending_count; ++i) {
+        unsigned owner = s->pending[i].owner, len = s->pending[i].length;
+        uint8_t *packet = s->pending[i].data;
+        uint32_t src, dst;
+        if (now >= s->pending[i].expires || !c->login_ok || s->central || s->no_relay ||
+            owner >= s->peer_count || s->peers[owner].app_index < 0 ||
+            fp_sdwan_ipv4(packet, len, &src, &dst) || fp_sdwan_owner(s, src) != FP_SDWAN_LOCAL ||
+            fp_sdwan_owner(s, dst) != (int)owner) {
+            ++s->drop_link;
+            ++c->discarded;
+        } else if (site_tun_paused(c, now) || mesh_waiting(c, (int)owner, now)) {
+            if (keep != i)
+                s->pending[keep] = s->pending[i];
+            ++keep;
+        } else {
+            uint64_t before = s->tx_packets;
+            sdwan_send(c, (int)owner, NULL, packet, len);
+            if (s->tx_packets != before)
+                ++c->released;
+            else
+                ++c->discarded;
+        }
+    }
+    if (keep < s->pending_count)
+        OPENSSL_cleanse(s->pending + keep, (s->pending_count - keep) * sizeof(s->pending[0]));
+    s->pending_count = keep;
+}
+
 static void tick_sdwan(fastp2p_client *c) {
     fp_sdwan *state = c->sdwan;
     if (!state)
@@ -32245,6 +32389,8 @@ static void tick_sdwan(fastp2p_client *c) {
     }
     sync_sdwan_dns(c, now);
     tick_sdwan_lan_bypass(c, now);
+    if (state->pending_count)
+        mesh_flush(c, now);
     int drained = 0;
     for (int i = 0; i < 128; ++i) {
         if (site_tun_paused(c, now)) {
@@ -32286,6 +32432,20 @@ static void tick_sdwan(fastp2p_client *c) {
         if (owner < 0) {
             ++state->drop_route;
             sdwan_note_drop(c, "no peer owns the destination");
+            continue;
+        }
+        if (c->login_ok && mesh_waiting(c, owner, now)) {
+            node_activity(c, owner, now);
+            app *a = &c->apps[state->peers[owner].app_index];
+            if (a->local && a->tunnel_index < 0 && !a->relay_requested && a->retry > now + 2 * NS &&
+                (!a->last_pkt_wake_at || now >= a->last_pkt_wake_at + 15 * NS)) {
+                a->last_pkt_wake_at = now;
+                a->retry = now;
+            }
+            if (!mesh_buffer(c, (unsigned)owner, packet, (unsigned)length, now)) {
+                ++state->drop_link;
+                ++c->discarded;
+            }
             continue;
         }
         sdwan_send(c, owner, frame, packet, (size_t)length);
@@ -32436,10 +32596,36 @@ int fp_client_start(fastp2p_client *c, int retry_gateway_dns) {
 int fastp2p_client_start(fastp2p_client *c) {
     return fp_client_start(c, 0);
 }
+/* Bound repeated immediate poll returns only during setup and without
+ * payload progress. Nonblocking SDK calls and paced batches never sleep. */
+static bool setup_yield(fastp2p_client *c, bool eligible, uint64_t elapsed) {
+    if (!eligible || elapsed >= 250000) {
+        c->quick_steps = 0;
+        return false;
+    }
+    if (++c->quick_steps < 4)
+        return false;
+    c->quick_steps = 0;
+    if (!c->login_ok || (c->opening_until && mono() < c->opening_until))
+        return true;
+    for (int i = 0; i < NT; ++i) {
+        int state = c->tunnels[i].state;
+        if (state == T_PROBE || state == T_TCP_SAMPLE || state == T_UDP_SAMPLE ||
+            state == T_PUNCH || state == T_TCP_CONNECT || state == T_QUIC ||
+            state == T_HANDSHAKE || state == T_REPLY)
+            return true;
+    }
+    return false;
+}
+
 int fastp2p_client_step(fastp2p_client *c, unsigned wait_ms) {
     if (!c || !c->running || c->in_callback || c->stepping)
         return FASTP2P_ESTATE;
     c->stepping = 1;
+    const uint64_t step_start = mono();
+    const unsigned may_block = wait_ms;
+    const uint64_t packets_before = c->sdwan ? c->sdwan->tx_packets + c->sdwan->rx_packets : 0;
+    ++c->steps;
 #ifdef FASTP2P_GITHUB_UPDATE
     uint64_t upgrade_id;
     const char *failure;
@@ -32729,6 +32915,8 @@ int fastp2p_client_step(fastp2p_client *c, unsigned wait_ms) {
     if (wait_ms > 2) {
         for (int i = 0; i < NT; ++i) {
             const tunnel *t = &c->tunnels[i];
+            if (!t->state)
+                continue;
             if (t->state == T_PUNCH ||
                 (t->state == T_UDP_SAMPLE && t->udp_sample.wave2_pending && !t->udp_sample.wave2_sent) ||
                 (t->state == T_TCP_CONNECT && (t->spray_until || t->spray_deferred || t->array_count)) ||
@@ -32822,6 +33010,13 @@ int fastp2p_client_step(fastp2p_client *c, unsigned wait_ms) {
             }
             if (t->state == T_PROBE) {
                 for (int f = 0; f < OP_FAM_COUNT && count < POLL_EXTRA_CAP; ++f) {
+                    /* probe_round ignores a completed family while the other
+                     * is pending. An EOF here would wake every poll. */
+                    if (t->probes[f].state == PROBE_DONE || t->probes[f].state == PROBE_FREE) {
+                        if (t->probes[f].state == PROBE_DONE)
+                            ++c->done_skips;
+                        continue;
+                    }
                     if (t->probes[f].fd >= 0) {
                         short pev = t->probes[f].state == PROBE_CONNECT
                                         ? (short)(CURL_WAIT_POLLIN | CURL_WAIT_POLLOUT)
@@ -32944,6 +33139,23 @@ int fastp2p_client_step(fastp2p_client *c, unsigned wait_ms) {
         }
 #endif
         service_gateway(c);
+    }
+    uint64_t elapsed = mono() - step_start;
+    if (elapsed < 250000)
+        ++c->fast_polls;
+    if (!wait_ms && !subburst_sleep_ns)
+        ++c->no_wait;
+    if (setup_yield(c, may_block && !subburst_sleep_ns && !c->sdwan_more &&
+                    (!c->sdwan ? !c->login_ok :
+                     packets_before == c->sdwan->tx_packets + c->sdwan->rx_packets) &&
+                    !c->stopping, elapsed)) {
+        ++c->yields;
+#if defined(_WIN32)
+        Sleep(1);
+#else
+        struct timespec ts = {0, 1000000};
+        nanosleep(&ts, NULL);
+#endif
     }
     c->stepping = 0;
     if (c->stopping)
@@ -33299,6 +33511,18 @@ void fp_ui_add_network_status(const fastp2p_client *c, json_object *status) {
         ui_node_provider(c, status, now);
     if (c && (c->node_serve || c->node_use)) {
         json_object *duty = json_object_new_object();
+        op_ju(duty, "steps", c->steps);
+        op_ju(duty, "loginSteps", c->login_steps);
+        op_ju(duty, "noWait", c->no_wait);
+        op_ju(duty, "accelerated", c->accelerated);
+        op_ju(duty, "quick", c->fast_polls);
+        op_ju(duty, "yields", c->yields);
+        op_ju(duty, "doneSkips", c->done_skips);
+        op_ju(duty, "deferred", c->deferred);
+        op_ju(duty, "timeouts", c->direct_timeouts);
+        op_ju(duty, "buffered", c->buffered);
+        op_ju(duty, "released", c->released);
+        op_ju(duty, "discarded", c->discarded);
         op_ju(duty, "wakes", c->node_wakes);
         op_ju(duty, "reclaims", c->node_reclaims);
         op_ju(duty, "requests", c->node_opens);
