@@ -1,7 +1,17 @@
 #include "fp_node.h"
+#include "fp_node_trace.h"
 #include "wire.h"
 #include <assert.h>
 int main(void) {
+    fp_node_trace trace = {0};
+    assert(!fp_node_record_at(&trace, 0));
+    for (unsigned i = 0; i <= FP_NODE_HISTORY; ++i)
+        fp_node_record_event(&trace, (fp_node_record){.at = i, .event = FP_NR_READY});
+    assert(!fp_node_record_at(&trace, 1) && !fp_node_record_at(&trace, trace.total + 1));
+    assert(fp_node_record_at(&trace, 2)->at == 1);
+    assert(fp_node_record_at(&trace, trace.total)->at == FP_NODE_HISTORY);
+    assert(fp_node_generation(0) == 0 && fp_node_generation(1) == 0x7c9fa136u);
+    assert(fp_node_generation(1) != fp_node_generation(2));
     fp_node_table t = {0};
     uint8_t g[56] = {0};
     op_put64(g, 7);
@@ -14,7 +24,12 @@ int main(void) {
     assert(fp_node_allow(&t, g, 56, 1));
     assert(!fp_node_join(&t, 7, 8, 9, g + 40, 2));
     assert(!fp_node_join(&t, 7, 8, 10, g + 24, 2));
+    assert(fp_node_pending(&t, 7, 8, 2));
+    assert(!fp_node_pending(&t, 7, 10, 2));
+    assert(!fp_node_pending(&t, 7, 8, 20000000001ULL));
     assert(fp_node_join(&t, 7, 8, 9, g + 24, 2));
+    assert(!fp_node_pending(&t, 7, 8, 2));
+    assert(fp_node_pending(&t, 7, 9, 2));
     assert(fp_node_allow(&t, g, 56, 3));
     assert(!fp_node_join(&t, 7, 8, 9, g + 24, 4));
     assert(fp_node_join(&t, 7, 9, 8, g + 40, 4));

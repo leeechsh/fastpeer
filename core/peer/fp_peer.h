@@ -23,6 +23,14 @@ typedef struct {
     uint64_t authorized_until;
 } fp_peer;
 
+/* A host grant binds both identities to their virtual IPv4 addresses. It
+ * does not convey link readiness, a transport handle or any key material. */
+typedef struct {
+    uint64_t local, remote, session;
+    uint32_t source, destination;
+} fp_peer_grant;
+bool fp_peer_matches(const fp_peer_grant *grant, uint64_t local, uint64_t remote,
+                     uint32_t source, uint32_t destination);
 void fp_peer_init(fp_peer *peer, uint64_t scope, uint64_t authorized_until);
 void fp_peer_revoke(fp_peer *peer);
 

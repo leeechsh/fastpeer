@@ -45,6 +45,8 @@ void fp_path_forget(fp_path *paths, fp_path_ref ref);
 
 /* Recommendation only. Read once after processing a batch of events.
  * FP_PATH_NONE means no authorized path has fresh end-to-end evidence. */
+/* Adapters must supply only authorized and currently verified candidates. */
+fp_path_kind fp_path_prefer(bool direct, bool relay, bool site);
 fp_path_ref fp_path_select(const fp_path *paths, uint64_t now_ns);
 
 #endif

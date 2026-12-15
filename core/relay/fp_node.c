@@ -59,3 +59,17 @@ bool fp_node_live(const fp_node_table *table, uint64_t session, uint64_t now) {
             return true;
     return false;
 }
+
+bool fp_node_pending(const fp_node_table *table, uint64_t session, uint64_t from, uint64_t now) {
+    if (!session || !from)
+        return false;
+    for (unsigned i = 0; i < FP_NODE_CAPACITY; ++i) {
+        const fp_node_permit *p = &table->permits[i];
+        if (p->session != session || now >= p->expires)
+            continue;
+        for (unsigned j = 0; j < 2; ++j)
+            if (p->endpoints[j] == from && !p->joined[j])
+                return true;
+    }
+    return false;
+}

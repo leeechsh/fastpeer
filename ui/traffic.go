@@ -26,14 +26,42 @@ func linkText(p control.Peer) string {
 	if t == nil || t.Preferred == "" {
 		return tunnelText(p)
 	}
-	if t.Preferred == "direct" && p.Link == "direct" {
-		return tunnelText(p)
-	}
 	label := pathLabel(t.Preferred)
-	if t.Preferred == "none" && p.Link == "pending" {
-		label = "建链中"
+	switch t.Preferred {
+	case "none":
+		if hint := siteHint(t.SiteState); hint != "" {
+			label = hint
+		} else if p.Link == "pending" {
+			label = "建链中"
+		}
+	case "site":
+		if t.SiteState == "preferred" {
+			label = "私有站点中继"
+		}
 	}
-	return strings.TrimSpace(p.Name+"  "+p.IP) + "  ·  " + label
+	text := strings.TrimSpace(p.Name+"  "+p.IP) + "  ·  " + label
+	if t.Preferred == "direct" && p.Link == "direct" {
+		text = tunnelText(p)
+	}
+	// A direct tunnel may be present while traffic still uses the relay.
+	// Never attach the native tunnel RTT to a relay path.
+	if t.Preferred == "direct" || t.Preferred == "node" {
+		if t.NodeState == "standby" && t.Preferred == "direct" {
+			text += " · 节点中继待命"
+		}
+		if t.SiteState == "standby" {
+			text += " · 站点待命"
+		}
+	}
+	if (t.Preferred == "site" || t.Preferred == "node") && t.SiteState != "" {
+		switch p.Link {
+		case "pending":
+			text += " · 直连尝试中"
+		case "direct":
+			text += " · 直连验证中"
+		}
+	}
+	return text
 }
 
 func byteText(n uint64) string {
@@ -67,11 +95,29 @@ func providerText(p *control.NodeProvider) string {
 	return fmt.Sprintf("本机节点中继 · 等待配对 %d · 已配对 %d\n累计转发 %d 个业务包（%s） · 验证包 %d", p.Waiting, p.Paired, p.Packets, byteText(p.Bytes), p.Probes)
 }
 
+func siteHint(state string) string {
+	return map[string]string{
+		"policy":   "策略已停用中继",
+		"disabled": "未启用中继", "enrolling": "中继身份登记中", "denied": "中继准入失败",
+		"connecting": "连接私有站点中", "waiting": "等待对端中继授权", "verifying": "站点中继验证中",
+	}[state]
+}
+
 func trafficDetails(t *control.Traffic) string {
 	if t == nil {
 		return ""
 	}
 	var rows []string
+	switch t.SiteState {
+	case "preferred":
+		rows = append(rows, "私有站点 · 当前首选")
+	case "standby":
+		rows = append(rows, "私有站点 · 已验证待命")
+	default:
+		if hint := siteHint(t.SiteState); hint != "" {
+			rows = append(rows, hint)
+		}
+	}
 	if label := map[string]string{
 		"waiting": "等待节点隧道", "invalid": "不可用", "connecting": "建链中", "pairing": "等待配对",
 		"verifying": "等待双向验证", "preferred": "当前首选", "standby": "已验证待命",

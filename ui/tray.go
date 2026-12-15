@@ -3,6 +3,7 @@
 package main
 
 import (
+	"fmt"
 	"github.com/leeechsh/fastpeer/ui/internal/control"
 	"github.com/leeechsh/fastpeer/ui/internal/service"
 	"github.com/nsgo-dev/nsgo"
@@ -70,10 +71,16 @@ func trayApp(cx *core.Scope) {
 		if text := message(m); text != "" {
 			rows = append(rows, desktop.MenuItem{Label: text, Disabled: true})
 		}
+		if v := s.NodeProvider; v != nil {
+			rows = append(rows, desktop.MenuItem{Label: fmt.Sprintf("本机提供中继 · 已配对 %d · 已转发 %s", v.Paired, byteText(v.Bytes)), Disabled: true})
+		}
 		var peers []desktop.MenuItem
 		for _, p := range s.Peers {
 			item := desktop.MenuItem{Label: linkText(p), Disabled: true}
-			if s.CanPing && p.Link == "direct" {
+			if t := p.Traffic; t != nil && (t.Preferred == "site" || t.Preferred == "node" || t.Preferred == "relay") {
+				item.Disabled = false
+				item.OnSelect = settings
+			} else if s.CanPing && p.Link == "direct" {
 				item.Disabled = busy || p.Testing
 				item.OnSelect = func() { m.ping(p.Name) }
 			}

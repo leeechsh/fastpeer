@@ -55,7 +55,7 @@ set_target_properties(fastp2p_platform PROPERTIES C_VISIBILITY_PRESET hidden)
 if(WIN32)
   target_compile_definitions(fastp2p_platform PUBLIC _WIN32_WINNT=0x0A00)
   target_sources(fastp2p_platform PRIVATE src/underlay_windows.c)
-  target_link_libraries(fastp2p_platform PUBLIC ws2_32 iphlpapi mswsock)
+  target_link_libraries(fastp2p_platform PUBLIC ws2_32 iphlpapi mswsock crypt32)
 else()
   if(ANDROID)
     target_include_directories(fastp2p_platform PRIVATE include)
@@ -85,8 +85,8 @@ if(FASTP2P_BUILD_BENCHMARKS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_
 endif()
 set(FASTP2P_CORE_SOURCES
   core/path/fp_path.c core/peer/fp_peer.c core/peer/fp_route_stats.c
-  core/relay/fp_site.c core/relay/fp_site_auth.c
-  core/relay/fp_site_connection.c core/relay/fp_site_mesh.c core/relay/fp_node.c
+  core/relay/fp_site.c core/relay/fp_site_auth.c core/relay/fp_enroll.c
+  core/relay/fp_site_connection.c core/relay/fp_site_mesh.c core/relay/fp_node.c core/relay/fp_node_trace.c
   src/client.c src/tcp_nat.c src/stun.c src/tcp_level.c src/wire.c
   src/config.c src/socks.c src/secure.c src/update.c src/sdwan.c src/firewall.c)
 if(WIN32)

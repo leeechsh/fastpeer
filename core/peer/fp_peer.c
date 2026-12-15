@@ -1,5 +1,13 @@
 #include "fp_peer.h"
 
+bool fp_peer_matches(const fp_peer_grant *grant, uint64_t local, uint64_t remote,
+                     uint32_t source, uint32_t destination) {
+    return grant && grant->session && local && remote && local != remote &&
+           source && destination && source != destination &&
+           grant->local == local && grant->remote == remote &&
+           grant->source == source && grant->destination == destination;
+}
+
 void fp_peer_init(fp_peer *peer, uint64_t scope, uint64_t authorized_until) {
     *peer = (fp_peer){.authorized_until = authorized_until};
     fp_path_init(&peer->paths, scope);

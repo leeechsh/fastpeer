@@ -20,6 +20,7 @@ type TrafficBytes struct{ Tx, Rx uint64 }
 // Traffic is optional for older daemons and non-mesh peers. Link still
 // describes the native tunnel used by the manual latency probe.
 type Traffic struct {
+	SiteState                           string `json:"siteState,omitempty"`
 	NodeState                           string `json:"nodeState,omitempty"`
 	Preferred, LastTx, Previous, Reason string
 	Switches, IdleMs                    uint64

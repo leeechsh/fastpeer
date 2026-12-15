@@ -63,3 +63,24 @@ func TestNodeStandbyAndForwarding(t *testing.T) {
 		t.Fatal("invented traffic")
 	}
 }
+
+func TestTrayRelayPhases(t *testing.T) {
+	for _, tc := range []struct{ route, link, site, node, want string }{
+		{"none", "none", "enrolling", "", "中继身份登记中"},
+		{"none", "none", "denied", "", "中继准入失败"},
+		{"none", "pending", "waiting", "", "等待对端中继授权"},
+		{"none", "none", "verifying", "", "站点中继验证中"},
+		{"site", "pending", "preferred", "", "私有站点中继 · 直连尝试中"},
+		{"site", "direct", "preferred", "pairing", "私有站点中继 · 直连验证中"},
+		{"node", "none", "standby", "preferred", "节点中继 · 站点待命"},
+		{"direct", "direct", "standby", "standby", "直连 · 3.00 ms · 节点中继待命 · 站点待命"},
+	} {
+		p := control.Peer{Name: "peer", Link: tc.link, RTTUs: 3000, Traffic: &control.Traffic{Preferred: tc.route, SiteState: tc.site, NodeState: tc.node}}
+		if got := linkText(p); got != "peer  ·  "+tc.want {
+			t.Errorf("got %q want %q", got, tc.want)
+		}
+		if strings.Contains(trafficDetails(p.Traffic), "最近发送") {
+			t.Error("invented traffic")
+		}
+	}
+}

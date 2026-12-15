@@ -1,4 +1,4 @@
-# FastPeer 0.2.9
+# FastPeer 0.3.0
 
 界面是独立的 Go 模块，使用 NSGo v0.6.0。Windows 与 macOS 使用系统托盘，Linux 使用终端界面。网络由 C 服务负责，安装包附带配套的 FastP2P C 核心。界面版本由 `ui/VERSION` 定义。设置显示已安装后台的版本，界面单独升级不会改变 Token、节点身份或后台的发布标签。
 
@@ -22,6 +22,15 @@
 首次手动打开托盘、后台服务又未安装时，界面会打开设置窗口。安装后由有操作权限的用户在设置窗口填写服务器和 Token 再连接。
 
 `setup-service` 也可以直接在终端运行。它与 `--install <Token>` 不同：不连接网关，不校验 Token，只注册服务并创建空配置。服务启动后等待界面写入配置。
+
+## 查看中继状态
+
+网关管理员可为 Mesh 设备分配中继权限。获准后，客户端可先用私有站点访问对端，同时尝试直连。节点中继可用后，客户端优先使用节点。直连通过验证后，业务回到直连。路径变化时可能有短暂停顿。
+
+- 「节点中继待命」或「站点待命」表示备用路径已通过验证。查看当前路径和实际发送计数可判断流量是否已切换。
+- 「暂无路径」时，先核对两端组网 IP、网关授权和对端在线状态。登录成功后仍需建立通信路径。
+- 设备身份首次登记需要管理员允许。请保留本机生成的 `.relay-id` 文件，勿复制给其他设备。更换设备或丢失身份文件时请联系管理员重新核验。
+- 升级不会自动让本机为其他设备转发流量。提供中继服务需要本机显式启用并获得网关授权。
 
 ## 节点延迟
 
@@ -94,7 +103,7 @@ Windows 在管理员 PowerShell 中运行 `& ([scriptblock]::Create((irm 'https:
 python3 scripts/package.py --target macos-arm64 --ui fastpeer --core fastp2p --out dist
 ```
 
-目标为 `macos-arm64`、`macos-x86_64`、`windows-x86_64`、`linux-x86_64`、`linux-aarch64`，输出 `dist/fastpeer-0.2.9-<目标>.zip`（Linux 为 `.tar.gz`），内含界面、核心、README 和依赖许可证。macOS 包做本地签名，未公证。GitHub Actions 用同一个脚本打包。
+目标为 `macos-arm64`、`macos-x86_64`、`windows-x86_64`、`linux-x86_64`、`linux-aarch64`，输出 `dist/fastpeer-0.3.0-<目标>.zip`（Linux 为 `.tar.gz`），内含界面、核心、README 和依赖许可证。macOS 包做本地签名，未公证。GitHub Actions 用同一个脚本打包。
 
 ## 使用
 

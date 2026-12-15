@@ -165,6 +165,13 @@ class GitHub:
                 '%s %s -> %s: %s' % (method, path, error.reason, detail),
                 error.headers, None) from None
 
+def release_notes(tag):
+    if tag != 'fastpeer-v' + UI_VERSION:
+        return ''
+    path = Path(__file__).resolve().parents[1] / 'ui' / 'releases' / (UI_VERSION + '.md')
+    return path.read_text(encoding='utf-8').strip() if path.is_file() else ''
+
+
 def publish(kind, files, repository, sha, ref, ref_type, run_id, token, explicit_tag=None):
     if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repository) or not re.fullmatch(r'[0-9a-f]{40}',sha) or not run_id.isdigit():
         raise RuntimeError('Invalid release provenance')
@@ -193,6 +200,8 @@ def publish(kind, files, repository, sha, ref, ref_type, run_id, token, explicit
              '`fastp2p-macos-*`、`fastp2p-linux-static-*` 和 `fastp2p-windows-x86_64.exe` 是包里的后台程序，'
              '供网关推送自动更新，手动安装请用安装脚本。')
 
+    if stable and (changes := release_notes(tag)):
+        notes = changes + '\n\n' + notes
     body = notes + '\n\n构建提交：`' + sha + '`\n\n[GitHub 构建与测试](https://github.com/' + repository + '/actions/runs/' + run_id + ')\n\n下载后使用 `SHA256SUMS.txt` 校验。专用客户端包含网关地址和公开 CA；账号、接入 Token 和私钥不在发行包中。'
     if stable:
         download = 'https://github.com/' + repository + '/releases/download/' + tag

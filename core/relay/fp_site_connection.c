@@ -3,6 +3,9 @@
 #include "wire.h"
 #include "fp_site_auth.h"
 #include <stdlib.h>
+#ifdef __linux__
+#include <unistd.h>
+#endif
 #include <string.h>
 
 #define SECOND UINT64_C(1000000000)
@@ -63,9 +66,14 @@ static bool valid_url(const char *url) {
            (!strcmp(path, "/v1/relay") || !strcmp(path, "/fastpeer/"));
 }
 
-fp_site_connection *fp_site_create(CURLM *multi, const fp_site_config *cfg) {
-    if (!multi || !cfg || !valid_url(cfg->url) || !cfg->ca || !*cfg->ca ||
-        !cfg->cert || !*cfg->cert || !cfg->key || !*cfg->key)
+static fp_site_connection *create_site(CURLM *multi, const fp_site_config *cfg, EVP_PKEY *key,
+                                       const uint8_t *ticket, size_t size) {
+    if (!multi || !cfg || !valid_url(cfg->url))
+        return NULL;
+    if (key) {
+        if (strcmp(strchr(cfg->url + 6, '/'), "/fastpeer/"))
+            return NULL;
+    } else if (!cfg->ca || !*cfg->ca || !cfg->cert || !*cfg->cert || !cfg->key || !*cfg->key)
         return NULL;
 #ifdef _WIN32
     const curl_version_info_data *v = curl_version_info(CURLVERSION_NOW);
@@ -79,21 +87,50 @@ fp_site_connection *fp_site_create(CURLM *multi, const fp_site_config *cfg) {
     s->multi = multi;
     s->socket = CURL_SOCKET_BAD;
     s->url = copy_text(cfg->url);
-    s->ca = copy_text(cfg->ca);
-    s->cert = copy_text(cfg->cert);
-    s->key = copy_text(cfg->key);
-    if (!s->url || !s->ca || !s->cert || !s->key) {
+    if (cfg->ca && *cfg->ca)
+        s->ca = copy_text(cfg->ca);
+    if (!key) {
+        s->cert = copy_text(cfg->cert);
+        s->key = copy_text(cfg->key);
+    }
+    if (!s->url || (cfg->ca && *cfg->ca && !s->ca) || (!key && (!s->cert || !s->key))) {
         fp_site_destroy(s);
         return NULL;
     }
     if (!strcmp(strchr(s->url + 6, '/'), "/fastpeer/")) {
-        s->identity = fp_site_identity_load(s->cert, s->key);
+        s->identity = key ? fp_site_ticket(key, ticket, size) : fp_site_identity_load(s->cert, s->key);
         if (!s->identity) {
             fp_site_destroy(s);
             return NULL;
         }
     }
     return s;
+}
+
+fp_site_connection *fp_site_create(CURLM *multi, const fp_site_config *cfg) {
+    return create_site(multi, cfg, NULL, NULL, 0);
+}
+
+fp_site_connection *fp_site_create_auto(CURLM *multi, const fp_site_config *cfg, EVP_PKEY *key,
+                                        const uint8_t *ticket, size_t size) {
+    return key ? create_site(multi, cfg, key, ticket, size) : NULL;
+}
+
+bool fp_site_renew(fp_site_connection *s, EVP_PKEY *key, const uint8_t *ticket, size_t size) {
+    if (!s || s->cert || s->count >= QUEUE)
+        return false;
+    fp_site_identity *id = fp_site_ticket(key, ticket, size);
+    if (!id)
+        return false;
+    fp_site_identity_free(s->identity);
+    s->identity = id;
+    if (s->state == FP_SITE_READY) {
+        /* Keep even partially sent frames in order. Destination zero is reserved. */
+        outbound *f = &s->queue[(s->first + s->count++) % QUEUE];
+        *f = (outbound){.len = 8 + size};
+        memcpy(f->bytes + 8, ticket, size);
+    }
+    return true;
 }
 
 fp_site_state fp_site_status(const fp_site_connection *s) {
@@ -141,6 +178,11 @@ static void release(fp_site_connection *s) {
         invalidate(&s->peers[i]);
 }
 
+void fp_site_suspend(fp_site_connection *s) {
+    if (s)
+        release(s);
+}
+
 void fp_site_destroy(fp_site_connection *s) {
     if (!s)
         return;
@@ -179,7 +221,21 @@ static bool dial(fp_site_connection *s, uint64_t now) {
     OPTION(SSL_VERIFYPEER, 1L);
     OPTION(SSL_VERIFYHOST, 2L);
     OPTION(SSLVERSION, (long)CURL_SSLVERSION_TLSv1_3);
-    OPTION(CAINFO, s->ca);
+    if (s->ca) {
+        OPTION(CAINFO, s->ca);
+    } else {
+#if defined(__linux__)
+        const char *paths[] = {"/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt",
+                               "/etc/ssl/cert.pem", "/etc/ssl/certs/ca-bundle.crt", NULL};
+        for (int i = 0; paths[i]; ++i)
+            if (!access(paths[i], R_OK)) {
+                OPTION(CAINFO, paths[i]);
+                break;
+            }
+#elif defined(_WIN32) || defined(__APPLE__)
+        OPTION(SSL_OPTIONS, (long)CURLSSLOPT_NATIVE_CA);
+#endif
+    }
     if (!s->identity && !fp_site_client_cert(s, s->ws))
         return false;
 #undef OPTION
@@ -440,8 +496,8 @@ static bool write_frames(fp_site_connection *s, uint64_t now) {
     bool blocked = false;
     for (int i = 0; i < BURST && s->count; ++i) {
         outbound *f = &s->queue[s->first];
-        if (!authorized(f->owner, now) ||
-            (f->kind == FP_SITE_DATA && !f->offset && !selected(f->owner, now))) {
+        if (f->kind && (!authorized(f->owner, now) ||
+            (f->kind == FP_SITE_DATA && !f->offset && !selected(f->owner, now)))) {
             /* A partially written frame cannot be removed from a WS stream. */
             if (f->offset)
                 return false;

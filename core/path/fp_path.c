@@ -55,14 +55,19 @@ void fp_path_forget(fp_path *paths, fp_path_ref ref) {
     /* Keep latest as a watermark so late events cannot revive a retired path. */
 }
 
+fp_path_kind fp_path_prefer(bool direct, bool relay, bool site) {
+    return direct ? FP_PATH_DIRECT : relay ? FP_PATH_PEER_RELAY :
+           site ? FP_PATH_SITE : FP_PATH_NONE;
+}
+
+static bool verified(const fp_path *paths, fp_path_kind kind, uint64_t now) {
+    const fp_path_slot *slot = &paths->slots[kind];
+    return slot->verified && now < slot->valid_until;
+}
+
 fp_path_ref fp_path_select(const fp_path *paths, uint64_t now_ns) {
-    /* Site preconnection is a scheduling decision. Never wait for a preferred
-     * route when a lower-priority one is already verified. */
-    static const fp_path_kind priority[] = {FP_PATH_DIRECT, FP_PATH_PEER_RELAY, FP_PATH_SITE};
-    for (size_t i = 0; i < sizeof(priority) / sizeof(priority[0]); ++i) {
-        const fp_path_slot *slot = &paths->slots[priority[i]];
-        if (slot->verified && now_ns < slot->valid_until)
-            return (fp_path_ref){paths->scope, slot->verified, priority[i]};
-    }
-    return (fp_path_ref){0};
+    fp_path_kind k = fp_path_prefer(verified(paths, FP_PATH_DIRECT, now_ns),
+                                   verified(paths, FP_PATH_PEER_RELAY, now_ns),
+                                   verified(paths, FP_PATH_SITE, now_ns));
+    return k ? (fp_path_ref){paths->scope, paths->slots[k].verified, k} : (fp_path_ref){0};
 }

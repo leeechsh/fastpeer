@@ -8,6 +8,7 @@ struct fp_site_identity {
     EVP_PKEY *key;
     uint8_t der[4096], fingerprint[32];
     size_t size;
+    bool automatic;
 };
 
 /* A background client may never prompt on stdin. */
@@ -52,11 +53,38 @@ fp_site_identity *fp_site_identity_load(const char *cert, const char *key) {
     return id;
 }
 
+fp_site_identity *fp_site_ticket(EVP_PKEY *key, const uint8_t *ticket, size_t size) {
+    if (!key || !ticket || size < 143 || size > FP_TICKET_MAX)
+        return NULL;
+    fp_site_identity *id = calloc(1, sizeof(*id));
+    if (!id || !EVP_PKEY_up_ref(key)) {
+        free(id);
+        return NULL;
+    }
+    id->key = key;
+    id->automatic = true;
+    id->size = size;
+    memcpy(id->der, ticket, size);
+    return id;
+}
+
 size_t fp_site_proof(const fp_site_identity *id, const char *endpoint,
                      const uint8_t *challenge, size_t size, uint8_t out[FP_AUTH_MAX]) {
     static const char context[] = "FastPeer site proof v1"; /* Include the trailing NUL. */
     if (!id || !endpoint || !challenge || !out || size != 36 || memcmp(challenge, "FPC1", 4))
         return 0;
+    if (id->automatic) {
+        static const char domain[] = "FastPeer site proof v2";
+        uint8_t msg[sizeof(domain) + 36 + FP_TICKET_MAX];
+        memcpy(msg, domain, sizeof(domain));
+        memcpy(msg + sizeof(domain), challenge, size);
+        memcpy(msg + sizeof(domain) + size, id->der, id->size);
+        memcpy(out, "FPS2", 4);
+        memcpy(out + 4, id->der, id->size);
+        if (!fp_enroll_sign(id->key, msg, sizeof(domain) + size + id->size, out + 4 + id->size))
+            return 0;
+        return 4 + id->size + 64;
+    }
     EVP_MD_CTX *ctx = EVP_MD_CTX_new();
     size_t sig = 72;
     int ok = ctx && EVP_DigestSignInit(ctx, NULL, EVP_sha256(), NULL, id->key) == 1 &&

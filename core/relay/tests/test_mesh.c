@@ -16,6 +16,7 @@ static void cleanup_lab(void) {
     lab->running = 0;
     fp_site_mesh_free(lab->site_mesh);
     fp_site_destroy(lab->site);
+    EVP_PKEY_free(lab->enroll_key);
     if (lab->ws) {
         curl_multi_remove_handle(lab->multi, lab->ws);
         curl_easy_cleanup(lab->ws);
@@ -216,6 +217,7 @@ static void check_traffic(const char *preferred, const char *last, uint64_t swit
     json_object *info = json_object_object_get(p, "traffic");
     REQUIRE(info && !strcmp(op_string(info, "preferred"), preferred));
     REQUIRE(!strcmp(op_string(info, "nodeState"), node));
+    REQUIRE(!strcmp(op_string(info, "siteState"), !strcmp(preferred, "site") ? "preferred" : "standby"));
     REQUIRE(!strcmp(op_string(info, "lastTx"), last));
     REQUIRE(op_integer(info, "switches") == switches);
     if (switches == 5) {
@@ -298,8 +300,20 @@ static void check_egress(tunnel *d, tunnel *r) {
 static void check_parallel_paths(tunnel *direct, tunnel *node, uint64_t expiry) {
     uint64_t now = expiry - 1;
     uint64_t grant = fp_site_mesh_grant(lab->site_mesh, &mesh, 0, now);
-    REQUIRE(grant && lab->login_ok && !lab->node_use);
+    REQUIRE(grant && lab->login_ok);
+    bool use = lab->node_use, serve = lab->node_serve;
     lab->node_use = true;
+    /* The local automatic enrollment fixture has no real provider. This
+     * section installs a synthetic third participant alongside that site. */
+    uint64_t provider = lab->relay_provider;
+    lab->relay_provider = lab->node_id;
+    lab->node_serve = true;
+    REQUIRE(!ui_node_state(lab, 0, FP_ROUTE_SITE, now));
+    REQUIRE(fp_site_mesh_ready(lab->site_mesh, &mesh, 0, now));
+    lab->node_serve = false;
+    lab->relay_provider = op_node_id(mesh.peers[0].node);
+    REQUIRE(!ui_node_state(lab, 0, FP_ROUTE_SITE, now));
+    lab->relay_provider = op_node_id("client-r");
     node->node_grant = grant;
     node->node_until = expiry + NS;
     copy_string(node->relay_peer, sizeof(node->relay_peer), mesh.peers[0].node);
@@ -309,6 +323,12 @@ static void check_parallel_paths(tunnel *direct, tunnel *node, uint64_t expiry) 
     REQUIRE(node_selected(lab, 0, direct, now) == -1); /* D still wins */
     REQUIRE(node_selected(lab, 0, direct, expiry) == 1);
     REQUIRE(node_selected(lab, 0, NULL, expiry) == 1);
+    lab->login_ok = 0;
+    lab->relay_gap_until = expiry + 10 * MS;
+    REQUIRE(node_selected(lab, 0, NULL, expiry) == 1);
+    REQUIRE(node_selected(lab, 0, NULL, lab->relay_gap_until) == -1);
+    lab->relay_gap_until = 0;
+    lab->login_ok = 1;
     REQUIRE(node_selected(lab, 0, direct, node->site_verified_until) == -1);
     REQUIRE(site_preferred(lab, 0, direct, node->site_verified_until));
     check_provider();
@@ -321,7 +341,9 @@ static void check_parallel_paths(tunnel *direct, tunnel *node, uint64_t expiry) 
     node->node_grant = node->node_until = node->site_verified_until = 0;
     node->relay_peer[0] = 0;
     node->relay_wait = node->relay_ready = 0;
-    lab->node_use = false;
+    lab->node_use = use;
+    lab->node_serve = serve;
+    lab->relay_provider = provider;
 }
 
 static void check_selection(int via_node) {
@@ -380,6 +402,7 @@ static void check_selection(int via_node) {
     uint64_t next = retry + SITE_NATIVE_PROBE + SITE_REPLY_WINDOW;
     native_proof(lab, 0, second, next, false, true);
     REQUIRE(!t->site_datagram && t->site_verified_until == retry + SITE_NATIVE_LEASE);
+    t->site_cursor = 0; /* exercise slot reuse */
     check_native_paths(lab, next);
     REQUIRE(t->site_checks[0].sent == next);
     uint8_t fresh[32];
@@ -395,6 +418,30 @@ static void check_selection(int via_node) {
     native_proof(lab, 0, second, sent + MS, true, false);
     REQUIRE(t->site_verified_until == sent + SITE_NATIVE_LEASE);
     REQUIRE(!t->site_checks[0].sent);
+    native_traffic(t, sent + MS);
+    t->site_test_next = sent + NS;
+    for (int j = 0; j < 3; ++j) {
+        sent += 100 * MS;
+        t->site_checks[0].sent = sent;
+        native_proof(lab, 0, second, sent + 20 * MS, true, false);
+    }
+    REQUIRE(t->site_verified_until == sent + SITE_BUSY_LEASE);
+    REQUIRE(t->site_test_next == sent + 20 * MS + SITE_BUSY_PROBE);
+    t->site_checks[0].sent = sent - MS;
+    native_proof(lab, 0, second, sent + 130 * MS, true, false);
+    REQUIRE(t->site_verified_until == sent + SITE_BUSY_LEASE);
+    sent += 60 * MS;
+    t->site_checks[0].sent = sent;
+    native_proof(lab, 0, second, sent + 90 * MS, true, false);
+    REQUIRE(t->site_verified_until == sent + SITE_WAN_LEASE);
+    t->site_checks[0].sent = sent + MS;
+    native_proof(lab, 0, second, sent + SITE_WAN_LEASE, true, false);
+    REQUIRE(t->site_verified_until == sent + SITE_WAN_LEASE);
+    sent += SITE_WAN_LEASE;
+    t->site_checks[0].sent = sent;
+    native_proof(lab, 0, second, sent + 150 * MS, true, false);
+    REQUIRE(t->site_verified_until == sent + SITE_NATIVE_LEASE && !t->site_quick);
+    REQUIRE(!native_busy(t, t->site_active_until));
     a->synced = synced;
     a->tunnel_index = -1;
     for (int i = 0; i < 2; ++i) {
@@ -405,8 +452,38 @@ static void check_selection(int via_node) {
     }
 }
 
+static void check_direct_policy(void) {
+    app *a = &lab->apps[mesh.peers[0].app_index];
+    tunnel *t = &lab->tunnels[0];
+    t->fd = t->relay_link = -1;
+    t->state = T_ACTIVE;
+    t->keyed = t->key_acked = 1;
+    t->transport = FASTP2P_TRANSPORT_TCP;
+    t->site_verified_until = mono() + NS;
+    a->synced = 1;
+    a->tunnel_index = 0;
+    uint8_t p[26] = {0};
+    uint64_t rev = lab->relay_revision + 1;
+    op_put64(p, rev);
+    op_put64(p + 17, lab->node_id);
+    p[25] = POLICY_SITE | POLICY_NODE | POLICY_SERVE;
+    control_message(lab, 5, 11, p, sizeof(p));
+    REQUIRE(!site_allowed(lab) && !lab->node_use && !lab->node_serve);
+    REQUIRE(tunnel_ready(t) && mesh_choose(lab, 0, a, mono()).kind == FP_ROUTE_DIRECT);
+    p[8] = POLICY_SITE;
+    control_message(lab, 5, 11, p, sizeof(p));
+    REQUIRE(!site_allowed(lab)); /* stale */
+    op_put64(p, rev + 1);
+    control_message(lab, 5, 11, p, sizeof(p) - 1);
+    REQUIRE(!site_allowed(lab)); /* truncated */
+    t->relay_wait = t->relay_ready = 1;
+    REQUIRE(mesh_choose(lab, 0, a, mono()).kind == FP_ROUTE_NONE);
+    memset(t, 0, sizeof(*t));
+    a->tunnel_index = -1;
+}
+
 static void check_revocation(const char *url) {
-    uint8_t req[FP_SITE_REQUEST_SIZE], reply[10 + 512];
+    uint8_t req[FP_SITE_REQUEST_SIZE], reply[10 + 512 + 56];
     size_t n = strlen(url);
     uint64_t now = mono(), later = now + 15 * NS;
     REQUIRE(n <= 512 && !fp_site_mesh_ready(lab->site_mesh, &mesh, 0, now + 41 * NS));
@@ -414,6 +491,20 @@ static void check_revocation(const char *url) {
     memcpy(reply, req, 8);
     op_put16(reply + 8, (uint16_t)n);
     memcpy(reply + 10, url, n);
+    uint8_t *g = reply + 10 + n;
+    memset(g, 0, 56);
+    op_put64(g, op_node_id(mesh.peers[0].node));
+    uint32_t local = htonl(mesh.address), remote = htonl(mesh.address ^ 3u);
+    memcpy(g + 8, &local, 4);
+    memcpy(g + 12, &remote, 4);
+    uint64_t lease = fp_site_mesh_grant(lab->site_mesh, &mesh, 0, now);
+    REQUIRE(lease);
+    fp_site_mesh_partial(lab->site_mesh, &mesh, lab->node_id, later, reply, 66 + n);
+    REQUIRE(fp_site_mesh_grant(lab->site_mesh, &mesh, 0, later) == lease);
+    REQUIRE(!fp_site_mesh_grant(lab->site_mesh, &mesh, 0, now + 41 * NS));
+    fp_site_mesh_gap(lab->site_mesh);
+    REQUIRE(fp_site_mesh_request(lab->site_mesh, &mesh, lab->node_id, later, req) == 24);
+    memcpy(reply, req, 8);
     reply[0] ^= 1;
     fp_site_mesh_apply(lab->site_mesh, &mesh, lab->node_id, later, reply, 10 + n);
     REQUIRE(fp_site_mesh_ready(lab->site_mesh, &mesh, 0, now));
@@ -438,6 +529,7 @@ static void check_revocation(const char *url) {
 static void step(void) {
     service_gateway(lab);
     tick_sdwan(lab);
+    report_sdwan(lab, mono());
     struct curl_waitfd fds[2];
     int events;
     unsigned n=fp_site_waitfd(lab->site,&fds[0]);
@@ -479,9 +571,16 @@ int main(int argc,char **argv) {
     REQUIRE(lab->token);
     const char *site_ca = getenv("FASTPEER_MESH_SITE_CA");
     fp_site_config site={argv[3],site_ca ? site_ca : argv[4],argv[5],argv[6]};
-    lab->site=fp_site_create(lab->multi,&site);
-    lab->site_mesh=fp_site_mesh_create(lab->site,site_deliver,lab);
-    REQUIRE(lab->site_mesh);
+    const char *config_path = getenv("FASTPEER_TEST_CONFIG");
+    int automatic = config_path && *config_path;
+    if (automatic) {
+        relay_roles(lab);
+        copy_string(lab->config_path, sizeof(lab->config_path), config_path);
+    } else {
+        lab->site=fp_site_create(lab->multi,&site);
+        lab->site_mesh=fp_site_mesh_create(lab->site,site_deliver,lab);
+        REQUIRE(lab->site_mesh);
+    }
     sdwan_install_apps(lab,&mesh);
 #ifdef _WIN32
     REQUIRE(sender);
@@ -514,6 +613,7 @@ int main(int argc,char **argv) {
     uint64_t start=mono(),next=0,done=0;
     uint8_t pkt[FP_SDWAN_MTU],seq=1;
     int ready=0, paused=0;
+    uint64_t epoch=0, renewal=0;
     while (mono()-start<45*NS) {
         step();
         uint64_t now=mono();
@@ -526,12 +626,14 @@ int main(int argc,char **argv) {
             continue;
         if (!ready) {
             ready=1;
+            epoch = fp_site_epoch(lab->site);
+            renewal = lab->enroll_next;
             reject_invalid_sources(sender);
             fprintf(stderr,"%s site path verified\n",lab->node);
         }
         if (sender && seq == 5 && !paused && getenv("FASTPEER_MESH_SOAK")) {
             paused = 1;
-            next = now + 14 * NS;
+            next = now + (automatic ? 22 : 14) * NS;
         }
         if (sender && !done && now>=next) {
             next=now+250*MS;
@@ -577,6 +679,23 @@ int main(int argc,char **argv) {
             fp_site_status(lab->site),seq-1,(unsigned long long)mesh.tx_packets,
             (unsigned long long)mesh.rx_packets);
     REQUIRE(done && mesh.tx_packets>=8 && mesh.rx_packets>=8);
+    if (automatic) {
+        REQUIRE(lab->auto_site && !lab->enroll_error && epoch);
+        const char *cycle = getenv("FASTPEER_TEST_CYCLE");
+        REQUIRE(fp_site_epoch(lab->site) == epoch + (cycle && *cycle ? 1 : 0));
+        REQUIRE(lab->enroll_next > renewal);
+        REQUIRE(lab->relay_revision == 3 && site_allowed(lab));
+        if (lab->relay_provider) {
+            REQUIRE(lab->node_use == sender && lab->node_serve == !sender);
+            REQUIRE(lab->relay_provider == op_node_id("client-a"));
+            REQUIRE(!ui_node_state(lab, 0, FP_ROUTE_SITE, mono()));
+        }
+        char key_path[sizeof(lab->config_path) + 16];
+        snprintf(key_path, sizeof(key_path), "%s.relay-id", config_path);
+        EVP_PKEY *reloaded = fp_enroll_open(key_path);
+        REQUIRE(reloaded && EVP_PKEY_eq(reloaded, lab->enroll_key) == 1);
+        EVP_PKEY_free(reloaded);
+    }
 #ifdef _WIN32
     closesocket(sock);
 #else
@@ -585,6 +704,8 @@ int main(int argc,char **argv) {
     check_selection(1);
     check_selection(0);
     check_revocation(argv[3]);
+    if (automatic)
+        check_direct_policy();
     close(mesh.fd);
     close(tun);
 #endif

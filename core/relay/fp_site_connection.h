@@ -3,6 +3,7 @@
 
 #include <curl/curl.h>
 #include "fp_peer.h"
+#include "fp_enroll.h"
 #include "fp_site.h"
 
 /* One nonblocking WSS connection per site, owned by the client event loop.
@@ -26,9 +27,13 @@ typedef struct {
 fp_site_stats fp_site_queue_stats(const fp_site_connection *s);
 bool fp_site_backpressured(const fp_site_connection *s);
 
+fp_site_connection *fp_site_create_auto(CURLM *multi, const fp_site_config *cfg, EVP_PKEY *key,
+                                        const uint8_t *ticket, size_t size);
+bool fp_site_renew(fp_site_connection *s, EVP_PKEY *key, const uint8_t *ticket, size_t size);
 fp_site_connection *fp_site_create(CURLM *multi, const fp_site_config *cfg);
 bool fp_site_matches_url(const fp_site_connection *site, const uint8_t *url, size_t len);
 bool fp_site_client_cert(const fp_site_connection *site, CURL *control);
+void fp_site_suspend(fp_site_connection *s);
 void fp_site_destroy(fp_site_connection *site);
 fp_site_state fp_site_status(const fp_site_connection *site);
 uint64_t fp_site_epoch(const fp_site_connection *site);

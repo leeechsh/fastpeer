@@ -285,7 +285,16 @@ static void request(session *s, fastp2p_client *c) {
 #endif
     else if (s->read_only)
         err = "只读模式，当前账户不能修改连接或配置";
-    else if (!strcmp(cmd, "configure"))
+    else if (!strcmp(cmd, "nodeMaintenance") && c) {
+        err = fp_ui_node_maintenance(c, str(q, "peer"), str(q, "action"));
+        next_sample = 0;
+    } else if (!strcmp(cmd, "nodeTrace") && c) {
+        json_object *reply = json_object_new_object();
+        json_object_object_add(reply, "ok", json_object_new_boolean(1));
+        fp_ui_node_trace(c, reply);
+        queue(s, json_object_to_json_string_ext(reply, JSON_C_TO_STRING_PLAIN));
+        json_object_put(reply);
+    } else if (!strcmp(cmd, "configure"))
         err = c ? "请先断开连接，再修改配置" : configure(q);
     else if (!strcmp(cmd, "disconnect")) {
         if (intent(0))

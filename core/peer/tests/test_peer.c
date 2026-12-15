@@ -92,6 +92,16 @@ static void isolation(void) {
     CHECK(!fp_peer_begin(&p, d, 4, 20));
 }
 int main(void) {
+    fp_peer_grant grant = {1, 2, 3, 4, 5};
+    CHECK(fp_peer_matches(&grant, 1, 2, 4, 5));
+    CHECK(!fp_peer_matches(&grant, 1, 2, 5, 4));
+    CHECK(!fp_peer_matches(&grant, 2, 1, 4, 5));
+    grant.session = 0;
+    CHECK(!fp_peer_matches(&grant, 1, 2, 4, 5));
+    for (unsigned i = 0; i < 8; ++i)
+        CHECK(fp_path_prefer(i & 4, i & 2, i & 1) ==
+              ((i & 4) ? FP_PATH_DIRECT : (i & 2) ? FP_PATH_PEER_RELAY :
+               (i & 1) ? FP_PATH_SITE : FP_PATH_NONE));
     lifecycle();
     replacements();
     isolation();
