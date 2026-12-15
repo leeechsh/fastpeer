@@ -793,8 +793,10 @@ int fp_firewall_open(unsigned port, int udp, const char *tun, char *detail,
         "iptables";
 #endif
 #if defined(__linux__) && !defined(__ANDROID__)
-    int have_iptables = !access("/usr/sbin/iptables", X_OK) || !access("/sbin/iptables", X_OK);
-    int have_nft = !access("/usr/sbin/nft", X_OK) || !access("/sbin/nft", X_OK);
+    int have_iptables = !access("/usr/sbin/iptables", X_OK) || !access("/sbin/iptables", X_OK) ||
+                        !access("/usr/bin/iptables", X_OK) || !access("/bin/iptables", X_OK);
+    int have_nft = !access("/usr/sbin/nft", X_OK) || !access("/sbin/nft", X_OK) ||
+                   !access("/usr/bin/nft", X_OK) || !access("/bin/nft", X_OK);
     if (!have_iptables && !have_nft)
         return FP_FIREWALL_ABSENT;
     if (!have_iptables) {
@@ -864,13 +866,7 @@ int fp_firewall_open(unsigned port, int udp, const char *tun, char *detail,
         }
     }
     if (done && !strcmp(how, "nft")) {
-        int tun_ok = tun && *tun;
-        for (const char *q = tun; tun_ok && *q; ++q) {
-            unsigned char ch = (unsigned char)*q;
-            if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
-                  (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' || ch == '.'))
-                tun_ok = 0;
-        }
+        int tun_ok = valid_tun_name(tun);
         static const char *const fams[2] = {"inet", "ip"};
         for (int f = 0; f < 2; ++f) {
             char script[1024];

@@ -1,9 +1,9 @@
 #include "platform.h"
 #include "sdwan.h"
+#include "sdwan_win_proxy.h"
 
 #include <iphlpapi.h>
 #include <netioapi.h>
-#include <openssl/rand.h>
 #include <process.h>
 #include <sddl.h>
 #include <stdio.h>
@@ -12,7 +12,7 @@
 #include <wintun.h>
 
 #define WINTUN_RESOURCE 101
-#define WINTUN_RING_CAPACITY (256 * 1024)
+#define WINTUN_RING_CAPACITY (2 * 1024 * 1024)
 
 typedef struct fp_sdwan_windows {
     HMODULE library;
@@ -22,8 +22,6 @@ typedef struct fp_sdwan_windows {
     HANDLE stop_event;
     HANDLE armed_event;
     HANDLE wait_thread;
-    WCHAR directory[MAX_PATH];
-    WCHAR dll[MAX_PATH];
     NET_LUID luid;
     GUID guid;
     void (*wakeup)(void *user);
@@ -32,9 +30,12 @@ typedef struct fp_sdwan_windows {
     unsigned char route_installed[FP_SDWAN_MAX_ROUTES];
     int address_installed;
     int forwarding_enabled;
+    struct fp_sdwan_win_proxy *proxy;
     WINTUN_CREATE_ADAPTER_FUNC *create_adapter;
     WINTUN_OPEN_ADAPTER_FUNC *open_adapter;
     WINTUN_CLOSE_ADAPTER_FUNC *close_adapter;
+    WINTUN_DELETE_DRIVER_FUNC *delete_driver;
+    WINTUN_SET_LOGGER_FUNC *set_logger;
     WINTUN_GET_ADAPTER_LUID_FUNC *get_luid;
     WINTUN_START_SESSION_FUNC *start_session;
     WINTUN_END_SESSION_FUNC *end_session;
@@ -44,6 +45,41 @@ typedef struct fp_sdwan_windows {
     WINTUN_ALLOCATE_SEND_PACKET_FUNC *allocate_packet;
     WINTUN_SEND_PACKET_FUNC *send_packet;
 } fp_sdwan_windows;
+
+static SRWLOCK wintun_log_lock = SRWLOCK_INIT;
+static char wintun_last_err[128];
+
+static void wintun_clear_log(void) {
+    AcquireSRWLockExclusive(&wintun_log_lock);
+    wintun_last_err[0] = '\0';
+    ReleaseSRWLockExclusive(&wintun_log_lock);
+}
+
+static void wintun_read_log(char *out, size_t cap) {
+    if (!out || !cap)
+        return;
+    AcquireSRWLockShared(&wintun_log_lock);
+    snprintf(out, cap, "%s", wintun_last_err);
+    ReleaseSRWLockShared(&wintun_log_lock);
+}
+
+static void CALLBACK wintun_logger_cb(WINTUN_LOGGER_LEVEL level, DWORD64 timestamp, LPCWSTR message) {
+    (void)timestamp;
+    if (level != WINTUN_LOG_ERR && level != WINTUN_LOG_WARN)
+        return;
+    if (!message || !*message)
+        return;
+    char utf8[128];
+    int n = WideCharToMultiByte(CP_UTF8, 0, message, -1, utf8, (int)sizeof(utf8), NULL, NULL);
+    if (n <= 1)
+        return;
+    for (int i = 0; utf8[i]; ++i)
+        if (utf8[i] == '\r' || utf8[i] == '\n')
+            utf8[i] = ' ';
+    AcquireSRWLockExclusive(&wintun_log_lock);
+    snprintf(wintun_last_err, sizeof(wintun_last_err), "%s", utf8);
+    ReleaseSRWLockExclusive(&wintun_log_lock);
+}
 
 static unsigned __stdcall wintun_wait_worker(void *arg) {
     fp_sdwan_windows *win = arg;
@@ -100,89 +136,118 @@ const char *fp_sdwan_check(void) {
     return NULL;
 }
 
-static void remove_stale_directories(const WCHAR *root) {
-    WCHAR pattern[MAX_PATH];
-    if (swprintf(pattern, MAX_PATH, L"%ls\\Temp\\fastp2p-wintun-*", root) < 0)
-        return;
-    WIN32_FIND_DATAW entry;
-    HANDLE find = FindFirstFileW(pattern, &entry);
-    if (find == INVALID_HANDLE_VALUE)
-        return;
-    FILETIME stamp;
-    GetSystemTimeAsFileTime(&stamp);
-    ULARGE_INTEGER now = {stamp.dwLowDateTime, stamp.dwHighDateTime};
-    do {
-        if (!(entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
-            continue;
-        ULARGE_INTEGER written = {entry.ftLastWriteTime.dwLowDateTime,
-                                  entry.ftLastWriteTime.dwHighDateTime};
-        if (now.QuadPart > written.QuadPart &&
-            now.QuadPart - written.QuadPart < 864000000000ull)
-            continue;
-        WCHAR victim[MAX_PATH], library[MAX_PATH];
-        if (swprintf(victim, MAX_PATH, L"%ls\\Temp\\%ls", root, entry.cFileName) < 0)
-            continue;
-        if (swprintf(library, MAX_PATH, L"%ls\\wintun.dll", victim) < 0)
-            continue;
-        DeleteFileW(library);
-        RemoveDirectoryW(victim);
-    } while (FindNextFileW(find, &entry));
-    FindClose(find);
+static int file_matches_image(const WCHAR *path, const BYTE *image, DWORD size) {
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE)
+        return 0;
+    LARGE_INTEGER fsize;
+    int match = 0;
+    if (GetFileSizeEx(f, &fsize) && fsize.QuadPart == (LONGLONG)size) {
+        BYTE *buf = malloc(size);
+        if (buf) {
+            DWORD off = 0, got = 0;
+            while (off < size && ReadFile(f, buf + off, size - off, &got, NULL) && got > 0)
+                off += got;
+            if (off == size && memcmp(buf, image, size) == 0)
+                match = 1;
+            free(buf);
+        }
+    }
+    CloseHandle(f);
+    return match;
 }
 
-static DWORD create_private_directory(fp_sdwan_windows *win) {
-    WCHAR root[MAX_PATH], path[MAX_PATH];
-    UINT length = GetSystemWindowsDirectoryW(root, MAX_PATH);
-#ifndef FP_ISOLATED_SITE_TEST
-    if (length && length < MAX_PATH)
-        remove_stale_directories(root);
+static DWORD resolve_driver_path(WCHAR dir_out[MAX_PATH], WCHAR dll_out[MAX_PATH],
+                                 WCHAR tmp_out[MAX_PATH]) {
+    WCHAR pf[MAX_PATH];
+    DWORD len = GetEnvironmentVariableW(L"ProgramFiles", pf, MAX_PATH);
+    if (!len || len >= MAX_PATH) {
+        wcscpy(pf, L"C:\\Program Files");
+        len = (DWORD)wcslen(pf);
+    }
+    while (len > 3 && (pf[len - 1] == L'\\' || pf[len - 1] == L'/'))
+        pf[--len] = L'\0';
+#ifdef FP_ISOLATED_SITE_TEST
+    int dn = swprintf(dir_out, MAX_PATH, L"%ls\\FastPeerLab", pf);
+#else
+    int dn = swprintf(dir_out, MAX_PATH, L"%ls\\fastpeer", pf);
 #endif
-    uint32_t nonce[3];
-    if (!length || length >= MAX_PATH)
-        return ERROR_PATH_NOT_FOUND;
-    if (RAND_bytes((unsigned char *)nonce, sizeof(nonce)) != 1)
-        return ERROR_GEN_FAILURE;
-    int n = swprintf(path, MAX_PATH, L"%ls\\Temp\\fastp2p-wintun-%08lx%08lx%08lx", root,
-                     (unsigned long)nonce[0], (unsigned long)nonce[1], (unsigned long)nonce[2]);
-    if (n < 0 || (size_t)n + sizeof(L"\\wintun.dll") / sizeof(WCHAR) > MAX_PATH)
+    if (dn < 0 || dn >= MAX_PATH)
         return ERROR_BUFFER_OVERFLOW;
-    PSECURITY_DESCRIPTOR descriptor;
+    int pn = swprintf(dll_out, MAX_PATH, L"%ls\\wintun.dll", dir_out);
+    if (pn < 0 || pn >= MAX_PATH)
+        return ERROR_BUFFER_OVERFLOW;
+    int tn = swprintf(tmp_out, MAX_PATH, L"%ls\\wintun.dll.tmp", dir_out);
+    if (tn < 0 || tn >= MAX_PATH)
+        return ERROR_BUFFER_OVERFLOW;
+    return ERROR_SUCCESS;
+}
+
+static DWORD ensure_driver_directory(const WCHAR *dir) {
+    DWORD attrs = GetFileAttributesW(dir);
+    if (attrs != INVALID_FILE_ATTRIBUTES) {
+        if (!(attrs & FILE_ATTRIBUTE_DIRECTORY) || (attrs & FILE_ATTRIBUTE_REPARSE_POINT))
+            return ERROR_ACCESS_DENIED;
+        return ERROR_SUCCESS;
+    }
+    PSECURITY_DESCRIPTOR descriptor = NULL;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", SDDL_REVISION_1, &descriptor, NULL))
+            L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)",
+            SDDL_REVISION_1, &descriptor, NULL))
         return GetLastError();
     SECURITY_ATTRIBUTES permissions = {sizeof(permissions), descriptor, FALSE};
-    BOOL created = CreateDirectoryW(path, &permissions);
+    BOOL created = CreateDirectoryW(dir, &permissions);
     DWORD error = created ? ERROR_SUCCESS : GetLastError();
     LocalFree(descriptor);
-    if (created)
-        wcscpy(win->directory, path);
+    if (error == ERROR_ALREADY_EXISTS) {
+        attrs = GetFileAttributesW(dir);
+        if (attrs != INVALID_FILE_ATTRIBUTES &&
+            (attrs & FILE_ATTRIBUTE_DIRECTORY) && !(attrs & FILE_ATTRIBUTE_REPARSE_POINT))
+            return ERROR_SUCCESS;
+        return ERROR_ACCESS_DENIED;
+    }
     return error;
 }
 
 static DWORD load_driver(fp_sdwan_windows *win) {
-    DWORD size, written = 0;
+    DWORD size = 0;
     const BYTE *image = driver_image(&size);
     if (!image)
         return ERROR_RESOURCE_DATA_NOT_FOUND;
-    DWORD error = create_private_directory(win);
+    WCHAR dir[MAX_PATH], path[MAX_PATH], tmp[MAX_PATH];
+    DWORD error = resolve_driver_path(dir, path, tmp);
     if (error)
         return error;
-    WCHAR path[MAX_PATH];
-    int n = swprintf(path, MAX_PATH, L"%ls\\wintun.dll", win->directory);
-    if (n < 0 || n >= MAX_PATH)
-        return ERROR_BUFFER_OVERFLOW;
-    HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (file == INVALID_HANDLE_VALUE)
-        return GetLastError();
-    wcscpy(win->dll, path);
-    if (!WriteFile(file, image, size, &written, NULL))
-        error = GetLastError();
-    else if (written != size)
-        error = ERROR_WRITE_FAULT;
-    if (!CloseHandle(file) && !error)
-        error = GetLastError();
+    error = ensure_driver_directory(dir);
     if (error)
         return error;
+    if (!file_matches_image(path, image, size)) {
+        DWORD attrs = GetFileAttributesW(path);
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT))
+            return ERROR_ACCESS_DENIED;
+        HANDLE file = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                                  FILE_ATTRIBUTE_NORMAL, NULL);
+        if (file == INVALID_HANDLE_VALUE)
+            return GetLastError();
+        DWORD written = 0;
+        if (!WriteFile(file, image, size, &written, NULL))
+            error = GetLastError();
+        else if (written != size)
+            error = ERROR_WRITE_FAULT;
+        if (!CloseHandle(file) && !error)
+            error = GetLastError();
+        if (error) {
+            DeleteFileW(tmp);
+            return error;
+        }
+        if (!MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            DWORD merr = GetLastError();
+            DeleteFileW(tmp);
+            if (!file_matches_image(path, image, size))
+                return merr ? merr : ERROR_GEN_FAILURE;
+        }
+    }
     win->library = LoadLibraryExW(path, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!win->library)
         return GetLastError();
@@ -203,7 +268,54 @@ static DWORD load_driver(fp_sdwan_windows *win) {
     BIND(allocate_packet, AllocateSendPacket);
     BIND(send_packet, SendPacket);
 #undef BIND
+    {
+        FARPROC del_drv = GetProcAddress(win->library, "WintunDeleteDriver");
+        if (del_drv)
+            memcpy(&win->delete_driver, &del_drv, sizeof(del_drv));
+        FARPROC set_log = GetProcAddress(win->library, "WintunSetLogger");
+        if (set_log)
+            memcpy(&win->set_logger, &set_log, sizeof(set_log));
+    }
     return ERROR_SUCCESS;
+}
+
+static int win_proxy_enabled(void) {
+    const char *env = getenv("FASTP2P_SDWAN_WIN_PROXY");
+    if (env && (!strcmp(env, "0") || !strcmp(env, "false") || !strcmp(env, "FALSE")))
+        return 0;
+    return 1;
+}
+
+static void win_sync_proxy_state(fp_sdwan *state) {
+    if (!state || !state->windows)
+        return;
+    fp_sdwan_windows *win = state->windows;
+    int has_local = fp_sdwan_has_local_routes(state);
+    int want_proxy = has_local && win_proxy_enabled();
+    if (want_proxy) {
+        if (!win->proxy) {
+            char err[128] = "";
+            win->proxy = fp_sdwan_win_proxy_start(state->address, state->subnet, state->subnet_bits,
+                                                  state->wakeup, state->wakeup_user,
+                                                  err, sizeof(err));
+            if (!win->proxy && !state->nat_warning[0])
+                snprintf(state->nat_warning, sizeof(state->nat_warning),
+                         "SD-WAN Windows subnet proxy unavailable: %.110s",
+                         err[0] ? err : "init failed");
+        } else {
+            fp_sdwan_win_proxy_set_wakeup(win->proxy, state->wakeup, state->wakeup_user);
+        }
+        state->nat_backend = win->proxy ? FP_SDWAN_NAT_WIN_PROXY : 0;
+    } else {
+        if (win->proxy) {
+            fp_sdwan_win_proxy_stop(win->proxy);
+            win->proxy = NULL;
+        }
+        state->nat_backend = 0;
+        if (has_local && win->forwarding_enabled && !state->nat_warning[0])
+            snprintf(state->nat_warning, sizeof(state->nat_warning),
+                     "SD-WAN LocalRoutes on Windows requires host LAN forwarding or NAT to reach LAN hosts");
+    }
 }
 
 static MIB_UNICASTIPADDRESS_ROW address_row(const fp_sdwan *state) {
@@ -213,6 +325,7 @@ static MIB_UNICASTIPADDRESS_ROW address_row(const fp_sdwan *state) {
     row.Address.Ipv4.sin_family = AF_INET;
     row.Address.Ipv4.sin_addr.s_addr = htonl(state->address);
     row.OnLinkPrefixLength = 32;
+    row.DadState = IpDadStatePreferred;
     return row;
 }
 
@@ -243,12 +356,8 @@ static DWORD configure_link(fp_sdwan *state) {
     if (error)
         return error;
     row.NlMtu = FP_SDWAN_MTU;
-    int want_fwd = 0;
-    for (unsigned i = 0; i < state->table.count; ++i)
-        if (state->table.routes[i].owner == FP_SDWAN_LOCAL && state->table.routes[i].network != state->address) {
-            row.ForwardingEnabled = TRUE;
-            want_fwd = 1;
-        }
+    int want_fwd = !win_proxy_enabled() && fp_sdwan_has_local_routes(state);
+    row.ForwardingEnabled = want_fwd ? TRUE : FALSE;
     state->windows->forwarding_enabled = want_fwd;
     row.SitePrefixLength = 0;
     row.UseAutomaticMetric = TRUE;
@@ -431,8 +540,15 @@ static DWORD add_routes(fp_sdwan *state) {
 }
 
 static const char *failure(fp_sdwan *state, const char *action, DWORD code) {
+    char detail[128];
+    wintun_read_log(detail, sizeof(detail));
     fp_sdwan_stop(state);
-    snprintf(state->error, sizeof(state->error), "SD-WAN %s (Windows error %lu)", action, (unsigned long)code);
+    if (detail[0])
+        snprintf(state->error, sizeof(state->error), "SD-WAN %s (Windows error %lu: %s)",
+                 action, (unsigned long)code, detail);
+    else
+        snprintf(state->error, sizeof(state->error), "SD-WAN %s (Windows error %lu)",
+                 action, (unsigned long)code);
     return state->error;
 }
 
@@ -464,13 +580,43 @@ static void purge_reused_adapter_ip_state(NET_LUID luid, uint32_t keep_address) 
     }
 }
 
-static DWORD acquire_wintun_adapter(fp_sdwan_windows *win, const GUID *adapter_id, int *reused_out) {
+static DWORD acquire_wintun_adapter(fp_sdwan_windows *win, const GUID *adapter_id,
+                                    int *reused_out, int *fallback_guid_out) {
     if (reused_out)
         *reused_out = 0;
+    ULONGLONG t0 = GetTickCount64();
     win->adapter = win->create_adapter(L"fastp2p0", L"FastP2P", adapter_id);
     if (win->adapter)
         return ERROR_SUCCESS;
     DWORD err = GetLastError();
+    if (err == ERROR_FILE_NOT_FOUND) {
+        if (win->open_adapter) {
+            WINTUN_ADAPTER_HANDLE existing = win->open_adapter(L"fastp2p0");
+            if (existing) {
+                WINTUN_SESSION_HANDLE session = win->start_session(existing, WINTUN_RING_CAPACITY);
+                if (session) {
+                    win->adapter = existing;
+                    win->session = session;
+                    if (reused_out)
+                        *reused_out = 1;
+                    return ERROR_SUCCESS;
+                }
+                win->close_adapter(existing);
+            }
+        }
+        if (win->delete_driver)
+            (void)win->delete_driver();
+        if (fallback_guid_out)
+            *fallback_guid_out = 1;
+        if (GetTickCount64() - t0 < 4000ull) {
+            Sleep(120);
+            win->adapter = win->create_adapter(L"fastp2p0", L"FastP2P", NULL);
+            if (win->adapter)
+                return ERROR_SUCCESS;
+            err = GetLastError();
+        }
+        return err ? err : ERROR_FILE_NOT_FOUND;
+    }
     if (!wintun_exists_error(err))
         return err ? err : ERROR_GEN_FAILURE;
     int last_closed_stale = 0;
@@ -536,6 +682,9 @@ const char *fp_sdwan_start(fp_sdwan *state) {
         state->permanent_error = 1;
         return failure(state, "cannot load the bundled Wintun DLL", error);
     }
+    wintun_clear_log();
+    if (win->set_logger)
+        win->set_logger(wintun_logger_cb);
     static const GUID adapter_id = {0x2e865e8a, 0xe84b, 0x4c4b,
                                     {0x8c, 0xe5, 0x2a, 0x0f, 0x78, 0xe9, 0xbf, 0x31}};
     int reused = 0;
@@ -548,7 +697,9 @@ const char *fp_sdwan_start(fp_sdwan *state) {
     if (!win->adapter && !error)
         error = ERROR_GEN_FAILURE;
 #else
-    error = acquire_wintun_adapter(win, &adapter_id, &reused);
+    int fallback_guid = state->wintun_fallback_guid;
+    error = acquire_wintun_adapter(win, fallback_guid ? NULL : &adapter_id, &reused, &fallback_guid);
+    state->wintun_fallback_guid = fallback_guid;
 #endif
     if (error) {
         if (error == ERROR_ACCESS_DENIED)
@@ -560,8 +711,17 @@ const char *fp_sdwan_start(fp_sdwan *state) {
 #ifdef FP_ISOLATED_SITE_TEST
         return failure(state, "cannot identify lab adapter", ERROR_NOT_FOUND);
 #else
+        if (state->wintun_fallback_guid)
+            return failure(state, "cannot identify fallback adapter", ERROR_NOT_FOUND);
         win->guid = adapter_id;
 #endif
+    }
+    {
+        WCHAR alias[IF_MAX_STRING_SIZE + 1];
+        if (ConvertInterfaceLuidToAlias(&win->luid, alias, ARRAYSIZE(alias)) != NO_ERROR ||
+            WideCharToMultiByte(CP_UTF8, 0, alias, -1, state->ifname,
+                                (int)sizeof(state->ifname), NULL, NULL) <= 0)
+            snprintf(state->ifname, sizeof(state->ifname), "%s", "fastp2p0");
     }
     if (reused)
         purge_reused_adapter_ip_state(win->luid, state->address);
@@ -589,11 +749,9 @@ const char *fp_sdwan_start(fp_sdwan *state) {
     }
     if (error)
         return failure(state, "cannot install the Windows routes", error);
-    if (win->forwarding_enabled && !state->nat_warning[0])
-        snprintf(state->nat_warning, sizeof(state->nat_warning),
-                 "SD-WAN LocalRoutes on Windows requires host LAN forwarding or NAT to reach LAN hosts");
     win->wakeup = state->wakeup;
     win->wakeup_user = state->wakeup_user;
+    win_sync_proxy_state(state);
     win->read_event = win->get_read_wait_event ? win->get_read_wait_event(win->session) : NULL;
     if (win->read_event && state->wakeup) {
         win->stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -602,6 +760,28 @@ const char *fp_sdwan_start(fp_sdwan *state) {
             win->wait_thread = (HANDLE)_beginthreadex(NULL, 0, wintun_wait_worker, win, 0, NULL);
     }
     return NULL;
+}
+
+void fp_sdwan_attach_wakeup(fp_sdwan *state, void (*wakeup)(void *user), void *wakeup_user) {
+    if (!state || !state->windows)
+        return;
+    fp_sdwan_windows *win = state->windows;
+    state->wakeup = wakeup;
+    state->wakeup_user = wakeup_user;
+    AcquireSRWLockExclusive(&win->wakeup_lock);
+    win->wakeup = wakeup;
+    win->wakeup_user = wakeup_user;
+    ReleaseSRWLockExclusive(&win->wakeup_lock);
+    if (win->proxy)
+        fp_sdwan_win_proxy_set_wakeup(win->proxy, wakeup, wakeup_user);
+    if (!win->wait_thread && win->read_event && wakeup) {
+        if (!win->stop_event)
+            win->stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (!win->armed_event)
+            win->armed_event = CreateEventW(NULL, FALSE, TRUE, NULL);
+        if (win->stop_event && win->armed_event)
+            win->wait_thread = (HANDLE)_beginthreadex(NULL, 0, wintun_wait_worker, win, 0, NULL);
+    }
 }
 
 int fp_sdwan_reconfigure_inplace(fp_sdwan *old_state, fp_sdwan *new_state, const char **error_out) {
@@ -707,6 +887,7 @@ int fp_sdwan_reconfigure_inplace(fp_sdwan *old_state, fp_sdwan *new_state, const
 
     old_state->windows = NULL;
     new_state->windows = win;
+    new_state->wintun_fallback_guid = old_state->wintun_fallback_guid;
     AcquireSRWLockExclusive(&win->wakeup_lock);
     win->wakeup = new_state->wakeup;
     win->wakeup_user = new_state->wakeup_user;
@@ -760,16 +941,10 @@ int fp_sdwan_reconfigure_inplace(fp_sdwan *old_state, fp_sdwan *new_state, const
     }
     memcpy(win->route_installed, next_installed, sizeof(win->route_installed));
 
-    int want_fwd = 0;
-    for (unsigned i = 0; i < new_state->table.count; ++i)
-        if (new_state->table.routes[i].owner == FP_SDWAN_LOCAL &&
-            new_state->table.routes[i].network != new_state->address)
-            want_fwd = 1;
+    int want_fwd = !win_proxy_enabled() && fp_sdwan_has_local_routes(new_state);
     if (want_fwd != win->forwarding_enabled)
         (void)configure_link(new_state);
-    if (want_fwd && !new_state->nat_warning[0])
-        snprintf(new_state->nat_warning, sizeof(new_state->nat_warning),
-                 "SD-WAN LocalRoutes on Windows requires host LAN forwarding or NAT to reach LAN hosts");
+    win_sync_proxy_state(new_state);
     return 1;
 }
 
@@ -817,6 +992,10 @@ void fp_sdwan_stop(fp_sdwan *state) {
     if (!win)
         return;
     (void)fp_sdwan_set_dns(state, 0);
+    if (win->proxy) {
+        fp_sdwan_win_proxy_stop(win->proxy);
+        win->proxy = NULL;
+    }
     if (win->stop_event)
         SetEvent(win->stop_event);
     if (win->wait_thread) {
@@ -847,12 +1026,10 @@ void fp_sdwan_stop(fp_sdwan *state) {
         win->end_session(win->session);
     if (win->adapter)
         win->close_adapter(win->adapter);
+    if (win->set_logger)
+        win->set_logger(NULL);
     if (win->library)
         FreeLibrary(win->library);
-    if (*win->dll)
-        DeleteFileW(win->dll);
-    if (*win->directory)
-        RemoveDirectoryW(win->directory);
     free(win);
     state->windows = NULL;
 }
@@ -861,6 +1038,11 @@ int fp_sdwan_read(fp_sdwan *state, uint8_t packet[FP_SDWAN_MTU]) {
     fp_sdwan_windows *win = state->windows;
     if (!win || !win->session)
         return -1;
+    if (win->proxy) {
+        int plen = fp_sdwan_win_proxy_pop_rx(win->proxy, packet);
+        if (plen > 0)
+            return plen;
+    }
     for (;;) {
         DWORD size = 0;
         BYTE *data = win->receive_packet(win->session, &size);
@@ -869,6 +1051,11 @@ int fp_sdwan_read(fp_sdwan *state, uint8_t packet[FP_SDWAN_MTU]) {
             if (err == ERROR_NO_MORE_ITEMS) {
                 if (win->armed_event)
                     SetEvent(win->armed_event);
+                if (win->proxy) {
+                    int plen = fp_sdwan_win_proxy_pop_rx(win->proxy, packet);
+                    if (plen > 0)
+                        return plen;
+                }
                 errno = EAGAIN;
             } else {
                 errno = EIO;
@@ -878,6 +1065,11 @@ int fp_sdwan_read(fp_sdwan *state, uint8_t packet[FP_SDWAN_MTU]) {
         if (size >= 20 && size <= FP_SDWAN_MTU) {
             memcpy(packet, data, size);
             win->release_packet(win->session, data);
+            if (win->proxy) {
+                int ob = fp_sdwan_win_proxy_outbound_tcp(win->proxy, packet, (size_t)size);
+                if (ob == 0)
+                    continue;
+            }
             return (int)size;
         }
         ++state->drop_parse;
@@ -889,9 +1081,24 @@ int fp_sdwan_write(fp_sdwan *state, const uint8_t *packet, size_t length) {
     fp_sdwan_windows *win = state->windows;
     if (!win || !win->session || length < 20 || length > FP_SDWAN_MTU)
         return -1;
+    const uint8_t *send_ptr = packet;
+    uint8_t mut_pkt[FP_SDWAN_MTU];
+    if (win->proxy) {
+        uint32_t dst_ip = ((uint32_t)packet[16] << 24) | ((uint32_t)packet[17] << 16) |
+                          ((uint32_t)packet[18] << 8) | (uint32_t)packet[19];
+        if (dst_ip != state->address) {
+            memcpy(mut_pkt, packet, length);
+            int action = fp_sdwan_win_proxy_inbound(win->proxy, mut_pkt, length);
+            if (action == FP_WIN_PROXY_CONSUMED)
+                return FP_SDWAN_WRITE_PROXY;
+            if (action != 1)
+                return -1;
+            send_ptr = mut_pkt;
+        }
+    }
     BYTE *data = win->allocate_packet(win->session, (DWORD)length);
     if (data) {
-        memcpy(data, packet, length);
+        memcpy(data, send_ptr, length);
         win->send_packet(win->session, data);
         return 0;
     }

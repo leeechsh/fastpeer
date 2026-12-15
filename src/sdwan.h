@@ -43,10 +43,11 @@ typedef struct {
     int fd;
 #ifdef _WIN32
     struct fp_sdwan_windows *windows;
+    int wintun_fallback_guid;
 #endif
     void (*wakeup)(void *user);
     void *wakeup_user;
-    char error[160];
+    char error[256];
     char nat_warning[160];
     char ifname[32];
     int nat_backend;
@@ -101,6 +102,28 @@ int fp_sdwan_is_permanent_route_error(const char *detail);
 size_t fp_sdwan_format_pf_rules(const fp_sdwan *state, const char *const *ext_ifs,
                                 char *out, size_t cap);
 
+enum { FP_SDWAN_NAT_WIN_PROXY = 4 };
+static inline const char *fp_sdwan_nat_name(int backend) {
+    switch (backend) {
+    case FP_SDWAN_NAT_WIN_PROXY: return "win-proxy";
+    case 3: return "pf";
+    case 2: return "iptables";
+    case 1: return "nft";
+    default: return "none";
+    }
+}
+
+static inline int fp_sdwan_has_local_routes(const fp_sdwan *state) {
+    if (!state)
+        return 0;
+    for (unsigned i = 0; i < state->table.count; ++i) {
+        if (state->table.routes[i].owner == FP_SDWAN_LOCAL &&
+            (state->table.routes[i].bits < 32 || state->table.routes[i].network != state->address))
+            return 1;
+    }
+    return 0;
+}
+
 static inline int fp_sdwan_active(const fp_sdwan *state) {
 #ifdef _WIN32
     return state && state->windows;
@@ -112,6 +135,9 @@ static inline int fp_sdwan_active(const fp_sdwan *state) {
 const char *fp_sdwan_check(void);
 const char *fp_sdwan_check_capability(void);
 const char *fp_sdwan_start(fp_sdwan *state);
+#ifdef _WIN32
+void fp_sdwan_attach_wakeup(fp_sdwan *state, void (*wakeup)(void *user), void *wakeup_user);
+#endif
 int fp_sdwan_attach(fp_sdwan *state, int fd);
 int fp_sdwan_replace(fp_sdwan *state, int fd);
 int fp_sdwan_set_dns(fp_sdwan *state, int enable);
@@ -122,6 +148,8 @@ int fp_sdwan_bind_physical_ipv4(const fp_sdwan *state, op_socket fd, uint32_t lo
 int fp_sdwan_reconfigure_inplace(fp_sdwan *old_state, fp_sdwan *new_state, const char **error_out);
 void fp_sdwan_stop(fp_sdwan *state);
 int fp_sdwan_read(fp_sdwan *state, uint8_t packet[FP_SDWAN_MTU]);
+/* A proxy delivery succeeds without writing to the system TUN. */
+enum { FP_SDWAN_WRITE_PROXY = 1 };
 int fp_sdwan_write(fp_sdwan *state, const uint8_t *packet, size_t length);
 
 #endif

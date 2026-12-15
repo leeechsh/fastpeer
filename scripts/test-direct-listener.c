@@ -805,7 +805,55 @@ static void test_provider_capacity(void) {
     free(c);
 }
 
+static void test_filtered_egress_and_path_preference(void) {
+    fastp2p_client *c = calloc(1, sizeof(*c));
+    assert(c);
+    tunnel *t = c->tunnels;
+    c->gateway = endpoint("192.0.2.1", 27183);
+    remember_known_v4_egress(c, &c->gateway);
+    remember_known_v4_egress_text(c, "198.18.0.44");
+    remember_known_v4_egress_text(c, "203.0.113.9");
+    remember_known_v4_egress_text(c, "203.0.113.9");
+    assert(c->known_v4_egress_count == 1);
+    t->peer_addr = endpoint("198.51.100.10", 6009);
+    json_object *j = json_tokener_parse("{\"v4Pool\":[\"192.0.2.1\",\"198.18.0.44\","
+        "\"203.0.113.7\",\"203.0.113.7\",\"203.0.113.8\\u0000extra\"]}");
+    assert(j);
+    learn_peer_v4_egress_pool(c, t, j);
+    assert(!t->peer_v4_egress_multi && t->peer_pool_addr_count == 2);
+    json_object_put(j);
+    j = json_tokener_parse("{\"v4Pool\":[\"203.0.113.7\",\"203.0.113.8\"]}");
+    assert(j);
+    learn_peer_v4_egress_pool(c, t, j);
+    assert(t->peer_v4_egress_multi && t->peer_v4_pool_added_extra && t->peer_pool_addr_count == 3);
+    json_object_put(j);
+
+    app rule = {.sdwan = 1, .transport = FASTP2P_TRANSPORT_QUIC};
+    strcpy(rule.peer, "remote-test");
+    for (int i = 0; i < 4; ++i) {
+        t[i].state = T_ACTIVE;
+        t[i].relay_link = -1;
+        t[i].keyed = t[i].key_acked = t[i].cert_checked = 1;
+        t[i].transport = rule.transport;
+        t[i].active_since = (unsigned)i + 1;
+        strcpy(t[i].peer, rule.peer);
+    }
+    t[0].relay_wait = t[0].relay_ready = 1;
+    strcpy(t[0].relay_peer, rule.peer);
+    t[1].transport = FASTP2P_TRANSPORT_TCP;
+    t[3].node_grant = 1;
+    assert(active_rule_tunnel(c, &rule) == 2);
+    t[2].key_acked = 0;
+    assert(active_rule_tunnel(c, &rule) == 1);
+    rule.sdwan = 0;
+    assert(active_rule_tunnel(c, &rule) == 0);
+    rule.no_relay = 1;
+    assert(active_rule_tunnel(c, &rule) == -1);
+    free(c);
+}
+
 int main(void) {
+    test_filtered_egress_and_path_preference();
     test_provider_capacity();
     fastp2p_client *on_demand = calloc(1, sizeof(*on_demand));
     fp_sdwan group = {0};

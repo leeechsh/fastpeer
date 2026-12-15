@@ -321,17 +321,6 @@ size_t fp_sdwan_format_pf_rules(const fp_sdwan *state, const char *const *ext_if
     return used;
 }
 
-static int sdwan_has_local_routes(const fp_sdwan *state) {
-    if (!state)
-        return 0;
-    for (unsigned i = 0; i < state->table.count; ++i) {
-        if (state->table.routes[i].owner == FP_SDWAN_LOCAL &&
-            (state->table.routes[i].bits < 32 || state->table.routes[i].network != state->address))
-            return 1;
-    }
-    return 0;
-}
-
 #if (defined(__linux__) && !defined(__ANDROID__)) || defined(__APPLE__)
 #include <ifaddrs.h>
 #include <net/if.h>
@@ -745,11 +734,17 @@ static int run_cmd_stdout(const char *path, char *const *arguments, char *out, s
 
 static void linux_nft_clean_tagged(const char *nft, const char *family, const char *table,
                                    const char *chain, const char *tag) {
-    char cmd[128], buf[8192];
+    char cmd[128];
+    size_t cap = 32768;
+    char *buf = malloc(cap);
+    if (!buf)
+        return;
     snprintf(cmd, sizeof(cmd), "list chain %s %s %s", family, table, chain);
     char *argv[] = {"nft", "-a", cmd, NULL};
-    if (run_cmd_stdout(nft, argv, buf, sizeof(buf)))
+    if (run_cmd_stdout(nft, argv, buf, cap)) {
+        free(buf);
         return;
+    }
     const char *p = buf;
     while (*p) {
         const char *nl = strchr(p, '\n');
@@ -775,6 +770,12 @@ static void linux_nft_clean_tagged(const char *nft, const char *family, const ch
         }
         p += nl ? len + 1 : len;
     }
+    free(buf);
+}
+
+static int linux_fw4_host(void) {
+    return !access("/sbin/fw4", X_OK) || !access("/usr/sbin/fw4", X_OK) ||
+           !access("/usr/bin/fw4", X_OK);
 }
 
 static void linux_nft_ensure_forward_drop_accept(fp_sdwan *state, const char *nft) {
@@ -960,7 +961,7 @@ static void cidr(char text[19], uint32_t address, unsigned bits) {
  * explicit IPv4 list may reach the listener. A crashed process stops renewing
  * the set, so even an orphaned rule ceases to grant access after 90 seconds. */
 int fp_fw4_present(void) {
-    return !access("/sbin/fw4", X_OK);
+    return linux_fw4_host();
 }
 
 static int fw4_sources(const char *input, char out[320]) {
@@ -1155,9 +1156,9 @@ const char *fp_sdwan_start(fp_sdwan *state) {
             return state->error;
         }
     }
-    if (sdwan_has_local_routes(state))
+    if (fp_sdwan_has_local_routes(state))
         linux_enable_forwarding_and_nat(state);
-    const char *nft = !access("/sbin/fw4", X_OK) ? nft_command() : NULL;
+    const char *nft = linux_fw4_host() ? nft_command() : NULL;
     if (nft) {
         state->fw4_echo = 1;
         state->fw4_skip_checks = 0;
@@ -1917,7 +1918,7 @@ const char *fp_sdwan_start(fp_sdwan *state) {
                 state->route_installed[i] = 1;
         }
     }
-    if (sdwan_has_local_routes(state)) {
+    if (fp_sdwan_has_local_routes(state)) {
         if (!access("/usr/sbin/sysctl", X_OK)) {
             char *fwd[] = {"sysctl", "-w", "net.inet.ip.forwarding=1", NULL};
             (void)run_cmd("/usr/sbin/sysctl", fwd, NULL, 0);
