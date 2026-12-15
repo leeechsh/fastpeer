@@ -67,5 +67,6 @@ FastPeer 的网络核心使用 C，桌面托盘和 Linux 终端界面使用 Go �
 
 - 嵌入网络核心可参考 [C SDK 头文件](include/fastp2p.h) 和[最小示例](examples/embed.c)。
 - 0.4.0 开发分支的 [IPv4 接口与状态](docs/ip-io.zh-CN.md) 支持宿主收发原始 IPv4 包，无需由 FastPeer 创建系统虚拟网卡。
+- 0.4.0 开发分支支持[普通用户无 TUN 接入](docs/no-tun.zh-CN.md)，可通过本地 SOCKS5 或 TCP、UDP 端口转发访问组网设备。
 - 界面开发、服务权限和本机控制接口见[界面开发文档](ui/README.md)。
 - 各平台的依赖安装、编译、测试和打包命令见 [GitHub Actions 工作流](.github/workflows/build.yml)。正式发布使用 `fastpeer-vX.Y.Z` 标签，版本号与 `ui/VERSION`、`ui/nsgo.yaml` 保持一致。

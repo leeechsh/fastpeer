@@ -1,6 +1,6 @@
 # FastPeer 0.4.0 · 逻辑网络与 IPv4 接口
 
-P0 将拓扑、包收发和设备分开判断。P1 为 C SDK 增加可选的原始 IPv4 接口。未注册回调的应用仍走原生 TUN、utun 或 Wintun。现有 CLI、托盘、安装脚本及 Android 附加 TUN 的方式保持原样。
+P0 将拓扑、包收发和设备分开判断。P1 为 C SDK 增加可选的原始 IPv4 接口。未注册回调的应用仍走原生 TUN、utun 或 Wintun。P3 提供可选的 [无 TUN 前台接入](no-tun.zh-CN.md)。托盘、安装脚本和 Android 附加 TUN 的方式保持原样。
 
 ## 状态
 
@@ -26,7 +26,7 @@ P0 将拓扑、包收发和设备分开判断。P1 为 C SDK 增加可选的原�
 | `int read_ip(void *user, uint8_t *buf, size_t capacity)` | 宿主向 FastPeer 提交一个 IPv4 包，返回实际长度。无数据返回 0，负值或超出容量结束本轮读取并记入丢弃统计。不得越界写入 |
 | `int write_ip(void *user, const uint8_t *buf, size_t length)` | FastPeer 向宿主交付一个通过校验的 IPv4 包。接受返回 0，拒绝返回非零并丢弃。需异步处理时须自行复制 |
 
-两种回调均在 step 线程同步执行，不能阻塞、保存借用指针或重入客户端。包从 IPv4 头开始，当前 MTU 为 1280 字节。不要附加以太网头、utun 地址族或 QUIC 帧头。宿主负责自己的队列、路由和 DNS。SDK 不提供 TCP/IP 协议栈、系统透明代理或新的 CLI 开关。
+两种回调均在 step 线程同步执行，不能阻塞、保存借用指针或重入客户端。包从 IPv4 头开始，当前 MTU 为 1280 字节。不要附加以太网头、utun 地址族或 QUIC 帧头。宿主负责自己的队列、路由和 DNS。SDK 提供原始包接口。P3 的应用适配代码仅编入 CLI。
 
 ## P2 · 转发边界
 
@@ -65,9 +65,9 @@ ctest --test-dir build/network --output-on-failure
 
 ```sh
 export FASTPEER_MESH_TEST=/absolute/path/to/build/test-site-mesh
-for mode in native host mixed; do
+for mode in native host mixed app; do
   FASTPEER_TEST_IP_IO="$mode" go test -count=1 -v ./internal/relay -run '^TestAutoNativeMesh$' || exit 1
 done
 ```
 
-Unix 的 native 使用数据报套接字对模拟网卡端点，host 在两端用内存队列，mixed 只有发送端使用内存队列。测试通过本地网关和私有站点实际收发，使用受控的隧道和验证时效驱动直连与节点路径切换。生产环境中的打洞成功率和 TCP 连续性需要另外实测。
+Unix 的 native 使用数据报套接字对模拟网卡端点，host 在两端用内存队列，mixed 只有发送端使用内存队列。app 使用本机 UDP 端口转发和模拟网卡对端。测试通过本地网关和私有站点实际收发，使用受控的隧道和验证时效驱动直连与节点路径切换。生产环境中的打洞成功率和 TCP 连续性需要另外实测。

@@ -18,6 +18,7 @@
 #include "fp_node_trace.h"
 #include "sdwan.h"
 #include "ip_port.h"
+#include "app_access.h"
 #include "firewall.h"
 #include "tcp_nat.h"
 #include "config_internal.h"
@@ -1024,6 +1025,7 @@ struct fastp2p_client {
     void *user;
     fp_sdwan *sdwan;
     fp_ip_port ip_port;
+    bool app_only;
     sdwan_lan_probe sdwan_probes[SDWAN_LAN_PROBE_SLOTS];
     uint64_t sdwan_report_at;
     uint64_t sdwan_retry_at, sdwan_retry_delay;
@@ -30334,7 +30336,7 @@ int fastp2p_client_create(const fastp2p_config *cfg, fastp2p_client **out) {
 void fp_client_validation_mode(fastp2p_client *c) { if(c)c->validate_only=1; }
 void fp_client_set_ca_pem(fastp2p_client *c, const char *pem) { c->ca_pem = pem; }
 
-void fp_client_set_auto_port_mapping(fastp2p_client *c, int enabled) { c->auto_port_mapping = enabled; }
+void fp_client_set_auto_port_mapping(fastp2p_client *c, int enabled) { c->auto_port_mapping = !c->app_only && enabled; }
 
 void fp_client_set_tls_alias(fastp2p_client *c, const char *hostname, const char *pem) {
     c->tls_host = hostname;
@@ -31122,7 +31124,7 @@ static void client_fw4_refresh(fastp2p_client *c, uint64_t now) {
 }
 #endif
 static void client_firewall_open(fastp2p_client *c, unsigned port, int udp, const char *tun) {
-    if (!c || !port)
+    if (!c || !port || c->app_only)
         return;
     const char *tun_str = (tun && *tun) ? tun : "";
     if (c->fw_applied_set && c->fw_applied_port == (uint16_t)port &&
@@ -31600,6 +31602,52 @@ void fp_client_sdwan_disable(fastp2p_client *c) {
 #else
     (void)c;
 #endif
+}
+
+/* Read only the live snapshot. A reconnect may replace every peer slot.
+ * Host routes are configured before each peer's optional shared subnets. */
+int fp_access_lookup(const fastp2p_client *c, const char *host, fp_access_target *out) {
+    if (!network_ready(c) || !host || !*host || !out)
+        return -1;
+    const fp_sdwan *s = c->sdwan;
+    struct in_addr literal;
+    bool numeric = inet_pton(AF_INET, host, &literal) == 1;
+    for (unsigned i = 0; i < s->table.count; ++i) {
+        const fp_sdwan_route *r = &s->table.routes[i];
+        if (r->bits != 32 || r->shared || s->table.skipped[i] || (unsigned)r->owner >= s->peer_count)
+            continue;
+        const char *name = s->peers[r->owner].node;
+        if (numeric ? ntohl(literal.s_addr) != r->network : strcmp(name, host) != 0)
+            continue;
+        out->local = s->address;
+        out->remote = r->network;
+        strcpy(out->peer, name);
+        return 0;
+    }
+    return -1;
+}
+
+int fp_access_bind(fastp2p_client *c, fastp2p_ip_read_fn read_ip,
+                   fastp2p_ip_write_fn write_ip, void *user) {
+    int rc = fastp2p_client_set_ip_io(c, read_ip, write_ip, user);
+    if (!rc) {
+        c->app_only = true;
+        c->auto_port_mapping = 0;
+    }
+    return rc;
+}
+
+op_socket fp_access_listener(int udp, uint16_t port) {
+    op_socket fd = socket_bound(udp, "127.0.0.1", port, BIND_PEER_LISTENER);
+    if (fd >= 0 && !udp && op_listen(fd, 64)) {
+        op_close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+int fp_forward_flush(op_socket fd, op_buffer *b) {
+    return flush(fd, b);
 }
 
 unsigned fastp2p_client_ip_state(const fastp2p_client *c, uint32_t *addr) {

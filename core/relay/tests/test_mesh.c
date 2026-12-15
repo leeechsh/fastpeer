@@ -1,6 +1,7 @@
 /* Isolated two-process site test. Unix substitutes a datagram pair at the
  * TUN file descriptor. Windows uses a new test-only Wintun adapter. */
 #include "client.c"
+#include "app_packet.h"
 #ifndef _WIN32
 #include <fcntl.h>
 #include <sys/uio.h>
@@ -41,6 +42,8 @@ static void cleanup_lab(void) {
 /* Exercise the same encrypted paths using raw datagrams, with no TUN fd
  * on either endpoint (host), or only on the listener (mixed). */
 static int tun = -1;
+static int udp_app = -1;
+static fp_access *udp_access;
 typedef struct {
     uint8_t data[32][FP_SDWAN_MTU];
     unsigned size[32], head, count;
@@ -75,7 +78,19 @@ static int host_write(void *ctx, const uint8_t *p, size_t n) {
     return enqueue(&inbound, p, n);
 }
 
+static void finish_udp_app(void) {
+    if (!udp_access)
+        return;
+    fprintf(stderr, "app-access UDP loopback site OK\n");
+    close(udp_app);
+    udp_app = -1;
+    /* Remaining path tests use raw synthetic packets. */
+    lab->ip_port = (fp_ip_port){host_read, host_write, lab};
+    fp_access_close(udp_access);
+    udp_access = NULL;
+}
 static void close_ip(void) {
+    finish_udp_app();
     if (tun >= 0) {
         REQUIRE(mesh.rx_to_tun && mesh.rx_to_tun == mesh.rx_packets);
         close(mesh.fd);
@@ -86,6 +101,11 @@ static void close_ip(void) {
 }
 
 static void put_ip(const uint8_t *pkt, size_t n) {
+    if (udp_access) {
+        REQUIRE(n == FP_SDWAN_MTU && pkt[9] == 17);
+        REQUIRE(send(udp_app, pkt + 28, n - 28, 0) == (ssize_t)(n - 28));
+        return;
+    }
     if (tun < 0) {
         enqueue(&outbound, pkt, n);
         return;
@@ -99,6 +119,14 @@ static void put_ip(const uint8_t *pkt, size_t n) {
 #endif
 }
 static int get_ip(uint8_t *pkt) {
+    if (udp_access) {
+        ssize_t n = recv(udp_app, pkt + 28, FP_APP_UDP, MSG_DONTWAIT);
+        if (n < 0)
+            return -1;
+        REQUIRE(n == FP_APP_UDP);
+        pkt[9] = 17;
+        return FP_SDWAN_MTU;
+    }
     if (tun < 0)
         return dequeue(&inbound, pkt);
 #ifdef __APPLE__
@@ -377,6 +405,95 @@ static void check_egress(tunnel *d, tunnel *r) {
     r->site_verified_until = saved_node;
 }
 
+/* A real loopback TCP connection with a synthetic remote TCP endpoint.
+ * Inspect every egress before sending through the usual encryption queues.
+ * No data-plane permission or system interface is used by this fixture. */
+static fp_segment app_egress(fp_access *port, fp_route_kind kind) {
+    uint8_t packet[FP_SDWAN_MTU];
+    for (int i = 0; i < 300; ++i) {
+        fp_access_pump(port);
+        int n = fp_ip_read(&lab->ip_port, &mesh, packet);
+        if (!n) {
+            op_sleep_ms(1);
+            continue;
+        }
+        fp_segment s;
+        REQUIRE(n > 0 && !fp_segment_decode(&s, packet, (size_t)n));
+        fp_route_stats *stats = &mesh.peers[0].traffic;
+        uint64_t before = stats->bytes[kind].tx;
+        ip_submit_local(lab, NULL, packet, (size_t)n, mono());
+        REQUIRE(stats->bytes[kind].tx == before + (unsigned)n);
+        s.data = NULL;
+        return s;
+    }
+    REQUIRE(0);
+    return (fp_segment){0};
+}
+
+static void check_app_paths(tunnel *d, tunnel *r) {
+    if (!fp_ip_external(&lab->ip_port))
+        return;
+    const fp_ip_port saved = lab->ip_port;
+    uint64_t direct_until = d->site_verified_until, node_until = r->site_verified_until;
+    bool app_only = lab->app_only;
+    fp_access_config cfg = {.count = 1};
+    cfg.rules[0].kind = FP_ACCESS_TCP;
+    cfg.rules[0].target = 8080;
+    strcpy(cfg.rules[0].host, mesh.peers[0].node);
+    lab->running = 0;
+    fp_access *port = fp_access_open(lab, &cfg);
+    lab->running = 1;
+    REQUIRE(port);
+    op_addr addr;
+    REQUIRE(!op_addr_from_text(&addr, "127.0.0.1", fp_access_port(port, 0)));
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    REQUIRE(fd >= 0 && !connect(fd, &addr.u.sa, addr.len));
+    uint8_t pkt[FP_SDWAN_MTU];
+    d->site_verified_until = mono() + NS;
+    r->site_verified_until = mono() + NS;
+    fp_segment syn = app_egress(port, FP_ROUTE_DIRECT);
+    REQUIRE(syn.flags == FP_SYN && syn.dport == 8080);
+    fp_segment peer = {.src = syn.dst, .dst = syn.src, .sport = syn.dport, .dport = syn.sport,
+                       .seq = 780, .ack = syn.seq + 1, .flags = FP_SYN|FP_ACK, .window = 4096};
+    int n = fp_segment_encode(&peer, pkt, sizeof(pkt));
+    REQUIRE(n > 0);
+    sdwan_receive(lab, d, NULL, pkt, (size_t)n);
+    REQUIRE(app_egress(port, FP_ROUTE_DIRECT).flags == FP_ACK);
+    ++peer.seq;
+    peer.flags = FP_ACK;
+    fp_route_kind paths[] = {FP_ROUTE_DIRECT, FP_ROUTE_NODE, FP_ROUTE_SITE, FP_ROUTE_DIRECT};
+    for (unsigned j = 0; j < 4; ++j) {
+        d->site_verified_until = paths[j] == FP_ROUTE_DIRECT ? mono() + NS : 0;
+        r->site_verified_until = paths[j] == FP_ROUTE_NODE ? mono() + NS : 0;
+        uint8_t b = (uint8_t)(j + 42);
+        REQUIRE(send(fd, &b, 1, 0) == 1);
+        fp_segment out = app_egress(port, paths[j]);
+        REQUIRE(out.length == 1 && out.sport == syn.sport && out.seq == peer.ack);
+        ++peer.ack;
+        peer.data = &b;
+        peer.length = 1;
+        n = fp_segment_encode(&peer, pkt, sizeof(pkt));
+        REQUIRE(n > 0);
+        if (paths[j] == FP_ROUTE_DIRECT)
+            sdwan_receive(lab, d, NULL, pkt, (size_t)n);
+        else
+            mesh_deliver(lab, paths[j], op_node_id(mesh.peers[0].node), pkt, (size_t)n);
+        ++peer.seq;
+        fp_access_pump(port);
+        uint8_t got;
+        op_pollfd wait = {.fd = fd, .events = POLLIN};
+        REQUIRE(op_poll(&wait, 1, 250) == 1 && recv(fd, &got, 1, 0) == 1 && got == b);
+        REQUIRE(app_egress(port, paths[j]).ack == peer.seq);
+    }
+    close(fd);
+    lab->ip_port = saved;
+    lab->app_only = app_only;
+    fp_access_close(port);
+    d->site_verified_until = direct_until;
+    r->site_verified_until = node_until;
+    fprintf(stderr, "app-access TCP direct/node/site/direct OK\n");
+}
+
 /* Keep D bound to the app while R independently gains and loses proof.
  * Use the real site grant and a monotonic timeline, without sleeping. */
 static void check_parallel_paths(tunnel *direct, tunnel *node, uint64_t expiry) {
@@ -415,6 +532,7 @@ static void check_parallel_paths(tunnel *direct, tunnel *node, uint64_t expiry) 
     REQUIRE(site_preferred(lab, 0, direct, node->site_verified_until));
     check_provider();
     check_egress(direct, node);
+    check_app_paths(direct, node);
     node->node_until = expiry;
     REQUIRE(node_selected(lab, 0, direct, expiry) == -1);
     node->node_until = expiry + NS;
@@ -637,6 +755,9 @@ static void check_revocation(const char *url) {
 
 static void step(void) {
     service_gateway(lab);
+#ifndef _WIN32
+    fp_access_pump(udp_access);
+#endif
     tick_sdwan(lab);
     report_sdwan(lab, mono());
     struct curl_waitfd fds[FP_SITE_LIMIT + 1];
@@ -673,6 +794,18 @@ int main(int argc,char **argv) {
     lab->gateway_families=FAM_V4;
 #ifndef _WIN32
     const char *io = getenv("FASTPEER_TEST_IP_IO");
+    if (io && !strcmp(io, "app") && sender) {
+        fp_access_config local = {.count = 1};
+        local.rules[0].kind = FP_ACCESS_UDP;
+        local.rules[0].target = 0xab11;
+        strcpy(local.rules[0].host, mesh.peers[0].node);
+        udp_access = fp_access_open(lab, &local);
+        REQUIRE(udp_access);
+        op_addr endpoint;
+        REQUIRE(!op_addr_from_text(&endpoint, "127.0.0.1", fp_access_port(udp_access, 0)));
+        udp_app = socket(AF_INET, SOCK_DGRAM, 0);
+        REQUIRE(udp_app >= 0 && !connect(udp_app, &endpoint.u.sa, endpoint.len));
+    }
     if (io && (!strcmp(io, "host") || (!strcmp(io, "mixed") && sender)))
         REQUIRE(!fastp2p_client_set_ip_io(lab, host_read, host_write, lab));
 #endif
@@ -865,6 +998,7 @@ int main(int argc,char **argv) {
 #else
     REQUIRE(mesh.peers[0].traffic.bytes[FP_ROUTE_SITE].tx >= 8 * FP_SDWAN_MTU);
     REQUIRE(mesh.peers[0].traffic.bytes[FP_ROUTE_SITE].rx >= 8 * FP_SDWAN_MTU);
+    finish_udp_app();
     check_selection(1);
     check_selection(0);
     check_revocation(argv[3]);
