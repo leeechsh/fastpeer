@@ -6,6 +6,26 @@
 /* One per client. Snapshot grants apply only to mesh virtual host addresses. */
 typedef struct fp_site_mesh fp_site_mesh;
 enum { FP_SITE_REQUEST_SIZE = 8 + FP_SDWAN_MAX_PEERS * 16 };
+enum { FP_SITE_LIMIT = 16,
+       FP_SITE_REPORT_MAX = 10 + 25 * FP_SITE_LIMIT + (24 + 2 * FP_SITE_LIMIT) * FP_SDWAN_MAX_PEERS };
+typedef struct {
+    uint64_t id;
+    char url[513];
+    const uint8_t *ticket;
+    size_t size;
+} fp_site_offer;
+
+/* Catalog connections are owned by the mesh. Static connections remain borrowed. */
+bool fp_site_mesh_install(fp_site_mesh *m, CURLM *multi, EVP_PKEY *key, const char *ca,
+                          const fp_site_offer *offers, unsigned count, bool refresh);
+fp_site_connection *fp_site_mesh_at(const fp_site_mesh *m, unsigned index);
+unsigned fp_site_mesh_count(const fp_site_mesh *m);
+void fp_site_mesh_suspend(fp_site_mesh *m);
+fp_site_connection *fp_site_mesh_selected(const fp_site_mesh *m, int owner, uint64_t now);
+size_t fp_site_mesh_report(fp_site_mesh *m, uint64_t revision, uint64_t now, uint8_t *out);
+void fp_site_mesh_hint(fp_site_mesh *m, const uint8_t *data, size_t len, uint64_t now);
+
+/* A NULL site keeps node grants and authenticated probes, with no WSS transport. */
 fp_site_mesh *fp_site_mesh_create(fp_site_connection *site, fp_site_receive receive, void *user);
 void fp_site_mesh_revoke(fp_site_mesh *m, uint64_t remote);
 void fp_site_mesh_reset(fp_site_mesh *m);

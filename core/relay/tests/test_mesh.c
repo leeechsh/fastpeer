@@ -14,8 +14,7 @@ static fastp2p_client *lab;
 static void cleanup_lab(void) {
     if (!lab) return;
     lab->running = 0;
-    fp_site_mesh_free(lab->site_mesh);
-    fp_site_destroy(lab->site);
+    free_client_sites(lab);
     EVP_PKEY_free(lab->enroll_key);
     if (lab->ws) {
         curl_multi_remove_handle(lab->multi, lab->ws);
@@ -452,6 +451,28 @@ static void check_selection(int via_node) {
     }
 }
 
+static void check_empty_catalog(void) {
+    uint8_t empty[17] = {0}, request[FP_SITE_REQUEST_SIZE], reply[66] = {0};
+    op_put64(empty, lab->site_revision + 1);
+    install_sites(lab, empty, sizeof(empty) - 1);
+    REQUIRE(lab->site);
+    install_sites(lab, empty, sizeof(empty));
+    REQUIRE(!lab->site && lab->site_mesh && lab->auto_site);
+    uint64_t now = mono();
+    REQUIRE(!await_site_start(lab, &lab->apps[mesh.peers[0].app_index], now));
+    REQUIRE(fp_site_mesh_request(lab->site_mesh, &mesh, lab->node_id, now, request) == 8);
+    memcpy(reply, request, 8);
+    op_put64(reply + 10, op_node_id(mesh.peers[0].node));
+    uint32_t local = htonl(mesh.address), remote = htonl(mesh.address ^ 3u);
+    memcpy(reply + 18, &local, 4);
+    memcpy(reply + 22, &remote, 4);
+    op_put64(reply + 26, 42);
+    fp_random(reply + 34, 32);
+    fp_site_mesh_apply(lab->site_mesh, &mesh, lab->node_id, now, reply, sizeof(reply));
+    REQUIRE(fp_site_mesh_grant(lab->site_mesh, &mesh, 0, now) == 42);
+    REQUIRE(!fp_site_mesh_ready(lab->site_mesh, &mesh, 0, now));
+}
+
 static void check_direct_policy(void) {
     app *a = &lab->apps[mesh.peers[0].app_index];
     tunnel *t = &lab->tunnels[0];
@@ -530,9 +551,12 @@ static void step(void) {
     service_gateway(lab);
     tick_sdwan(lab);
     report_sdwan(lab, mono());
-    struct curl_waitfd fds[2];
+    struct curl_waitfd fds[FP_SITE_LIMIT + 1];
     int events;
-    unsigned n=fp_site_waitfd(lab->site,&fds[0]);
+    unsigned n = 0;
+    for (unsigned i = 0; i < fp_site_mesh_count(lab->site_mesh); ++i)
+        if (fp_site_waitfd(fp_site_mesh_at(lab->site_mesh, i), &fds[n]))
+            ++n;
     if (lab->ws_connected)
         fds[n++]=(struct curl_waitfd){.fd=lab->ws_socket,.events=CURL_WAIT_POLLIN};
     REQUIRE(curl_multi_poll(lab->multi,fds,n,3,&events)==CURLM_OK);
@@ -613,6 +637,11 @@ int main(int argc,char **argv) {
     uint64_t start=mono(),next=0,done=0;
     uint8_t pkt[FP_SDWAN_MTU],seq=1;
     int ready=0, paused=0;
+#ifndef _WIN32
+    bool continuous = getenv("FASTPEER_TEST_TRAFFIC") != NULL;
+    uint64_t began = 0, last_echo = 0, max_gap = 0;
+    unsigned received = 0, sent = 0;
+#endif
     uint64_t epoch=0, renewal=0;
     while (mono()-start<45*NS) {
         step();
@@ -631,6 +660,43 @@ int main(int argc,char **argv) {
             reject_invalid_sources(sender);
             fprintf(stderr,"%s site path verified\n",lab->node);
         }
+#ifndef _WIN32
+        if (continuous) {
+            if (!began)
+                began = now;
+            if (sender && now >= next) {
+                next = now + 100 * MS;
+                make_packet(pkt, (uint8_t)++sent);
+                put_ip(pkt, sizeof(pkt));
+            }
+            if (get_ip(pkt) == 1280 && pkt[9] == 17) {
+                if (!sender) {
+                    for (int j = 0; j < 4; ++j) {
+                        uint8_t tmp = pkt[12+j]; pkt[12+j] = pkt[16+j]; pkt[16+j] = tmp;
+                    }
+                    for (int j = 0; j < 2; ++j) {
+                        uint8_t tmp = pkt[20+j]; pkt[20+j] = pkt[22+j]; pkt[22+j] = tmp;
+                    }
+                    pkt[26] = pkt[27] = 0;
+                    put_ip(pkt, sizeof(pkt));
+                }
+                if (last_echo && now - last_echo > max_gap)
+                    max_gap = now - last_echo;
+                last_echo = now;
+                ++received;
+            }
+            if (now - began > 31 * NS) {
+                fprintf(stderr, "%s continuous sent=%u received=%u max_gap_ms=%llu\n",
+                        lab->node, sent, received, (unsigned long long)(max_gap / MS));
+                REQUIRE(received > 250 && max_gap < 1800 * MS && now - last_echo < 2 * NS);
+                REQUIRE(lab->site_revision == 3 && lab->login_ok);
+                close(mesh.fd);
+                close(tun);
+                return 0;
+            }
+            continue;
+        }
+#endif
         if (sender && seq == 5 && !paused && getenv("FASTPEER_MESH_SOAK")) {
             paused = 1;
             next = now + (automatic ? 22 : 14) * NS;
@@ -704,8 +770,10 @@ int main(int argc,char **argv) {
     check_selection(1);
     check_selection(0);
     check_revocation(argv[3]);
-    if (automatic)
+    if (automatic) {
+        check_empty_catalog();
         check_direct_policy();
+    }
     close(mesh.fd);
     close(tun);
 #endif

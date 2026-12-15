@@ -22,9 +22,12 @@ typedef enum {
 enum { FP_SITE_QUEUE_DATA = 240, FP_SITE_HIGH = 128, FP_SITE_LOW = 64, FP_SITE_MIN_HIGH = 32 };
 typedef struct {
     unsigned depth, peak, high, low;
+    uint64_t tx_bytes, rx_bytes;
     uint64_t pauses, window_cuts, full, rejected, seal_failed, discarded;
 } fp_site_stats;
 fp_site_stats fp_site_queue_stats(const fp_site_connection *s);
+/* Encrypted, peer-to-peer RTT through this authenticated connection. */
+unsigned fp_site_rtt_ms(fp_site_connection *site, uint64_t remote, uint64_t now);
 bool fp_site_backpressured(const fp_site_connection *s);
 
 fp_site_connection *fp_site_create_auto(CURLM *multi, const fp_site_config *cfg, EVP_PKEY *key,

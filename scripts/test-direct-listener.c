@@ -420,6 +420,127 @@ static void mux_input(fastp2p_client *c, int i, fp_crypto *peer, uint8_t *msg, s
     tunnel_message(c, i, TUN_NODE_MUX, wire, used);
 }
 
+/* Pump the real sealed MUX frames between a consumer and a provider. */
+static void move_frame(tunnel *from, fastp2p_client *to) {
+    uint16_t main, sub;
+    uint8_t *body;
+    size_t n;
+    assert(op_frame_take(&from->tx, &main, &sub, &body, &n) == 1);
+    assert(main == 4 && sub == TUN_NODE_MUX);
+    tunnel_message(to, 0, sub, body, n);
+    free(body);
+}
+
+static void test_paired_move(opq *quic) {
+    fastp2p_client *a = calloc(1, sizeof(*a)), *r = calloc(1, sizeof(*r));
+    assert(a && r);
+    a->node_id = op_node_id("a");
+    r->node_id = op_node_id("r");
+    a->node_use = r->node_serve = true;
+    a->login_ok = a->ws_connected = r->login_ok = r->ws_connected = 1;
+    uint64_t now = mono();
+    uint8_t key[32] = {4}, request[FP_SITE_REQUEST_SIZE], reply[66] = {0};
+    fp_sdwan mesh = {0};
+    a->sdwan = &mesh;
+    mesh.peer_count = mesh.route_count = 1;
+    mesh.address = 0x0a000001;
+    mesh.routes[0] = (fp_sdwan_route){.network = mesh.address + 1, .bits = 32, .owner = 0};
+    strcpy(mesh.peers[0].node, "b");
+    a->site_mesh = fp_site_mesh_create(NULL, site_deliver, a);
+    assert(fp_site_mesh_request(a->site_mesh, &mesh, a->node_id, now, request) == 8);
+    memcpy(reply, request, 8);
+    op_put64(reply + 10, op_node_id("b"));
+    reply[18] = reply[22] = 10;
+    reply[21] = 1;
+    reply[25] = 2;
+    op_put64(reply + 26, 42);
+    memcpy(reply + 34, key, sizeof(key));
+    fp_site_mesh_apply(a->site_mesh, &mesh, a->node_id, now, reply, sizeof(reply));
+    assert(fp_site_mesh_grant(a->site_mesh, &mesh, 0, now) == 42);
+    tunnel *pa = &a->tunnels[0], *pr = &r->tunnels[0], *u = &a->tunnels[1], *v = &r->tunnels[1];
+    for (int i = 0; i < 4; ++i) {
+        tunnel *t = (i & 1 ? r : a)->tunnels + (i / 2);
+        tunnel_reset_empty(t);
+        t->state = T_ACTIVE;
+        t->transport = FASTP2P_TRANSPORT_QUIC;
+        t->quic = quic;
+        t->id = i < 2 ? 11 : 12;
+        t->peer_id = (i & 1 ? a : r)->node_id;
+        strcpy(t->peer, i & 1 ? "a" : "r");
+        t->site_verified_until = now + 10 * NS;
+        t->site_last_proof = now;
+        if (i < 2) {
+            t->keyed = t->key_acked = t->cert_checked = 1;
+            assert(!fp_crypto_init(&t->crypto, key, 11, a->node_id, r->node_id, i == 0));
+        }
+    }
+    u->relay_ready = v->relay_ready = u->relay_wait = u->keyed = 1;
+    strcpy(u->relay_peer, "b");
+    u->node_until = now + 10 * NS;
+    u->node_grant = 42;
+    u->session = v->node_pair = 100;
+    v->relay_link = 0;
+    r->relays[0] = (relay_link){.used = 1, .session = 100, .ta = 1, .tb = 2};
+    fp_node_permit *permit = &r->node_permits.permits[0];
+    permit->session = 100;
+    permit->expires = now + 10 * NS;
+    permit->joined[0] = permit->joined[1] = true;
+    assert(!fp_crypto_init(&u->crypto, key, 100, a->node_id, op_node_id("b"), 1));
+    u->crypto.tx_seq = 57;
+    u->crypto.rx_started = 1;
+    u->crypto.rx_max = 83;
+    fp_crypto saved = u->crypto;
+    pa->mux.capable = true;
+    mux_move_start(a, u, now);
+    assert(!op_buffer_size(&pa->tx)); /* FPM1 only */
+    pa->mux.movable = true;
+    a->relay_gap_until = now + NS;
+    mux_move_start(a, u, now + 100 * MS);
+    assert(!op_buffer_size(&pa->tx));
+    a->relay_gap_until = 0;
+    mux_move_start(a, u, now + 200 * MS);
+    permit->expires = now;
+    move_frame(pa, r);
+    assert(!op_buffer_size(&pr->tx) && !v->mux.carrier);
+    permit->expires = now + 10 * NS;
+    mux_move_start(a, u, now + 3 * NS);
+    move_frame(pa, r);
+    /* A recycled parent slot cannot confirm the old proposal. */
+    ++pa->id;
+    move_frame(pr, a);
+    --pa->id;
+    assert(!op_buffer_size(&pa->tx) && !u->mux.carrier);
+    mux_move_start(a, u, now + 5 * NS);
+    move_frame(pa, r);
+    move_frame(pr, a);
+    assert(!u->mux.carrier && !v->mux.carrier && u->mux.move.phase == FP_MUX_COMMIT);
+    /* Losing proof before commit leaves the working pair untouched. */
+    pr->site_verified_until = 0;
+    move_frame(pa, r);
+    move_frame(pr, a);
+    assert(!u->mux.carrier && !v->mux.carrier && !u->mux.move.phase);
+    pr->site_verified_until = now + 10 * NS;
+    mux_move_start(a, u, now + 6 * NS);
+    move_frame(pa, r);
+    move_frame(pr, a);
+    move_frame(pa, r);
+    assert(!u->mux.carrier && v->mux.carrier);
+    move_frame(pr, a);
+    assert(fp_mux_bound(&u->mux, 0, 11, 100) && fp_mux_bound(&v->mux, 0, 11, 100));
+    assert(!memcmp(&saved, &u->crypto, sizeof(saved)) && u->node_grant == 42);
+    assert(v->relay_link == 0 && r->relays[0].ta == 1 && r->relays[0].tb == 2);
+    assert(permit->joined[0] && permit->joined[1] && u->mux.drain_until && v->mux.drain_until);
+    assert(u->site_test_next == 0 && u->site_verified_until > now);
+    /* Carrier and old QUIC objects are borrowed from the listener fixture. */
+    pa->quic = pr->quic = u->quic = v->quic = NULL;
+    close_tunnel(a, 0, NULL);
+    close_tunnel(r, 0, NULL);
+    assert(!u->state && !v->state && !r->relays[0].used);
+    fp_site_mesh_free(a->site_mesh);
+    free(a);
+    free(r);
+}
+
 static void test_node_mux(opq *quic) {
     fastp2p_client *c = calloc(1, sizeof(*c));
     assert(c);
@@ -585,6 +706,7 @@ int main(void) {
     opq *dial = opq_dial_listener(tx, &dst.u.sa, dst.len, id, NULL);
     assert(dial && !opq_step(dial));
     test_node_mux(dial);
+    test_paired_move(dial);
     op_addr observed = {0};
     observed.len = sizeof(observed.u.storage);
     op_pollfd pfd = {rx, POLLIN, 0};

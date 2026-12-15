@@ -140,6 +140,11 @@ static void interop(char **argv) {
         pump(clients, deadline);
     CHECK(!verified(&ab) && !send_packet(a, &ab));
     CHECK(!fp_site_backpressured(a->site) && !fp_site_queue_stats(a->site).depth);
+    /* B's busy-path timeout must clear its old proof before A redials.
+     * The first packet after reconnect exercises reverse revalidation. */
+    while (verified(&ba))
+        pump(clients, deadline);
+    CHECK(!verified(&ab));
     while (!verified(&ab))
         pump(clients, deadline);
     CHECK(fp_site_epoch(a->site) == 2 && ab.crypto.tx_seq > sequence + FP_SITE_QUEUE_DATA);

@@ -12,7 +12,7 @@
 enum { CHANNELS = 32, QUEUE = FP_SITE_QUEUE_DATA + 16, BURST = 64 };
 
 typedef struct {
-    uint64_t remote, session, scope, next_check;
+    uint64_t remote, session, scope, next_check, sent_at, smoothed, busy_until;
     fp_peer *peer;
     fp_crypto *crypto;
     fp_site_receive receive;
@@ -156,7 +156,7 @@ static void invalidate(channel *p) {
         fp_peer_drop(p->peer, p->pending);
     }
     p->active = p->pending = (fp_peer_link){0};
-    p->next_check = 0;
+    p->busy_until = p->sent_at = p->smoothed = p->next_check = 0;
     p->initial_probe_seen = false;
 }
 
@@ -357,6 +357,19 @@ static bool selected(channel *p, uint64_t now) {
            fp_peer_select(p->peer, now).ref.kind == FP_PATH_SITE;
 }
 
+unsigned fp_site_rtt_ms(fp_site_connection *s, uint64_t remote, uint64_t now) {
+    channel *p = s && remote ? lookup(s, remote) : NULL;
+    if (!authorized(p, now) || !selected(p, now))
+        return 0;
+    return (unsigned)((p->smoothed + 999999) / 1000000);
+}
+
+static void note_traffic(channel *p, uint64_t now) {
+    if (now >= p->busy_until && !p->pending.binding)
+        p->next_check = now;
+    p->busy_until = now + 2 * SECOND;
+}
+
 bool fp_site_send(fp_site_connection *s, uint64_t remote, const uint8_t *packet,
                   size_t len, uint64_t now) {
     channel *p = s && remote ? lookup(s, remote) : NULL;
@@ -365,6 +378,7 @@ bool fp_site_send(fp_site_connection *s, uint64_t remote, const uint8_t *packet,
             ++s->stats.rejected;
         return false;
     }
+    note_traffic(p, now);
     return enqueue(s, p, FP_SITE_DATA, packet, len);
 }
 
@@ -373,6 +387,18 @@ static void probe(fp_site_connection *s, channel *p, uint64_t now) {
         invalidate(p);
         return;
     }
+    /* An active flow should not spend the entire idle lease on a silent
+     * connection. Keep the pending challenge for recovery, including WANs
+     * with an RTT above the normal probe interval. */
+    if (now < p->busy_until && p->active.binding && p->pending.binding) {
+        uint64_t deadline = 4 * p->smoothed + SECOND / 10;
+        if (deadline < SECOND / 2)
+            deadline = SECOND / 2;
+        if (now >= p->sent_at + deadline) {
+            fp_peer_drop(p->peer, p->active);
+            p->active = (fp_peer_link){0};
+        }
+    }
     if (now < p->next_check || s->count == QUEUE)
         return;
     uint64_t generation = p->peer->paths.slots[FP_PATH_SITE].latest + 1;
@@ -380,10 +406,14 @@ static void probe(fp_site_connection *s, channel *p, uint64_t now) {
     if (!fp_peer_begin(p->peer, link, now, now + 3 * SECOND))
         return;
     p->pending = link;
+    p->sent_at = now;
     p->next_check = now + 3 * SECOND;
     fp_random(p->challenge, sizeof(p->challenge));
-    if (!enqueue(s, p, FP_SITE_PROBE, p->challenge, sizeof(p->challenge)))
+    if (!enqueue(s, p, FP_SITE_PROBE, p->challenge, sizeof(p->challenge))) {
         fp_peer_drop(p->peer, link);
+        p->pending = (fp_peer_link){0};
+        p->next_check = now + SECOND / 5;
+    }
 }
 
 static bool dispatch(fp_site_connection *s, const uint8_t *msg, size_t n, uint64_t now) {
@@ -420,10 +450,10 @@ static bool dispatch(fp_site_connection *s, const uint8_t *msg, size_t n, uint64
         return true;
     }
     if (kind == FP_SITE_PROBE && len == sizeof(p->challenge)) {
-        /* Our first challenge may have preceded the remote grant. Put a
-         * fresh one ahead of our first reply on this ordered connection,
-         * so the peer can answer before it starts sending application data.
-         * Do this only once to avoid an endless exchange of challenges. */
+        /* The outstanding challenge may predate the peer's grant or WSS
+         * reconnect. Send a new challenge before replying so our proof
+         * returns ahead of the peer's first data. Once per unverified
+         * interval, otherwise simultaneous challenges could loop. */
         if (!p->initial_probe_seen && !fp_peer_accepts(p->peer, p->active, now)) {
             if (s->count > QUEUE - 2)
                 return true;
@@ -435,12 +465,19 @@ static bool dispatch(fp_site_connection *s, const uint8_t *msg, size_t n, uint64
     } else if (kind == FP_SITE_REPLY && len == sizeof(p->challenge) &&
                fp_equal(plain, p->challenge, len)) {
         fp_peer_link ingress = {p->pending.ref, s->epoch};
-        if (fp_peer_confirm(p->peer, p->pending, ingress, now, now + 30 * SECOND)) {
+        if (fp_peer_confirm(p->peer, p->pending, ingress, now, now + 3 * SECOND)) {
+            uint64_t sample = now > p->sent_at ? now - p->sent_at : 1;
+            /* A queued reply after a stall must not bias several seconds of
+             * fresh measurements. The gateway separately damps switchback. */
+            p->smoothed = p->smoothed ? (p->smoothed + sample) / 2 : sample;
+            p->initial_probe_seen = false;
             p->active = p->pending;
             p->pending = (fp_peer_link){0};
-            p->next_check = now + 10 * SECOND;
+            p->next_check = now + (now < p->busy_until ? SECOND / 5 : SECOND);
         }
     } else if (kind == FP_SITE_DATA && fp_peer_accepts(p->peer, p->active, now)) {
+        note_traffic(p, now);
+        s->stats.rx_bytes += len;
         p->receive(p->user, p->remote, plain, len);
     }
     return true;
@@ -514,8 +551,10 @@ static bool write_frames(fp_site_connection *s, uint64_t now) {
                 blocked = f->kind == FP_SITE_DATA;
                 break;
             }
-            if (f->kind == FP_SITE_DATA)
+            if (f->kind == FP_SITE_DATA) {
+                s->stats.tx_bytes += f->len - FP_SITE_OVERHEAD;
                 ++completed;
+            }
         }
         s->first = (s->first + 1) % QUEUE;
         --s->count;
