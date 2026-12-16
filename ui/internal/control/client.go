@@ -40,7 +40,21 @@ type NodeProvider struct {
 	Waiting, Paired, Packets, Bytes, Probes uint64
 }
 
+type Forward struct {
+	Name     string `json:"name"`
+	Bind     string `json:"bind"`
+	Listen   int    `json:"listen"`
+	Protocol string `json:"protocol"`
+	Peer     string `json:"peer"`
+	Host     string `json:"host"`
+	Port     int    `json:"port"`
+	Via      string `json:"via"`
+	State    string `json:"state,omitempty"`
+}
+
 type Status struct {
+	ForwardRevision                      string        `json:"forwardRevision,omitempty"`
+	Forwards                             []Forward     `json:"forwards,omitempty"`
 	Mode                                 string        `json:"mode,omitempty"`
 	SocksPort                            int           `json:"socksPort,omitempty"`
 	SocksListening                       bool          `json:"socksListening,omitempty"`
@@ -57,15 +71,19 @@ type Status struct {
 	Peers     []Peer
 }
 type Request struct {
-	Mode      string `json:"mode,omitempty"`
-	SocksPort int    `json:"socksPort,omitempty"`
-	Reconnect bool   `json:"reconnect,omitempty"`
-	Peer      string `json:"peer,omitempty"`
-	All       bool   `json:"all,omitempty"`
-	Op        string `json:"op"`
-	Host      string `json:"host,omitempty"`
-	Port      int    `json:"port,omitempty"`
-	Token     string `json:"token,omitempty"`
+	Action    string   `json:"action,omitempty"`
+	Revision  string   `json:"revision,omitempty"`
+	Index     int      `json:"index,omitempty"`
+	Rule      *Forward `json:"rule,omitempty"`
+	Mode      string   `json:"mode,omitempty"`
+	SocksPort int      `json:"socksPort,omitempty"`
+	Reconnect bool     `json:"reconnect,omitempty"`
+	Peer      string   `json:"peer,omitempty"`
+	All       bool     `json:"all,omitempty"`
+	Op        string   `json:"op"`
+	Host      string   `json:"host,omitempty"`
+	Port      int      `json:"port,omitempty"`
+	Token     string   `json:"token,omitempty"`
 }
 type Client struct {
 	Path       string
@@ -147,6 +165,7 @@ func (c Client) stream(ctx context.Context, req Request, consume func(Status) bo
 			return errors.New(msg.Error)
 		}
 		if view || msg.Status.ReadOnly {
+			msg.Status.Forwards, msg.Status.ForwardRevision = nil, ""
 			msg.Status.ReadOnly = true
 			msg.Status.Host, msg.Status.Port, msg.Status.Configured, msg.Status.SocksPort = "", 0, false, 0
 		}

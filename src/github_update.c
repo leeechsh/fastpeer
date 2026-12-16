@@ -359,6 +359,31 @@ static int child_done(fp_github_job *job, int cancel) {
 /* Full installations provision a protected copy of FastPeer next to the
  * service. Never look in PATH, the current directory or the user's desktop.
  * Return 0 only for a standalone CLI. A broken helper must fail closed. */
+#ifndef _WIN32
+/* Only the supervised user layout can invoke its adjacent CLI. Do not
+ * derive executable paths from gateway fields, HOME or the control socket. */
+static int user_helper(const char *own, char helper[4096]) {
+    const char suffix[] = "/fastpeer/standalone/fastp2p";
+    size_t n = strlen(own);
+    if (n < sizeof(suffix) || strcmp(own + n - sizeof(suffix) + 1, suffix))
+        return 0;
+    uid_t uid = geteuid();
+    struct stat st;
+    if (uid != getuid() || n >= 4095 || lstat(own, &st) || !S_ISREG(st.st_mode) ||
+        st.st_uid != uid || (st.st_mode & 0022))
+        return -1;
+    size_t dir = n - strlen("/fastp2p");
+    memcpy(helper, own, dir);
+    helper[dir] = 0;
+    if (lstat(helper, &st) || !S_ISDIR(st.st_mode) || st.st_uid != uid || (st.st_mode & 0077))
+        return -1;
+    strcpy(helper + dir, "/fastpeer");
+    if (lstat(helper, &st) || !S_ISREG(st.st_mode) || st.st_uid != uid || (st.st_mode & 0022))
+        return -1;
+    return 1;
+}
+#endif
+
 static int start_bundle(fp_github_job *job) {
     if (strncmp(job->tag, "fastpeer-v", 10)) return 0;
 #ifdef _WIN32
@@ -380,13 +405,23 @@ static int start_bundle(fp_github_job *job) {
 #else
     char own[4096];
     if (fp_update_own_path(own,sizeof(own))) return -1;
-    if (strcmp(own,"/usr/local/fastpeer/fastp2p")) return 0;
+    char adjacent[4096];
     const char *helper="/usr/local/fastpeer/fastpeer-update";
-    struct stat st;
-    if (lstat(helper,&st)) return errno==ENOENT ? 0 : -1;
-    if (!S_ISREG(st.st_mode) || st.st_uid || (st.st_mode & 0022) ||
-        lstat("/usr/local/fastpeer",&st) || !S_ISDIR(st.st_mode) || st.st_uid ||
-        (st.st_mode & 0022) || geteuid()) return -1;
+    char *operation="--gateway-update";
+    if (strcmp(own,"/usr/local/fastpeer/fastp2p")) {
+        const char *managed = getenv("FASTPEER_USER_MANAGED");
+        if (!managed || strcmp(managed,"1")) return 0;
+        int found = user_helper(own, adjacent);
+        if (found <= 0) return found;
+        helper = adjacent;
+        operation = "--user-gateway-update";
+    } else {
+        struct stat st;
+        if (lstat(helper,&st)) return errno==ENOENT ? 0 : -1;
+        if (!S_ISREG(st.st_mode) || st.st_uid || (st.st_mode & 0022) ||
+            lstat("/usr/local/fastpeer",&st) || !S_ISDIR(st.st_mode) || st.st_uid ||
+            (st.st_mode & 0022) || geteuid()) return -1;
+    }
     long limit=sysconf(_SC_OPEN_MAX);
     job->child=fork();
     if (job->child<0) return -1;
@@ -398,7 +433,7 @@ static int start_bundle(fp_github_job *job) {
             if (limit<0) _exit(46);
             for (long fd=3;fd<limit;++fd) close((int)fd);
         }
-        char *const args[]={(char *)helper,"--gateway-update",job->tag,NULL};
+        char *const args[]={(char *)helper,operation,job->tag,NULL};
         execv(helper,args);
         _exit(46);
     }

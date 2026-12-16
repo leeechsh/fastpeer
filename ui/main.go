@@ -5,6 +5,7 @@ import (
 
 	"github.com/leeechsh/fastpeer/ui/internal/control"
 	"github.com/leeechsh/fastpeer/ui/internal/service"
+	"github.com/leeechsh/fastpeer/ui/internal/userdaemon"
 	"github.com/nsgo-dev/nsgo/core"
 	"net"
 	"reflect"
@@ -89,7 +90,11 @@ func (m *model) manage(a service.Action) {
 		return
 	}
 	m.busy.Set(true)
-	m.notice.Set("正在等待管理员授权…")
+	if userdaemon.Dir() != "" {
+		m.notice.Set("正在管理用户后台…")
+	} else {
+		m.notice.Set("正在等待管理员授权…")
+	}
 	ctx := m.owner.Context()
 	run, check := runService, inspect
 	go func() {
@@ -273,6 +278,15 @@ func settings(cx *core.Scope, m *model) core.Node {
 
 func screen(cx *core.Scope, m *model) core.Node {
 	cx.OnKeyWith("mod+q", core.KeyOptions{When: core.KeyAlways}, cx.Quit)
+	forwards := core.NewSignal(cx, false)
+	return core.Show{When: forwards.Get, Then: func(scope *core.Scope) core.Node {
+		return forwardScreen(scope, m, func() { forwards.Set(false) })
+	}, Else: func(scope *core.Scope) core.Node {
+		return connectionScreen(scope, m, func() { forwards.Set(true) })
+	}}
+}
+
+func connectionScreen(cx *core.Scope, m *model, openForwards func()) core.Node {
 	return core.Scroll{Class: "flex-1", Children: []core.Node{core.View{Class: "p-4 gap-2", Children: []core.Node{
 		core.Text{Content: productLabel, Class: "text-xl font-semibold"},
 		core.Text{ContentFunc: func() string { return stateText(m.state.Get(), m.svc.Get()) }},
@@ -281,6 +295,9 @@ func screen(cx *core.Scope, m *model) core.Node {
 		}},
 		core.Show{When: func() bool { return m.state.Get().LocalIP != "" }, Then: func(*core.Scope) core.Node {
 			return core.Text{ContentFunc: func() string { return localIPText(m.state.Get()) }}
+		}},
+		core.Show{When: func() bool { return canForward(m.state.Get()) }, Then: func(*core.Scope) core.Node {
+			return button("forwards", func() string { return "管理端口转发" }, openForwards)
 		}},
 		core.Show{When: func() bool { return canEdit(m.state.Get()) },
 			Then: func(scope *core.Scope) core.Node { return settings(scope, m) },
@@ -348,10 +365,12 @@ func screen(cx *core.Scope, m *model) core.Node {
 							button("service-stop", func() string { return "停止后台服务" }, func() { m.manage(service.Stop) }),
 						}}
 					}},
-					core.View{Class: "flex-row gap-2", Children: []core.Node{
-						button("service", func() string { return installLabel(m.svc.Get()) }, func() { m.manage(service.Install) }),
-						button("uninstall", func() string { return "卸载后台服务" }, func() { m.manage(service.Uninstall) })}},
-					core.Text{Content: "卸载会保留配置和节点身份，重新安装后可直接连接。"},
+					core.Show{When: func() bool { return userdaemon.Dir() == "" }, Then: func(*core.Scope) core.Node {
+						return core.View{Class: "gap-2", Children: []core.Node{core.View{Class: "flex-row gap-2", Children: []core.Node{
+							button("service", func() string { return installLabel(m.svc.Get()) }, func() { m.manage(service.Install) }),
+							button("uninstall", func() string { return "卸载后台服务" }, func() { m.manage(service.Uninstall) })}},
+							core.Text{Content: "卸载会保留配置和节点身份，重新安装后可直接连接。"}}}
+					}},
 				}}
 			}},
 		core.Text{Content: "退出界面不会断开连接。终端用 Tab 切换，Enter 确认，Ctrl+Q 退出。"}}}}}

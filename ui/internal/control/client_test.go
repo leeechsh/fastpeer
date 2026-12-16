@@ -66,6 +66,7 @@ func TestViewerFallback(t *testing.T) {
 					for _, state := range []string{"online", "stopped"} {
 						enc.Encode(map[string]any{"ok": true, "status": Status{
 							State: state, Host: "private.invalid", Port: 27183, Configured: true,
+							ForwardRevision: "private", Forwards: []Forward{{Name: "shell"}},
 							Peers: []Peer{{Name: "visible"}},
 						}})
 						if req.Op != "watch" {
@@ -91,7 +92,7 @@ func TestViewerFallback(t *testing.T) {
 		}
 	}
 	listen(c.statusPath)
-	for _, op := range []string{"configure", "connect", "disconnect", "unknown"} {
+	for _, op := range []string{"configure", "connect", "disconnect", "forward", "unknown"} {
 		if c.Do(ctx, Request{Op: op, Token: "sentinel"}) == nil {
 			t.Fatalf("forwarded %s", op)
 		}
@@ -118,7 +119,7 @@ func TestViewerFallback(t *testing.T) {
 		t.Fatal("missing updates or disconnect")
 	}
 	for _, s := range seen {
-		if !s.ReadOnly || s.Host != "" || s.Port != 0 || s.Configured {
+		if !s.ReadOnly || s.Host != "" || s.Port != 0 || s.Configured || s.ForwardRevision != "" || len(s.Forwards) != 0 {
 			t.Fatal("viewer gained access")
 		}
 	}

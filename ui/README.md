@@ -1,16 +1,48 @@
-# FastPeer 0.4.0 开发版
+# FastPeer 0.4.2
 
 界面是独立的 Go 模块，使用 NSGo v0.6.0。Windows 与 macOS 使用系统托盘，Linux 使用终端界面。网络由 C 服务负责，安装包附带配套的 FastP2P C 核心。界面版本由 `ui/VERSION` 定义。设置显示已安装后台的版本，界面单独升级不会改变 Token、节点身份或后台的发布标签。
 
 ## 接入模式
 
-默认使用 TUN。macOS、Windows 托盘及连接设置、Linux 终端界面均可切到无 TUN。应用需使用本机 SOCKS5（默认 `127.0.0.1:1080`，本机所有用户可免密使用）。切换会断开现有业务并按原连接状态重新登录。选择会在本机保存。查看[切换说明与普通用户前台用法](../docs/no-tun.zh-CN.md)。
+默认使用 TUN。macOS、Windows 托盘及 Linux 终端界面均可切到无 TUN 用户态组网。Mesh 对端可直接 Ping 本机并按网关授权访问本机 TCP 和 UDP 服务。本机应用通过 SOCKS5 主动访问其他节点（默认 `127.0.0.1:1080`，本机所有用户可免密使用）。切换会中断已有连接并保存选择。查看[入站授权和普通用户前台用法](../docs/no-tun.zh-CN.md)。
 
 ```sh
 fastpeer mode
 fastpeer mode no-tun --port 1080 --reconnect
 fastpeer mode tun --reconnect
 ```
+
+## 后台管理
+
+系统服务和 Linux 用户后台使用相同的连接、状态、模式和转发命令。可使用 `fastpeer start`、`fastpeer stop`、`fastpeer restart`、`fastpeer logs` 与 `fastpeer logs -f`。管理系统服务或读取系统日志可能需要额外权限。执行 `disconnect` 只断开组网，执行 `stop` 则停止后台并保留上次连接意愿。
+
+Linux 用户安装的界面和核心位于 `~/.local/share/fastpeer/standalone/`。运行其中的 `fastpeer` 可打开终端界面。它只使用同目录的 `control.sock`。启动器通过独立会话托管核心，核心异常退出后重试，停止时仅向自己的子进程发送信号。用户安装不需要 sudo，容器重启后需重新执行 `fastpeer start`。详见[用户后台说明](../docs/no-tun.zh-CN.md#用户后台管理)。
+
+## 端口转发
+
+macOS、Windows 从托盘打开「端口转发…」，也可在连接设置或 Linux 终端界面选择「管理端口转发」。点击「添加转发」，选择目标节点，填写本机端口和目标端口。目标主机由对端访问，默认的 `127.0.0.1` 表示对端自己。规则列表可编辑、停用、启用或确认删除。
+
+例如从 Mac 访问无 TUN 容器内的 SSH。将 `example-node` 换成实际节点名。macOS 可使用 `/Applications/FastPeer.app/Contents/MacOS/fastpeer` 作为命令路径。
+
+```sh
+fastpeer forward list
+fastpeer forward add dev-ssh --listen 2222 --peer example-node --port 22
+ssh -p 2222 root@127.0.0.1
+```
+
+已有同名规则时直接编辑。以下命令分别展示修改、停用、启用和删除。
+
+```sh
+fastpeer forward edit dev-ssh --listen 2223 --via quic
+fastpeer forward disable dev-ssh
+fastpeer forward enable dev-ssh
+fastpeer forward delete dev-ssh
+```
+
+- 默认 `--protocol tcp --via tcp --bind 127.0.0.1 --host 127.0.0.1`。业务协议可选 TCP 或 UDP，隧道可选 TCP 或 QUIC。支持本机回环 `127.0.0.1` 或 `::1`，本机端口范围 1024–65535。回环端口也能被本机其他账户访问。手工配置的非回环规则仍会显示，可停用或删除，重新启用前需改成回环监听。
+- `forward list` 展示规则自己的监听及隧道状态。直连或中继表示隧道就绪，目标服务是否可用仍需实际连接验证。旧规则重名时用带引号的编号，例如 `fastpeer forward edit '#2' --name dev-ssh`。
+- 修改保存在本机配置的 `apps`，在线时立即应用，无需断开组网或重启服务。仅改名保留现有流，修改路径、停用或删除会关闭该规则的流。断开时保存，下次连接生效。若另一窗口已修改规则，请重新打开编辑器。
+- 需要更新发起端的界面和后台服务。只读账户看不到转发详情，旧后台不显示入口。对端可继续运行支持传统转发的核心，包括无 TUN 前台实例。独立的 `fastp2p run --no-tun` 前台进程本身不提供本机管理接口。
 
 ## 安装和管理后台服务
 
@@ -161,7 +193,7 @@ FASTP2P_UI_SOCKET="$HOME/.fastp2p-ui-preview/control.sock" ./fastpeer
 | 身份 | 可用操作 |
 | --- | --- |
 | 本机普通用户 | 查看本机状态、节点名、对端名称、虚拟 IP 和链路类型。界面隐藏网关地址、Token 表单、连接开关和服务管理按钮 |
-| `fastpeer` 组成员 | 另可连接、断开、更换网关及设置 Token。已保存的 Token 不回传 |
+| `fastpeer` 组成员 | 另可管理端口转发、连接、断开、更换网关及设置 Token。已保存的 Token 不回传 |
 | root | 另可启动、停止、安装、更新和卸载后台服务 |
 
 临时管理可以使用 `sudo fastpeer`。在普通用户的 TUI 中，启停操作可以使用已有的 sudo 授权；需要交互输入密码时，界面会显示对应的 sudo 命令。需要长期授权时，由管理员将指定用户加入 `fastpeer` 组并让其重新登录。移除权限后须结束仍携带该组的旧登录会话。旧安装曾自动给安装者授权，升级保留这些成员。共享服务器上的所有本机用户都能看到上表的只读信息。
@@ -177,7 +209,7 @@ FASTP2P_UI_SOCKET="$HOME/.fastp2p-ui-preview/control.sock" ./fastpeer
 | 本机接口 | 可连接的账户 | 后台允许的操作 |
 | --- | --- | --- |
 | `status.sock` | 本机 Users 组、管理员、SYSTEM | 仅限 `status` 和 `watch`。显示本机状态、节点名称、本机与对端的组网 IP 和链路类型，隐藏网关地址、端口和凭据配置情况 |
-| `control.sock` | SYSTEM、已提权的管理员、本机 `FastPeer Operators` 组、本机所有者 | 另可连接、断开、修改网关和设置 Token。已保存的 Token 不回传 |
+| `control.sock` | SYSTEM、已提权的管理员、本机 `FastPeer Operators` 组、本机所有者 | 另可管理端口转发、连接、断开、修改网关和设置 Token。已保存的 Token 不回传 |
 
 两个接口都位于 `%ProgramFiles%\fastp2p`。Windows AF_UNIX 流连接需要套接字文件写权限，服务仅在状态套接字上授予 Users 读写权限。服务按接受连接的接口固定权限，即使请求里声称是管理员也无法通过状态接口写入。托盘优先尝试管理接口，连接失败时仅将状态查询和订阅转向只读接口。显式指定 `FASTP2P_UI_SOCKET` 的独立实例不回退到系统服务。
 
@@ -191,7 +223,7 @@ cslee.8 只有管理接口。不要手工向 Users 或 Everyone 开放 `control.
 
 已安装的新版 C 服务启动时建立本机流套接字。macOS 默认使用 `/private/var/fastpeer/control.sock`，其目录由 root 管理。Linux 默认使用 `/var/run/fastpeer-control.sock`。macOS 对系统管理员组开放，服务还按对端 UID 检查身份；Linux 系统服务在连接时获取内核提供的身份，根据操作分别授权。Windows 10/11 使用 WinSock AF_UNIX，按两个套接字的文件 ACL 和各自允许的命令鉴权；可用本地 `FastPeer Operators` 组向指定用户授权。授予操作权限意味着允许该用户改变整台设备的网关和网络连接。
 
-接口只接受有界的 JSON 行，操作为 `status`、`watch`、`configure`、`connect`、`disconnect`，Windows 状态接口另有 `claim`。状态和错误响应均不返回凭据。Unix 配置是权限 0600 的文件，Windows 复用已有 DPAPI 配置读写。连接意图保存在配置旁的 `.ui-state` 文件。界面通过单个订阅接收状态；仅当有订阅者且网络实例正在运行时，服务最多每秒比较一次状态，发生变化才发送。不要把控制套接字转发到网络。
+接口只接受有界的 JSON 行，操作包括 `status`、`watch`、`configure`、`connect`、`disconnect`、`setMode` 和 `forward`，Windows 状态接口另有 `claim`。只有管理端收到 `forwards` 和 `forwardRevision`。修改请求携带读到的规则版本，按从 1 起的编号定位已有规则。状态和错误响应均不返回凭据。Unix 配置是权限 0600 的文件，Windows 复用已有 DPAPI 配置读写。连接意图保存在配置旁的 `.ui-state` 文件。界面通过单个订阅接收状态；规则修改成功后订阅者会收到新的状态。不要把控制套接字转发到网络。
 
 ## 验证
 
@@ -203,7 +235,7 @@ ctest --test-dir /path/to/build -R '^(control-access|local-control)$' --output-o
 # Windows 管理员终端，使用临时目录和内存配置，不安装服务
 ctest --test-dir build/windows -R '^control-windows$' --output-on-failure
 python3 ../scripts/test-installer.py       # 安装脚本，用替身程序，不联网也不需要 root
-python3 scripts/test_control.py --core /path/to/fastp2p --gateway /path/to/test-gateway
+python3 scripts/test_control.py --core /path/to/fastp2p --cli /path/to/fastpeer --gateway /path/to/test-gateway
 python3 scripts/bench_build.py /tmp/new-build-results macos-arm64 linux-amd64
 python3 scripts/bench_idle.py --ui /path/to/ui --core /path/to/fastp2p --seconds 120
 ```

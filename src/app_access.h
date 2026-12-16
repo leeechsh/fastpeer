@@ -1,5 +1,6 @@
 #ifndef FP_APP_ACCESS_H
 #define FP_APP_ACCESS_H
+#include <stdbool.h>
 #include "fastp2p.h"
 #include "platform.h"
 #include "wire.h"
@@ -14,10 +15,17 @@ typedef struct {
 typedef struct {
     fp_access_rule rules[FP_ACCESS_LISTENERS];
     unsigned count;
+    struct {
+        char peer[32];
+        uint16_t port;
+        bool udp;
+    } inbound[FP_ACCESS_LISTENERS];
+    unsigned inbound_count;
 } fp_access_config;
 typedef struct fp_access fp_access;
 
 int fp_access_add(fp_access_config *, fp_access_kind, const char *spec);
+int fp_access_allow(fp_access_config *, bool udp, const char *spec);
 fp_access *fp_access_open(fastp2p_client *, const fp_access_config *);
 uint16_t fp_access_port(const fp_access *, unsigned index);
 void fp_access_pump(fp_access *);
@@ -29,6 +37,9 @@ typedef struct {
     char peer[32];
 } fp_access_target;
 int fp_access_lookup(const fastp2p_client *, const char *host, fp_access_target *);
+int fp_access_source(const fastp2p_client *, uint32_t src, uint32_t dst, fp_access_target *,
+                     bool udp, uint16_t port, bool *granted);
+int fp_access_connected(op_socket);
 struct curl_waitfd;
 typedef unsigned (*fp_access_wait_fn)(void *, struct curl_waitfd *, unsigned);
 int fp_access_bind(fastp2p_client *, fastp2p_ip_read_fn, fastp2p_ip_write_fn,

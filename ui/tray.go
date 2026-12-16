@@ -106,11 +106,17 @@ func trayApp(cx *core.Scope) {
 			} else if canEdit(s) {
 				lbl, op := action(s)
 				rows = append(rows, desktop.MenuItem{Label: lbl, Disabled: busy || !s.Configured, OnSelect: func() { m.send(cx, control.Request{Op: op}, nil) }})
+				if canForward(s) {
+					rows = append(rows, desktop.MenuItem{Label: "端口转发…", OnSelect: func() {
+						desktop.OpenWindow(cx, desktop.WindowOptions{Title: "FastPeer · 端口转发", Key: "forwards", Width: 520, Height: 680},
+							func(scope *core.Scope) core.Node { return forwardScreen(scope, m, nil) })
+					}})
+				}
 				if hasModes(s) {
 					rows = append(rows, desktop.MenuItem{Label: switchLabel(s) + "…", Disabled: busy, OnSelect: func() {
 						description := "恢复使用系统虚拟网卡，关闭本机 SOCKS5。"
 						if s.Mode == "tun" {
-							description = fmt.Sprintf("在 127.0.0.1:%d 开启免密 SOCKS5。本机其他用户也能使用。应用需单独设置代理。", s.SocksPort)
+							description = fmt.Sprintf("在 127.0.0.1:%d 开启免密 SOCKS5。本机其他用户也能使用。Mesh 对端可 Ping 本机，并按网关授权访问本机服务。", s.SocksPort)
 						}
 						if s.Wanted {
 							description += " 切换会中断现有连接，客户端将自动重连。"

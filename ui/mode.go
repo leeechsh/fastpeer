@@ -80,7 +80,7 @@ func modeSettings(cx *core.Scope, m *model, field string) core.Node {
 		m.send(cx, control.Request{Op: "setMode", Mode: "no-tun", SocksPort: p, Reconnect: s.Wanted}, nil)
 	}
 	return core.View{Class: "gap-1", Children: []core.Node{
-		core.Text{Content: "无 TUN 仅供应用代理。本机所有用户均可免密使用。", Class: "text-sm"},
+		core.Text{Content: "无 TUN 模式下，本机所有用户均可免密使用 SOCKS5。Mesh 对端可 Ping 本机，并按网关授权访问本机服务。", Class: "text-sm"},
 		core.View{Class: "flex-row gap-2 items-center", Children: []core.Node{
 			core.Text{Content: "SOCKS5 端口"},
 			core.Input{TestID: "socks-port", Value: port.Get, OnChange: port.Set, MaxLength: 5, Class: "w-20 " + field},

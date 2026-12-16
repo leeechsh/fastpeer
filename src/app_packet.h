@@ -20,4 +20,6 @@ typedef struct {
  * ports and sequence numbers are host order. No fragments or IP options. */
 int fp_segment_decode(fp_segment *s, const uint8_t *packet, size_t length);
 int fp_segment_encode(const fp_segment *s, uint8_t *packet, size_t capacity);
+int fp_echo_reply(const uint8_t *request, size_t length, uint8_t reply[FP_SDWAN_MTU],
+                  uint32_t *src, uint32_t *dst);
 #endif

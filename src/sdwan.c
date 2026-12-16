@@ -102,6 +102,30 @@ static int sdwan_reject(char *why, size_t why_len, const char *reason) {
     return -1;
 }
 
+static int parse_services(fp_sdwan_peer *peer, json_object *rules) {
+    if (!json_object_is_type(rules, json_type_array) ||
+        json_object_array_length(rules) > FP_USERSPACE_SERVICES)
+        return -1;
+    for (size_t i = 0; i < json_object_array_length(rules); ++i) {
+        const char *rule = string_value(json_object_array_get_idx(rules, i));
+        if (!rule || (strncmp(rule, "udp:", 4) && strncmp(rule, "tcp:", 4)))
+            return -1;
+        const char *p = rule + 4;
+        unsigned port = 0;
+        if (strcmp(p, "*")) {
+            if (!*p || *p == '0')
+                return -1;
+            for (; *p; ++p)
+                if (*p < '0' || *p > '9' || (port = port * 10 + (*p - '0')) > 65535)
+                    return -1;
+        }
+        peer->services[i].udp = rule[0] == 'u';
+        peer->services[i].port = (uint16_t)port;
+        ++peer->service_count;
+    }
+    return 0;
+}
+
 int fp_sdwan_parse(fp_sdwan *state, json_object *config, char *why, size_t why_len) {
     *state = (fp_sdwan){.fd = -1, .center_index = FP_SDWAN_NO_ROUTE};
     if (!json_object_is_type(config, json_type_object))
@@ -228,6 +252,9 @@ int fp_sdwan_parse(fp_sdwan *state, json_object *config, char *why, size_t why_l
                 return -1;
             }
         strcpy(state->peers[i].node, name);
+        if (json_object_object_get_ex(peer, "Userspace", &value) &&
+            parse_services(&state->peers[i], value))
+            return sdwan_reject(why, why_len, "invalid peer Userspace permission");
         state->peers[i].app_index = -1;
     }
     state->peer_count = (unsigned)json_object_array_length(peers);

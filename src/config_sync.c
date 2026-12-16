@@ -323,6 +323,36 @@ done:
     if(next)json_object_put(next);
     return result;
 }
+json_object *fp_config_sync_apps(void) {
+    return get(sync_state.active, "apps");
+}
+
+/* Local edits must not impersonate a gateway revision or race its rollback.
+ * Stage sockets first, then atomically save, then swap only the affected rules. */
+const char *fp_config_sync_apply_apps(fastp2p_client *client, json_object *profile, json_object *apps) {
+    if (!sync_state.active || sync_state.pending || sync_state.reload)
+        return "正在应用网关配置，请稍后重试";
+    if (!section_equal(profile, sync_state.active, "apps") ||
+        !section_equal(profile, sync_state.active, "socks5"))
+        return "本地配置已被其他程序修改，请重新连接后再试";
+    json_object_object_add(profile, "apps", json_object_get(apps));
+    fp_rule_update *rules = NULL;
+    int rc = fp_client_rules_prepare(client, json_object_to_json_string_ext(profile, JSON_C_TO_STRING_PLAIN), &rules);
+    if (rc == FASTP2P_EIO)
+        return "无法监听本机端口，请检查端口占用或权限";
+    if (rc == FASTP2P_ELIMIT)
+        return "已达到转发规则或组网节点数量上限";
+    if (rc)
+        return "无法应用转发规则，请检查端口冲突、节点名和目标地址";
+    if (save(sync_state.path, profile)) {
+        fp_client_rules_abort(rules);
+        return "无法保存配置，已保留原有规则";
+    }
+    fp_client_rules_commit(rules);
+    json_object_object_add(sync_state.active, "apps", json_object_get(apps));
+    return NULL;
+}
+
 int fp_config_sync_persist_node(const char *node) {
     if (!sync_state.path[0] || !node || !*node)
         return -1;

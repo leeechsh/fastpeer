@@ -18,17 +18,38 @@ import (
 	"github.com/leeechsh/fastpeer/ui/internal/control"
 	"github.com/leeechsh/fastpeer/ui/internal/manifest"
 	"github.com/leeechsh/fastpeer/ui/internal/service"
+	"github.com/leeechsh/fastpeer/ui/internal/userdaemon"
 )
 
 // The backup never contains settings, keys, sockets or service definitions.
 type layout struct {
 	dir, app, profile, core, ui, helper string
+	personal                            bool
+}
+
+// The user CLI performs its own transaction. Never pass a user directory
+// to the privileged worker or invoke a system manager for this layout.
+func localLayout() layout {
+	if dir := userdaemon.Dir(); dir != "" {
+		return layout{dir: dir, profile: filepath.Join(dir, "user.json"), core: "fastp2p", ui: "fastpeer", helper: "fastpeer", personal: true}
+	}
+	return installed()
+}
+
+func (l layout) check(path string) error {
+	if l.personal {
+		return userdaemon.Trusted(path)
+	}
+	return trusted(path)
 }
 
 func (l layout) path(name string) string  { return filepath.Join(l.dir, name) }
 func (l layout) state(name string) string { return l.path(filepath.Join(".fastpeer-state", name)) }
 func (l layout) files() []string {
 	ui := l.path(l.ui)
+	if l.personal {
+		return []string{ui, l.path(l.core)}
+	}
 	if l.app != "" {
 		ui = l.app
 	}
@@ -41,6 +62,9 @@ func (l layout) uiPath(dir string) string {
 	return filepath.Join(dir, l.ui)
 }
 func (l layout) client() control.Client {
+	if l.personal {
+		return control.Client{Path: l.path("control.sock")}
+	}
 	switch runtime.GOOS {
 	case "darwin":
 		return control.Client{Path: "/private/var/fastpeer/control.sock"}
@@ -76,7 +100,7 @@ func probe(file string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 func Current() string {
-	l := installed()
+	l := localLayout()
 	if !filepath.IsAbs(l.dir) {
 		return ""
 	}
@@ -84,6 +108,14 @@ func Current() string {
 }
 
 func (l layout) prepare(stage string) error {
+	if l.personal {
+		for _, file := range []string{l.core, l.ui} {
+			if err := os.Chmod(filepath.Join(stage, file), 0700); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	if l.app != "" {
 		if err := copyProgram(filepath.Join(stage, macBins, l.core), filepath.Join(stage, l.core)); err != nil {
 			return err
@@ -143,7 +175,10 @@ func (l layout) validate(dir, tag string) error {
 		}
 	}
 	expected := "FastPeer " + service.ShortTag(tag)
-	if !sameFileContent(l.uiPath(dir), filepath.Join(dir, l.helper)) || probe(filepath.Join(dir, l.helper), "--version") != expected {
+	if l.personal && probe(l.uiPath(dir), "--user-abi") != "1" {
+		return errors.New("候选版本不支持用户后台，未替换程序")
+	}
+	if (!l.personal && !sameFileContent(l.uiPath(dir), filepath.Join(dir, l.helper))) || probe(filepath.Join(dir, l.helper), "--version") != expected {
 		return errVerify
 	}
 	return nil
@@ -307,7 +342,11 @@ func (l layout) apply(target string, notify func() error) error {
 	// A gateway order is acknowledged over its control connection. Manual
 	// updates use local service readiness even during a gateway outage.
 	requireLogin := notify != nil
-	life := l.lifecycle(func(tag string, wanted bool) error { return l.healthy(tag, wanted, requireLogin) })
+	ready := func(tag string, wanted bool) error { return l.healthy(tag, wanted, requireLogin) }
+	life := lifecycle{start: userdaemon.Start, stop: userdaemon.Stop, ready: ready}
+	if !l.personal {
+		life = l.lifecycle(ready)
+	}
 	if _, e := os.Lstat(l.state("pending")); e == nil {
 		if err := l.restore(life); err != nil {
 			return fmt.Errorf("恢复中断的更新失败：%w", err)
@@ -318,7 +357,7 @@ func (l layout) apply(target string, notify func() error) error {
 	}
 	l.cleanup()
 	for _, file := range l.files() {
-		if err := trusted(file); err != nil {
+		if err := l.check(file); err != nil {
 			return err
 		}
 	}

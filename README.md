@@ -30,6 +30,8 @@ curl -fsSL 'https://gh.cslee.cc/fastpeer/install' | bash
 
 The installer selects the latest stable package for your architecture, tries the mirror first, falls back to GitHub, and checks the SHA-256 digest. To download and verify only, replace the final `| bash` with `| bash -s -- --dry-run` or append `-DryRun` in PowerShell. The default TUN mode requires privileges to create a virtual adapter. Linux containers using TUN need access to `/dev/net/tun` and `CAP_NET_ADMIN`.
 
+The Linux installer defaults to `--mode auto` and falls back to local SOCKS5 if TUN is unavailable. Use `--mode tun` to require an adapter or `--mode no-tun` to skip the probe. A fresh installation without a service manager uses the current account. The installer runs a user daemon with the same CLI as the system service. To explicitly choose this on a container, replace `| bash` above with `| bash -s -- --user --no-tun` and enter the enrollment code when prompted. **Other local users can access the unauthenticated loopback proxy.** Stop the old foreground instance before upgrading with a fresh installer.
+
 When migrating from a legacy `cslee` or `0.1.x` release, use its matching uninstaller first. Keep a second way to reach remote machines during migration.
 
 ## Connect your first two devices
@@ -49,13 +51,13 @@ For individual services, see the [TCP/UDP port forwarding](config.example.json) 
 
 ### Connect without TUN
 
-With the 0.4.0 UI and core installed together, switch to no-TUN mode in the macOS or Windows tray or the Linux terminal UI. Point your app at the SOCKS5 proxy on `127.0.0.1:1080`. Let the proxy resolve peer names. To reach a peer running an HTTP service on port 8080, try this command.
+With the matching UI and core installed together, switch to no-TUN mode in the macOS or Windows tray or the Linux terminal UI. Point your app at the SOCKS5 proxy on `127.0.0.1:1080`. Let the proxy resolve peer names. To reach a peer running an HTTP service on port 8080, try this command.
 
 ```bash
 curl --proxy socks5h://127.0.0.1:1080 http://10.10.10.40:8080/
 ```
 
-This mode supports outbound connections to overlay peers. It adds no system routes and does not support system `ping` or inbound connections from peers. **Other local users can use this proxy without a password.** Switching modes interrupts active connections and reconnects with the same identity. To run the core in the foreground as a regular user or configure local TCP and UDP forwards, see the [no-TUN guide (Chinese)](docs/no-tun.zh-CN.md).
+FastPeer 0.4.2 supports userspace IPv4 networking. Mesh peers can ping the overlay IP and reach TCP and UDP services allowed by FastPeer gateway 1.14.0 or later. Outbound apps still use a proxy or local forwards because this mode adds no system routes. **Other local users can use SOCKS5 without a password.** Switching modes interrupts active connections and reconnects with the same identity. See the [no-TUN guide (Chinese)](docs/no-tun.zh-CN.md).
 
 ## How FastPeer chooses a path
 
@@ -77,6 +79,8 @@ A private site may be ready first. Clients can switch between sites as availabil
 | --- | --- |
 | 0.3.0 | Multiple sites, relay nodes, and shared QUIC connections. Providers on this version support up to four pairs |
 | [0.3.1](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.3.1/ui/releases/0.3.1.md) | Rechecks mappings on the UDP punch socket when DNS returns a Fake-IP or the network has multiple public addresses. Pairs on demand and can release a pair after 45 idle seconds if another path is available. With gateway 1.10.0 or later, providers can accept up to 64 configured pairs, subject to CPU and bandwidth |
+| [0.4.2](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.4.2/ui/releases/0.4.2.md) | Userspace inbound networking, live port forwarding and a Linux user daemon |
+| [0.4.1](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.4.1/ui/releases/0.4.1.md) | Report application and device names to the gateway |
 | [0.4.0](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.4.0/ui/releases/0.4.0.md) | Switch between TUN and no-TUN modes. Apps can reach peers through SOCKS5 or local TCP and UDP forwards |
 
 Check the [release page](https://github.com/leeechsh/fastpeer/releases/latest) for the version the installer serves. If a test build shares the same version number, install the official package manually. To build a release yourself, check out its tag. The source on `main` can differ from a release.

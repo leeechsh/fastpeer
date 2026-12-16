@@ -21,6 +21,13 @@ var (
 )
 
 func handleWorker() {
+	if handled, err := userEntry(os.Args[1:]); handled {
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	if handled, code := updater.Worker(os.Args[1:]); handled {
 		os.Exit(code)
 	}

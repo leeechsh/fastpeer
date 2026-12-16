@@ -136,6 +136,50 @@ func TestFormActions(t *testing.T) {
 		t.Fatal("bad TUN request")
 	}
 
+	// A service snapshot drives the rule list, with an isolated editor draft.
+	if app.Exists("id:forwards") {
+		t.Fatal("older service advertised forward management")
+	}
+	s := control.Status{State: "online", Configured: true, Wanted: true, ForwardRevision: "first", Peers: []control.Peer{{Name: "sample-peer"}}}
+	publish(s)
+	app.WaitUntil(time.Second, func() bool { return app.Exists("id:forwards") && app.Exists("text:操作已提交") })
+	app.Press("id:forwards")
+	app.Press("id:forward-add")
+	app.Type("id:forward-name", "auto-ssh")
+	app.Type("id:forward-listen", "2222")
+	app.Press("id:forward-choose")
+	app.Press("id:forward-peer-sample-peer")
+	app.Type("id:forward-port", "22")
+	app.Press("id:forward-save")
+	add := take("forward")
+	if add.Action != "add" || add.Revision != "first" || add.Rule == nil || add.Rule.Host != "127.0.0.1" || add.Rule.Listen != 2222 || add.Rule.Port != 22 || add.Rule.Peer != "sample-peer" || add.Rule.Via != "tcp" {
+		t.Fatal("incorrect forward form")
+	}
+	s.ForwardRevision = "second"
+	s.Forwards = []control.Forward{*add.Rule}
+	s.Forwards[0].State = "direct"
+	publish(s)
+	app.WaitUntil(time.Second, func() bool { return app.Exists("id:forward-edit-1") })
+	app.Press("id:forward-edit-1")
+	app.Press("id:forward-via")
+	app.Press("id:forward-save")
+	if r := take("forward"); r.Action != "edit" || r.Index != 1 || r.Rule.Via != "quic" || r.Revision != "second" {
+		t.Fatal("incorrect edit")
+	}
+	app.WaitUntil(time.Second, func() bool { return app.Exists("id:forward-toggle-1") })
+	app.Press("id:forward-toggle-1")
+	if r := take("forward"); r.Action != "disable" || r.Index != 1 {
+		t.Fatal("incorrect toggle")
+	}
+	app.WaitUntil(time.Second, func() bool { return app.Exists("text:操作已提交") })
+	app.Press("id:forward-delete-1")
+	app.Press("id:forward-keep-1")
+	app.Press("id:forward-delete-1")
+	app.Press("id:forward-confirm-1")
+	if r := take("forward"); r.Action != "delete" || r.Index != 1 {
+		t.Fatal("incorrect delete")
+	}
+	app.Press("id:forward-back")
 	// A reconnected daemon can grant less access. Never leave the old
 	// credential fields, service actions or connect button mounted.
 	mu.Lock()
@@ -151,7 +195,7 @@ func TestFormActions(t *testing.T) {
 		return app.Exists("text:"+readOnlyNotice) && app.Exists("text:visible-peer  ·  中继") &&
 			app.Exists("text:本机组网 IP：10.20.30.40")
 	})
-	for _, id := range []string{"server", "token", "save", "toggle", "service", "uninstall", "no-tun", "tun", "socks-port"} {
+	for _, id := range []string{"server", "token", "save", "toggle", "service", "uninstall", "no-tun", "tun", "socks-port", "forwards"} {
 		if app.Exists("id:" + id) {
 			t.Fatalf("read-only form exposes %s", id)
 		}

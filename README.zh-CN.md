@@ -30,6 +30,8 @@ curl -fsSL 'https://gh.cslee.cc/fastpeer/install' | bash
 
 安装入口跟随 GitHub 最新正式版，按架构选择整包，优先使用镜像，失败时回退 GitHub，并校验 SHA-256。只想检查下载和包校验时，将上面的 `| bash` 改为 `| bash -s -- --dry-run`，或在 PowerShell 命令末尾追加 `-DryRun`。默认的 TUN 模式需要创建虚拟网卡的权限。Linux 容器使用 TUN 时还需具备 `/dev/net/tun` 和 `CAP_NET_ADMIN`。
 
+Linux 安装脚本默认使用 `--mode auto`，无法创建 TUN 时回退到无 TUN 模式。可用 `--mode tun` 强制要求网卡，或用 `--mode no-tun` 跳过网卡检查。没有服务管理器的新环境自动采用当前用户安装。用户后台和系统服务使用相同的 CLI。AutoDL 等容器可将上方命令末尾的 `| bash` 换成 `| bash -s -- --user --no-tun`，按提示输入接入码。**本机其他用户也能访问免密 SOCKS5 代理。** 迁移时先停止旧前台实例，再使用最新安装脚本，详见[用户安装说明](docs/no-tun.zh-CN.md#linux-用户安装)。
+
 从早期 `cslee` 或 `0.1.x` 版本迁移时，先用对应版本的卸载工具移除旧安装。远程操作前请保留其他登录方式。
 
 ## 连接第一台对端
@@ -49,13 +51,13 @@ ssh user@10.10.10.40
 
 ### 无 TUN 接入
 
-使用 0.4.0 配套的界面和核心时，在 macOS、Windows 托盘或 Linux 终端界面选择「切换到无 TUN」，将应用的 SOCKS5 代理指向 `127.0.0.1:1080`。使用节点名时，让代理解析名称。假设对端在 8080 端口提供 HTTP 服务，可这样测试。
+使用配套的界面和核心时，在 macOS、Windows 托盘或 Linux 终端界面选择「切换到无 TUN」，将应用的 SOCKS5 代理指向 `127.0.0.1:1080`。使用节点名时，让代理解析名称。假设对端在 8080 端口提供 HTTP 服务，可这样测试。
 
 ```bash
 curl --proxy socks5h://127.0.0.1:1080 http://10.10.10.40:8080/
 ```
 
-无 TUN 模式只支持主动访问组网对端，不添加系统路由，不支持系统 `ping` 或对端主动连入。**本机其他用户也能使用这个免密代理。** 在线切换会中断已有连接并重连，保留节点身份。普通用户也可在前台独立运行核心，指定 TCP 或 UDP 转发规则，详见[无 TUN 接入指南](docs/no-tun.zh-CN.md)。
+0.4.2 将无 TUN 模式扩展为用户态 IPv4 组网。其他 Mesh 节点可直接 Ping 组网地址，并按网关授权访问本机 TCP、UDP 服务。本机出站仍使用应用代理或转发，不添加系统路由。**本机其他用户也能使用免密 SOCKS5。** 在线切换会中断已有连接并重连，保留节点身份。详见[无 TUN 接入指南](docs/no-tun.zh-CN.md)。
 
 ## 如何选路
 
@@ -77,6 +79,8 @@ curl --proxy socks5h://127.0.0.1:1080 http://10.10.10.40:8080/
 | --- | --- |
 | 0.3.0 | 支持多站点切换、节点中继和共享 QUIC 通道。旧版提供者最多支持 4 组配对 |
 | [0.3.1](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.3.1/ui/releases/0.3.1.md) | 遇到 Fake-IP 或多个公网出口时，用打洞所用的 UDP 套接字复核映射。节点中继按需配对，有其他可用路径时可在空闲 45 秒后释放配对。配合网关 1.10.0 及以上版本可调至最多 64 组，实际负载取决于带宽和 CPU |
+| [0.4.2](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.4.2/ui/releases/0.4.2.md) | 无 TUN 用户态入站、在线管理端口转发和 Linux 用户后台 |
+| [0.4.1](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.4.1/ui/releases/0.4.1.md) | 向网关上报应用类型和设备名称 |
 | [0.4.0](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.4.0/ui/releases/0.4.0.md) | 可切换 TUN 和无 TUN 模式，应用可通过 SOCKS5 或本地端口转发访问对端 |
 
 安装版本以[正式发布页](https://github.com/leeechsh/fastpeer/releases/latest)为准。测试版与正式版可能使用相同版本号，已安装同版本测试包的设备需手动安装正式包。自行编译时请检出相应标签，`main` 的代码可能与发布版本不同。

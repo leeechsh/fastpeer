@@ -27,6 +27,24 @@ static uint16_t checksum(uint32_t sum, const uint8_t *p, size_t n) {
 static uint16_t transport_sum(const uint8_t *p, size_t n) {
     return checksum(p[9] + (unsigned)n - 20, p + 12, n - 12);
 }
+
+int fp_echo_reply(const uint8_t *p, size_t n, uint8_t reply[FP_SDWAN_MTU],
+                  uint32_t *src, uint32_t *dst) {
+    if (n < 28 || n > FP_SDWAN_MTU || fp_sdwan_ipv4(p, n, src, dst) ||
+        p[0] != 0x45 || p[9] != 1 || (get16(p + 6) & 0xbfff) ||
+        p[20] != 8 || p[21] || checksum(0, p, 20) || checksum(0, p + 20, n - 20))
+        return -1;
+    memcpy(reply, p, n);
+    put32(reply + 12, *dst);
+    put32(reply + 16, *src);
+    reply[8] = 64;
+    put16(reply + 10, 0);
+    put16(reply + 10, checksum(0, reply, 20));
+    reply[20] = 0;
+    put16(reply + 22, 0);
+    put16(reply + 22, checksum(0, reply + 20, n - 20));
+    return 0;
+}
 int fp_segment_decode(fp_segment *s, const uint8_t *p, size_t n) {
     *s = (fp_segment){0};
     if (fp_sdwan_ipv4(p, n, &s->src, &s->dst) || p[0] != 0x45 || n < 28 ||

@@ -26,10 +26,13 @@ func TestUpdateFlow(t *testing.T) {
 	const next = "fastpeer-v1.0.1"
 	before := client
 	t.Cleanup(func() { client = before })
-	for _, source := range []string{"manual", "gateway", "changed-latest", "offline", "gateway-unreachable", "invalid-profile", "login-timeout"} {
+	for _, source := range []string{"manual", "gateway", "changed-latest", "offline", "gateway-unreachable", "invalid-profile", "login-timeout", "user", "user-old-cli", "user-timeout", "user-gateway"} {
 		t.Run(source, func(t *testing.T) {
 			l := layout{dir: t.TempDir(), core: "fastp2p", ui: "fastpeer", helper: "fastpeer-update"}
 			l.profile = l.path("config.conf")
+			if strings.HasPrefix(source, "user") {
+				l.personal, l.helper, l.profile = true, l.ui, l.path("user.json")
+			}
 			put(t, l.profile, "saved")
 			if err := os.Mkdir(l.state(""), 0700); err != nil {
 				t.Fatal(err)
@@ -38,11 +41,17 @@ func TestUpdateFlow(t *testing.T) {
 				return "#!/bin/sh\ncase \"$1\" in\n--control-abi) echo 1;;\n--check-update-profile) test -f \"$2\" || exit 1; echo " + tag + ";;\n--release-tag) echo " + tag + ";;\n*) exit 2;;\nesac\n"
 			}
 			ui := func(version string) string {
-				return "#!/bin/sh\ntest \"$1\" = --version && echo 'FastPeer " + version + "'\n"
+				abi := ""
+				if l.personal && (version == "1.0.0" || source != "user-old-cli") {
+					abi = "if [ \"$1\" = --user-abi ]; then echo 1; exit 0; fi\n"
+				}
+				return "#!/bin/sh\n" + abi + "test \"$1\" = --version && echo 'FastPeer " + version + "'\n"
 			}
 			put(t, l.path(l.core), script(old))
 			put(t, l.path(l.ui), ui("1.0.0"))
-			put(t, l.path(l.helper), ui("1.0.0"))
+			if !l.personal {
+				put(t, l.path(l.helper), ui("1.0.0"))
+			}
 			core := script(next)
 			if source == "invalid-profile" {
 				core = strings.Replace(core, "test -f", "exit 1; test -f", 1)
@@ -82,7 +91,7 @@ func TestUpdateFlow(t *testing.T) {
 			stops, starts := 0, 0
 			notified := false
 			var notify func() error
-			if source == "gateway" {
+			if source == "gateway" || source == "user-gateway" {
 				notify = func() error {
 					if stops != 0 || requests != 2 {
 						t.Fatal("early acknowledgement")
@@ -93,7 +102,7 @@ func TestUpdateFlow(t *testing.T) {
 			}
 			life := lifecycle{
 				stop: func() error {
-					if source == "gateway" && !notified {
+					if (source == "gateway" || source == "user-gateway") && !notified {
 						t.Fatal("missing acknowledgement")
 					}
 					stops++
@@ -107,7 +116,7 @@ func TestUpdateFlow(t *testing.T) {
 					if source == "gateway-unreachable" && !ready(control.Status{State: "reconnecting", ReleaseTag: tag, Wanted: true}, tag, wanted, false) {
 						t.Fatal("offline gateway blocked activation")
 					}
-					if source == "login-timeout" {
+					if source == "login-timeout" || source == "user-timeout" {
 						return errors.New("timeout")
 					}
 					return nil
@@ -119,11 +128,11 @@ func TestUpdateFlow(t *testing.T) {
 			}
 			lookup := func(ctx context.Context) (Release, error) { return latestFor(ctx, "linux-x86_64", pub, target) }
 			err := l.install(target, status, life, notify, lookup)
-			if source == "invalid-profile" || source == "changed-latest" || source == "login-timeout" {
+			if source == "invalid-profile" || source == "changed-latest" || source == "login-timeout" || source == "user-timeout" || source == "user-old-cli" {
 				if err == nil || probe(l.path(l.core), "--release-tag") != old || probe(l.path(l.ui), "--version") != "FastPeer 1.0.0" {
 					t.Fatal("did not retain original release")
 				}
-				if source != "login-timeout" && stops != 0 {
+				if source != "login-timeout" && source != "user-timeout" && stops != 0 {
 					t.Fatal("verification interrupted service")
 				}
 				return
