@@ -17,11 +17,20 @@ final class MobileTunnel: @unchecked Sendable {
     private var path: Network.NWPath?
     private var generation: UInt64 = 1
     private var suspended = false, background = false, reading = false, started = false
+    typealias Install = (Data?, @escaping (Bool) -> Void) -> Void
+    private let install: Install
+    private let ready: () -> Void
+    private var observed: UInt64 = 0
+    private var applying = false, installed = false
     private let failed: (Int32) -> Void
 
     /// Takes ownership on success. The caller must call stop before release.
-    init(client: OpaquePointer, flow: NEPacketTunnelFlow, failed: @escaping (Int32) -> Void) throws {
+    init(client: OpaquePointer, flow: NEPacketTunnelFlow,
+         install: @escaping Install, ready: @escaping () -> Void,
+         failed: @escaping (Int32) -> Void) throws {
         self.flow = flow
+        self.install = install
+        self.ready = ready
         self.failed = failed
         guard fastp2p_client_set_mobile_state(client, generation, 0) == 0 else {
             throw EnrollmentIdentity.Failure.invalid
@@ -69,6 +78,7 @@ final class MobileTunnel: @unchecked Sendable {
         guard let client else { return }
         let rc = fastp2p_client_step(client, 250)
         if rc != 0 { finish(rc); return }
+        reconcile(client)
         owner.async { self.step() }
     }
 
@@ -91,10 +101,11 @@ final class MobileTunnel: @unchecked Sendable {
             let flags: UInt32 = (online ? 1 : 0) | (self.background ? 2 : 0)
                 | (low ? 4 : 0) | (self.suspended ? 8 : 0)
             if changed || before != self.suspended {
-                self.inbox.reset(active: online && !self.suspended)
+                self.inbox.reset(active: self.installed && online && !self.suspended)
             }
             let rc = fastp2p_client_set_mobile_state(c, self.generation, flags)
             guard rc == 0 else { self.finish(rc); return }
+            self.reconcile(c)
             self.readBatch()
         }
         signal()
@@ -118,25 +129,69 @@ final class MobileTunnel: @unchecked Sendable {
     func snapshot(completion: @escaping (Data?) -> Void) {
         owner.async {
             guard let c = self.client else { completion(nil); return }
-            var capacity = 16384
-            while capacity <= 1024 * 1024 {
-                var data = Data(count: capacity)
-                var needed = 0
-                let rc = data.withUnsafeMutableBytes {
-                    fastp2p_client_snapshot(c, $0.bindMemory(to: CChar.self).baseAddress, capacity, &needed)
-                }
-                if rc == 0 {
-                    data.count = needed - 1
-                    completion(data)
-                    return
-                }
-                guard needed > capacity else { break }
-                capacity = max(needed, capacity * 2)
-            }
-            completion(nil)
+            completion(self.snapshotData(c))
         }
         signal()
     }
+
+    private func snapshotData(_ c: OpaquePointer) -> Data? {
+        var capacity = 16384
+        while capacity <= 1024 * 1024 {
+            var data = Data(count: capacity)
+            var needed = 0
+            let rc = data.withUnsafeMutableBytes {
+                fastp2p_client_snapshot(c, $0.bindMemory(to: CChar.self).baseAddress, capacity, &needed)
+            }
+            if rc == 0 {
+                data.count = needed - 1
+                return data
+            }
+            guard needed > capacity else { break }
+            capacity = max(needed, capacity * 2)
+        }
+        return nil
+    }
+
+    // NetworkExtension applies settings asynchronously. Serialize OS writes,
+    // suppress packets immediately, and only acknowledge the latest generation.
+    private func reconcile(_ c: OpaquePointer) {
+        let epoch = fastp2p_client_route_epoch(c)
+        guard !applying, epoch != observed else { return }
+        observed = epoch
+        installed = false
+        inbox.reset(active: false)
+        guard let data = snapshotData(c),
+              let pending = try? JSONDecoder().decode(Pending.self, from: data) else {
+            finish(-1)
+            return
+        }
+        applying = true
+        let enable = pending.installPending == 1
+        install(enable ? data : nil) { [weak self] success in
+            guard let self else { return }
+            self.owner.async {
+                guard let current = self.client else { return }
+                self.applying = false
+                guard fastp2p_client_route_epoch(current) == epoch else {
+                    self.reconcile(current)
+                    return
+                }
+                if enable {
+                    let rc = fastp2p_client_confirm_routes(current, epoch, success ? 1 : 0)
+                    guard success, rc == 0 else { self.finish(-1); return }
+                    self.installed = true
+                    self.inbox.reset(active: self.path?.status == .satisfied && !self.suspended)
+                    self.readBatch()
+                    self.ready()
+                } else if !success {
+                    self.finish(-1)
+                }
+            }
+            self.signal()
+        }
+    }
+
+    private struct Pending: Decodable { let installPending: Int }
 
     func probe(_ name: String, completion: @escaping (Bool) -> Void) {
         owner.async {

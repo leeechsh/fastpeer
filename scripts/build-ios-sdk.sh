@@ -5,8 +5,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 d=$(cd "$1" && pwd)
 mkdir -p "$d/headers"
-cp include/fastp2p.h "$d/headers/"
-echo 'module FastPeerCore { header "fastp2p.h" export * }' > "$d/headers/module.modulemap"
+cp include/fastp2p.h common/bootstrap.h "$d/headers/"
+echo 'module FastPeerCore { header "fastp2p.h" header "bootstrap.h" export * }' > "$d/headers/module.modulemap"
 args=()
 for sdk in iphoneos iphonesimulator; do
     t=ios-arm64

@@ -1,4 +1,21 @@
 #include "firewall.h"
+#ifdef __APPLE__
+#include "platform.h"
+#endif
+
+#if defined(FP_IOS) || (defined(FASTP2P_MOBILE_PROFILE) && (defined(__APPLE__) || defined(__ANDROID__)))
+/* A system VPN provider never manages the host firewall. Keep the desktop
+ * helper and legacy Android root probes out of the consumer library. */
+int fp_firewall_open(unsigned port, int udp, const char *tun, char *detail,
+                     size_t detail_length) {
+    (void)port;
+    (void)udp;
+    (void)tun;
+    if (detail && detail_length)
+        detail[0] = 0;
+    return FP_FIREWALL_ABSENT;
+}
+#else
 
 #include <stdio.h>
 #include <string.h>
@@ -908,3 +925,5 @@ int fp_firewall_open(unsigned port, int udp, const char *tun, char *detail,
         return FP_FIREWALL_DENIED;
     return FP_FIREWALL_OK;
 }
+
+#endif

@@ -21,7 +21,7 @@ android {
             cmake {
                 cFlags '-Os', '-g0'
                 arguments '-DANDROID_STL=none', '-DFASTP2P_BUILD_SHARED=ON',
-                        '-DFASTP2P_BUILD_CLI=OFF', '-DBUILD_TESTING=OFF', "-DFASTP2P_DEPS_BASE=${depsBase}"
+                        '-DFASTP2P_MOBILE_PROFILE=ON', '-DFASTP2P_BUILD_CLI=OFF', '-DBUILD_TESTING=OFF', "-DFASTP2P_DEPS_BASE=${depsBase}"
                 targets 'fastp2p_jni'
             }
         }

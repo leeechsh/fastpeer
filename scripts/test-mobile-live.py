@@ -22,7 +22,9 @@ parser.add_argument("library", type=Path)
 parser.add_argument("gateway", type=Path, help="path to a local fastp2p-gateway binary")
 parser.add_argument("--idle", type=int, default=0, help="extra low-power idle seconds")
 parser.add_argument("--vpn", action="store_true", help="use fresh gateway-issued host routes")
+parser.add_argument("--route-validator", type=Path, help="Swift RoutePlan test binary (with --vpn)")
 args = parser.parse_args()
+validator = args.route_validator.resolve() if args.route_validator else None
 
 sdk = C.CDLL(str(args.library.resolve()))
 gateway = args.gateway.resolve()
@@ -167,6 +169,8 @@ def install(c, peer):
         check(sdk.fastp2p_client_step(c, 30))
     status = snapshot(c)
     assert status["admitted"] and not status["ipReady"] and status["routes"] == [peer + "/32"]
+    if validator:
+        subprocess.run([validator, "--snapshot"], input=json.dumps(status).encode(), check=True)
     epoch = status["routeEpoch"]
     assert sdk.fastp2p_client_confirm_routes(c, C.c_uint64(epoch - 1), 1) == -3
     check(sdk.fastp2p_client_confirm_routes(c, C.c_uint64(epoch), 1))
