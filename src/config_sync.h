@@ -8,6 +8,9 @@ static inline const char *fp_config_ack_state(int result) {
     return result < 0 ? "failed" : result ? "saved" : "applied";
 }
 int fp_config_sync_persist_node(const char *node);
+/* Borrowed until the next configuration change on the owning thread. */
+json_object *fp_config_sync_apps(void);
+const char *fp_config_sync_apply_apps(fastp2p_client *, json_object *profile, json_object *apps);
 int fp_config_sync_bind(fastp2p_client *,const char *path,json_object *active);
 void fp_config_sync_online(uint16_t public_port);
 int fp_config_sync_tick(void);

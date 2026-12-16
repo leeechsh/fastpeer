@@ -34541,6 +34541,27 @@ void fp_ui_node_trace(const fastp2p_client *c, json_object *reply) {
     }
 }
 
+int fp_ui_forward_available(const char *bind_ip, int udp, uint16_t port) {
+    app probe = {.udp = udp, .port = port, .fd = -1};
+    if (copy_string(probe.bind_ip, sizeof(probe.bind_ip), bind_ip) || stage_listener(&probe))
+        return 0;
+    op_close(probe.fd);
+    return 1;
+}
+
+const char *fp_ui_forward_state(const fastp2p_client *c, int udp, int port) {
+    for (int i = 0; c && i < NA; ++i) {
+        const app *a = &c->apps[i];
+        if (!a->used || !a->profile_rule || a->socks || a->udp != udp || a->port != port || a->fd < 0)
+            continue;
+        const tunnel *link = a->tunnel_index >= 0 ? &c->tunnels[a->tunnel_index] : NULL;
+        if (a->synced && link && tunnel_ready(link))
+            return link->relay_wait ? "relay" : "direct";
+        return "listening";
+    }
+    return "stopped";
+}
+
 void fp_ui_add_network_status(const fastp2p_client *c, json_object *status) {
     json_object *index = json_object_new_object(), *out = json_object_new_array();
     uint64_t now = mono();

@@ -6,6 +6,8 @@
 #include "github_update.h"
 #include "install.h"
 #include "config_internal.h"
+#include "config_sync.h"
+#include <openssl/sha.h>
 #include "bootstrap.h"
 #include <openssl/crypto.h>
 #include <stdio.h>
@@ -29,7 +31,7 @@
 #endif
 
 #define SLOTS 12
-#define LINE 1024
+#define LINE 2048
 #define SEC UINT64_C(1000000000)
 typedef struct {
     op_socket fd;
@@ -95,7 +97,9 @@ static int persist(const char *path, json_object *o) {
     const char *text = json_object_to_json_string_ext(o, JSON_C_TO_STRING_PLAIN);
     return machine ? fastp2p_profile_write_machine(path, text) : fastp2p_profile_write(path, text);
 }
+static void remember_apps(json_object *apps);
 static void metadata(json_object *root) {
+    remember_apps(get(root, "apps"));
     json_object *n = get(root, "network"), *t = get(n, "Token");
     snprintf(host, sizeof(host), "%s", str(n, "ServerHost"));
     port = json_object_get_int(get(n, "ServerPort"));
@@ -131,6 +135,7 @@ static int valid_port(json_object *p) {
            json_object_get_int64(p) <= 65535;
 }
 
+static int forward_uses_port(int local);
 static const char *set_mode(json_object *q, int running) {
     const char *mode = str(q, "mode");
     int app = !strcmp(mode, "no-tun");
@@ -149,6 +154,8 @@ static const char *set_mode(json_object *q, int running) {
     if (wanted && (!json_object_is_type(confirm, json_type_boolean) || !json_object_get_boolean(confirm)))
         return "切换模式会中断当前连接，请确认重连";
     if (app) {
+        if (forward_uses_port(next))
+            return "SOCKS5 端口已被启用的端口转发规则使用";
         /* Check before tearing down the active tunnel. Startup binds again and
          * fails closed if a different process has taken the port meanwhile. */
         op_socket fd = fp_access_listener(0, (uint16_t)next);
@@ -182,6 +189,202 @@ static int valid_host(const char *s) {
     }
     return label && s[len - 1] != '-';
 }
+/* Only the operator snapshot contains local forward targets. Keep a reference
+ * to the last apps array while the managed network instance is stopped. */
+static json_object *saved_apps;
+static void remember_apps(json_object *apps) {
+    if (saved_apps == apps)
+        return;
+    json_object_put(saved_apps);
+    saved_apps = json_object_get(apps);
+}
+
+static size_t app_count(json_object *apps) {
+    return json_object_is_type(apps, json_type_array) ? json_object_array_length(apps) : 0;
+}
+
+static int app_enabled(json_object *a) {
+    return !get(a, "Enabled") || json_object_get_boolean(get(a, "Enabled"));
+}
+
+static int forward_uses_port(int local) {
+    for (size_t i = 0; i < app_count(saved_apps); ++i) {
+        json_object *a = json_object_array_get_idx(saved_apps, i);
+        if (app_enabled(a) && json_object_get_int(get(a, "SrcPort")) == local)
+            return 1;
+    }
+    return 0;
+}
+
+static const char *app_bind(json_object *a) {
+    const char *addr = str(a, "BindIP");
+    return *addr ? addr : "127.0.0.1";
+}
+
+/* Use a digest of the rules only. A topology refresh must not invalidate an
+ * editor, but a concurrent delete must never retarget an array index. */
+static void apps_revision(json_object *apps, char out[65]) {
+    const char *text = apps ? json_object_to_json_string_ext(apps, JSON_C_TO_STRING_PLAIN) : "[]";
+    unsigned char hash[32];
+    out[0] = 0;
+    if (!text || !SHA256((const unsigned char *)text, strlen(text), hash))
+        return;
+    for (int i = 0; i < 32; ++i)
+        snprintf(out + 2 * i, 3, "%02x", hash[i]);
+}
+
+static void forward_status(fastp2p_client *c, json_object *status) {
+    if (c)
+        remember_apps(fp_config_sync_apps());
+    char revision[65];
+    apps_revision(saved_apps, revision);
+    json_object_object_add(status, "forwardRevision", json_object_new_string(revision));
+    json_object *list = json_object_new_array();
+    json_object_object_add(status, "forwards", list);
+    for (size_t i = 0; i < app_count(saved_apps); ++i) {
+        json_object *a = json_object_array_get_idx(saved_apps, i), *v = json_object_new_object();
+        int local = json_object_get_int(get(a, "SrcPort")), enabled = app_enabled(a);
+        const char *proto = str(a, "Protocol"), *via = str(a, "UnderlayProtocol");
+        if (!*via)
+            via = (json_object_get_int(get(a, "PunchPriority")) & 2) ? "tcp" : "quic";
+        const char *state = enabled ? fp_ui_forward_state(c, !strcmp(proto, "udp"), local) : "disabled";
+        json_object_object_add(v, "name", json_object_new_string(str(a, "AppName")));
+        json_object_object_add(v, "bind", json_object_new_string(app_bind(a)));
+        json_object_object_add(v, "listen", json_object_new_int(local));
+        json_object_object_add(v, "protocol", json_object_new_string(proto));
+        json_object_object_add(v, "peer", json_object_new_string(str(a, "PeerNode")));
+        json_object_object_add(v, "host", json_object_new_string(str(a, "DstHost")));
+        json_object_object_add(v, "port", json_object_new_int(json_object_get_int(get(a, "DstPort"))));
+        json_object_object_add(v, "via", json_object_new_string(via));
+        json_object_object_add(v, "state", json_object_new_string(state));
+        json_object_array_add(list, v);
+    }
+}
+
+static const char *edit_forward(json_object *apps, json_object *q, fastp2p_client *c) {
+    const char *action = str(q, "action");
+    int add = !strcmp(action, "add"), edit = !strcmp(action, "edit");
+    size_t count = app_count(apps);
+    json_object *index = get(q, "index");
+    int id = json_object_get_int(index);
+    if (add && count >= 64)
+        return "最多保存 64 条端口转发规则";
+    if (!add && (!json_object_is_type(index, json_type_int) || id <= 0 || (size_t)id > count))
+        return "找不到这条转发规则";
+    size_t at = add ? count : (size_t)(id - 1);
+    if (!strcmp(action, "delete"))
+        return json_object_array_del_idx(apps, at, 1) ? "删除规则失败" : NULL;
+    if (!add && !edit && strcmp(action, "enable") && strcmp(action, "disable"))
+        return "不支持的转发操作";
+    if (add)
+        json_object_array_add(apps, json_object_new_object());
+    json_object *a = json_object_array_get_idx(apps, at);
+    if (!json_object_is_type(a, json_type_object))
+        return "规则格式无效";
+    if (!strcmp(action, "disable")) {
+        json_object_object_add(a, "Enabled", json_object_new_boolean(0));
+        return NULL;
+    }
+    if (add || edit) {
+        json_object *r = get(q, "rule");
+        const char *name = str(r, "name"), *peer = str(r, "peer"), *dst = str(r, "host");
+        const char *proto = str(r, "protocol"), *via = str(r, "via"), *bind = str(r, "bind");
+        json_object *local = get(r, "listen"), *remote = get(r, "port");
+        if (!*name || strlen(name) > 63 || *name == '#' || isspace((unsigned char)*name))
+            return "请填写规则名，最长 63 字节，不能以 # 或空白开头";
+        for (const unsigned char *p = (const unsigned char *)name; *p; ++p)
+            if (*p < 32 || *p == 127)
+                return "规则名不能包含控制字符";
+        if (!valid_port(local) || !json_object_is_type(remote, json_type_int) ||
+            json_object_get_int64(remote) < 1 || json_object_get_int64(remote) > 65535)
+            return "本机端口应为 1024–65535，目标端口应为 1–65535";
+        if (strlen(peer) < 8 || strlen(peer) > 31 ||
+            strspn(peer, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-") != strlen(peer) ||
+            (c && !strcmp(peer, fastp2p_client_node(c))))
+            return "请填写其他设备的节点名（8–31 位字母、数字、横线或下划线）";
+        if (!valid_host(dst))
+            return "目标主机地址无效";
+        if ((strcmp(proto, "tcp") && strcmp(proto, "udp")) ||
+            (strcmp(via, "tcp") && strcmp(via, "quic") && (add || strcmp(via, str(a, "UnderlayProtocol")))))
+            return "业务协议应为 TCP 或 UDP，隧道协议应为 TCP 或 QUIC";
+        for (size_t i = 0; i < count; ++i)
+            if (i != at && !strcmp(name, str(json_object_array_get_idx(apps, i), "AppName")))
+                return "规则名已存在";
+        json_object_object_add(a, "AppName", json_object_new_string(name));
+        json_object_object_add(a, "Protocol", json_object_new_string(proto));
+        json_object_object_add(a, "UnderlayProtocol", json_object_new_string(via));
+        json_object_object_add(a, "BindIP", json_object_new_string(*bind ? bind : "127.0.0.1"));
+        json_object_object_add(a, "SrcPort", json_object_get(local));
+        json_object_object_add(a, "PeerNode", json_object_new_string(peer));
+        json_object_object_add(a, "DstHost", json_object_new_string(dst));
+        json_object_object_add(a, "DstPort", json_object_get(remote));
+    } else {
+        json_object_object_add(a, "Enabled", json_object_new_boolean(1));
+    }
+    if (strcmp(app_bind(a), "127.0.0.1") && strcmp(app_bind(a), "::1"))
+        return "本机控制接口只允许监听 127.0.0.1 或 ::1";
+    int local = json_object_get_int(get(a, "SrcPort"));
+    if (local < 1024 || local > 65535)
+        return "本机端口应为 1024–65535";
+    if (app_enabled(a)) {
+        if (no_tun && local == socks_port)
+            return "本机端口已用于无 TUN 模式的 SOCKS5";
+        for (size_t i = 0; i < count; ++i) {
+            json_object *other = json_object_array_get_idx(apps, i);
+            if (i != at && app_enabled(other) && local == json_object_get_int(get(other, "SrcPort")) &&
+                !strcmp(str(a, "Protocol"), str(other, "Protocol")))
+                return "相同协议的本机端口已被其他转发规则使用";
+        }
+        if (!c && !fp_ui_forward_available(app_bind(a), !strcmp(str(a, "Protocol"), "udp"), (uint16_t)local))
+            return "无法监听本机端口，请检查端口占用或权限";
+    }
+    return NULL;
+}
+
+static const char *change_forward(fastp2p_client *c, json_object *q) {
+    if (!configured)
+        return "请先配置网关";
+    if (switching || (!c && wanted))
+        return "正在切换连接，请稍后重试";
+    if (machine && fastp2p_runtime_prepare(profile_path))
+        return "服务配置权限无效";
+    json_object *root = fastp2p_profile_read(profile_path), *apps = NULL;
+    json_object *old = get(root, "apps");
+    const char *err = NULL;
+    char revision[65];
+    apps_revision(old, revision);
+    if (!root || (old && !json_object_is_type(old, json_type_array))) {
+        err = "无法读取已有转发规则";
+    } else if (!*revision || strcmp(str(q, "revision"), revision)) {
+        if (!c)
+            remember_apps(old);
+        err = "转发规则已变化，请刷新后重试";
+    } else if (json_object_get_boolean(get(get(root, "_fastp2pManaged"), "pending"))) {
+        err = "正在应用网关配置，请稍后重试";
+    } else if (old && json_object_deep_copy(old, &apps, NULL)) {
+        err = "无法复制转发规则";
+    } else {
+        if (!old)
+            apps = json_object_new_array();
+        err = apps ? edit_forward(apps, q, c) : "无法创建规则";
+        if (!err && c) {
+            err = fp_config_sync_apply_apps(c, root, apps);
+        } else if (!err) {
+            json_object_object_add(root, "apps", json_object_get(apps));
+            if (fp_config_validate_json(json_object_to_json_string_ext(root, JSON_C_TO_STRING_PLAIN)))
+                err = "转发配置无效，请检查节点名、地址和端口冲突";
+            else if (persist(profile_path, root))
+                err = "无法保存配置";
+        }
+        if (!err)
+            remember_apps(apps);
+    }
+    json_object_put(apps);
+    json_object_put(root);
+    next_sample = 0;
+    return err;
+}
+
 static const char *configure(json_object *q) {
     if (wanted)
         return "请先断开连接，再修改配置";
@@ -288,6 +491,7 @@ static void sample(fastp2p_client *c) {
     json_object_object_add(v, "host", json_object_new_string(host));
     json_object_object_add(v, "port", json_object_new_int(port));
     json_object_object_add(v, "configured", json_object_new_boolean(configured));
+    forward_status(c, v);
     if (failed || rejected)
         json_object_object_add(
             v, "error",
@@ -344,6 +548,8 @@ static void request(session *s, fastp2p_client *c) {
 #endif
     else if (s->read_only)
         err = "只读模式，当前账户不能修改连接或配置";
+    else if (!strcmp(cmd, "forward"))
+        err = change_forward(c, q);
     else if (!strcmp(cmd, "nodeMaintenance") && c) {
         err = fp_ui_node_maintenance(c, str(q, "peer"), str(q, "action"));
         next_sample = 0;
@@ -775,6 +981,11 @@ void fp_ui_tick(fastp2p_client *c, int wait) {
         next_sample = 0;
     }
     if (previously_running != (c != NULL)) {
+        if (!c) {
+            json_object *root = fastp2p_profile_read(profile_path);
+            remember_apps(get(root, "apps"));
+            json_object_put(root);
+        }
         next_sample = 0;
         previously_running = c != NULL;
     }
@@ -927,4 +1138,5 @@ void fp_ui_close(void) {
     free(snapshot[0]);
     free(snapshot[1]);
     snapshot[0] = snapshot[1] = NULL;
+    remember_apps(NULL);
 }

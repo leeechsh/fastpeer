@@ -35,6 +35,7 @@ def main():
     ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('--core',required=True,type=Path)
     ap.add_argument('--gateway',type=Path,help='optional real gateway binary')
     ap.add_argument("--peer-core",type=Path,help="older client for compatibility checks")
+    ap.add_argument("--cli",type=Path,help="exercise the UI CLI against the isolated service")
     a=ap.parse_args();core=a.core.resolve()
     with tempfile.TemporaryDirectory(prefix='fpui-',dir=None if os.name=='nt' else '/tmp') as d, ExitStack() as cleanup:
         d=Path(d);path=d/'control.sock';profile=d/'profile'
@@ -55,6 +56,14 @@ def main():
                 if not line:raise EOFError()
                 return json.loads(line)
         def status():return req('status')['status']
+        def forward(action,index=0,rule=None,revision=None,ok=True):
+            result=req('forward',action=action,index=index,rule=rule,
+                       revision=revision or status()['forwardRevision'])
+            assert result['ok']==ok,(action,result.get('error'))
+        def cli(*args):
+            env=dict(os.environ,FASTP2P_UI_SOCKET=str(path))
+            return subprocess.run([a.cli.resolve(),'forward',*args],env=env,cwd=d,text=True,
+                                  capture_output=True,check=True,timeout=10).stdout
         wait(lambda:status()['state']=='stopped','first-run idle')
         assert 'localIP' not in status()
         assert status()['mode']=='tun' and status()['socksPort']==1080 and not status()['socksListening']
@@ -76,6 +85,22 @@ def main():
         second=start(args);assert second.wait(4)!=0 and service.poll() is None
         stop(service);service=start(args)
         wait(lambda:status()['configured'] and status()['state']=='stopped','persisted state')
+        assert status()['forwards']==[]
+        sample=dict(name='shell',listen=free_port(),peer='uiTestBravo',host='127.0.0.1',
+                    port=22,protocol='tcp',via='tcp',bind='127.0.0.1')
+        rev=status()['forwardRevision']
+        for change in [dict(listen=80),dict(port=65536),dict(peer='bad'),dict(host='bad host'),
+                       dict(bind='0.0.0.0'),dict(protocol='http'),dict(via='udp'),dict(name='')]:
+            forward('add',rule={**sample,**change},ok=False)
+        forward('add',rule=sample)
+        assert not req('setMode',mode='no-tun',socksPort=sample['listen'])['ok']
+        with socket.create_server(('127.0.0.1',0)) as bound:
+            forward('edit',1,dict(sample,listen=bound.getsockname()[1]),ok=False)
+        forward('delete',1,revision=rev,ok=False)
+        assert status()['forwards']==[dict(sample,state='stopped')]
+        stop(service);service=start(args)
+        wait(lambda:status()['forwards']==[dict(sample,state='stopped')],'saved forward')
+        forward('delete',1)
         print('PASS first-run, config, redaction, endpoint-scoped token, single instance, persisted pause',flush=True)
         # Keep the control service and its existing identity. No external gateway,
         # STUN or elevated TUN operations are needed to probe the loopback listener.
@@ -103,6 +128,35 @@ def main():
             wait(lambda:status()['mode']=='no-tun' and status()['socksPort']==proxy,'saved mode')
             assert req('connect')['ok']
             wait(lambda:status()['socksListening'] and greeting(proxy),'managed SOCKS5')
+            live=dict(sample,listen=free_port())
+            forward('add',rule=live)
+            assert not closed(live['listen'])
+            before=profile.read_bytes()
+            for bad in (busy,proxy):
+                forward('edit',1,dict(live,listen=bad),ok=False)
+                assert profile.read_bytes()==before and not closed(live['listen']) and greeting(proxy)
+            forward('add',rule=dict(live,name='duplicate'),ok=False)
+            forward('add',rule=dict(live,name='dns',protocol='udp',via='quic'),ok=True)
+            forward('disable',1)
+            assert closed(live['listen']) and status()['forwards'][0]['state']=='disabled'
+            forward('enable',1)
+            assert not closed(live['listen'])
+            forward('delete',2)
+            forward('delete',1)
+            assert closed(live['listen']) and greeting(proxy) and service.poll() is None
+            if a.cli:
+                p=free_port()
+                cli('add','shell','--peer','uiTestBravo','--listen',str(p),'--port','22')
+                assert 'uiTestBravo' in cli('list') and not closed(p)
+                cli('edit','shell','--name','renamed','--port','2222')
+                assert '127.0.0.1:2222' in cli('list')
+                cli('disable','renamed')
+                assert closed(p)
+                cli('enable','#1')
+                assert not closed(p)
+                cli('delete','renamed')
+                assert closed(p) and not status()['forwards']
+            print('PASS live forwards, conflicts, revision, saved rules and no-TUN proxy',flush=True)
             assert not req('setMode',mode='tun')['ok']
             assert not req('setMode',mode='tun',reconnect='true')['ok']
             assert not req('setMode',mode='no-tun',socksPort=busy,reconnect=True)['ok']
@@ -137,11 +191,16 @@ def main():
         base['network'].update(ServerPort=gc['port'],AutoNode=False,AutoPortMapping=False,UDPSTUNServers=[],TCPSTUNServers=[],TCPNatProbe='')
         gw=start([gateway,'serve','-config',gwfile]);time.sleep(.4);assert gw.poll() is None
         echo=socket.create_server(('127.0.0.1',0));cleanup.callback(echo.close)
+        def echo_stream(c):
+            try:
+                with c:
+                    while data:=c.recv(1024):c.sendall(data)
+            except OSError:pass
         def echo_one():
             while True:
                 try:
                     c,_=echo.accept()
-                    with c:c.sendall(c.recv(1024))
+                    threading.Thread(target=echo_stream,args=(c,),daemon=True).start()
                 except OSError:return
         threading.Thread(target=echo_one,daemon=True).start()
         src=free_port();peer=d/'bravo';base['network']['Node']='uiTestBravo'
@@ -164,6 +223,46 @@ def main():
             with socket.create_connection(('127.0.0.1',src),timeout=1) as c:
                 c.sendall(b'ui-echo');return c.recv(32)==b'ui-echo'
         wait(transfer,'forwarded echo',50)
+        def keep(stream):
+            stream.sendall(b'held')
+            with stream.makefile('rb') as reply:
+                assert reply.read(4)==b'held'
+        with socket.create_connection(('127.0.0.1',src),timeout=5) as held:
+            keep(held)
+            extra=dict(sample,listen=free_port(),port=echo.getsockname()[1])
+            forward('add',rule=extra)
+            wait(lambda:status()['forwards'][1]['state']=='direct','new live forward')
+            with socket.create_connection(('127.0.0.1',extra['listen']),timeout=5) as second:
+                keep(second)
+                forward('edit',2,dict(extra,name='renamed'))
+                keep(second)
+            forward('disable',2)
+            keep(held)
+            forward('enable',2)
+            forward('delete',2)
+            keep(held)
+            # Use a fresh UDP listener and verify real bidirectional
+            # payloads through a QUIC rule, not just an entry in the snapshot.
+            with socket.socket(type=socket.SOCK_DGRAM) as dest, socket.socket(type=socket.SOCK_DGRAM) as client:
+                dest.bind(('127.0.0.1',0))
+                dest.settimeout(4)
+                client.settimeout(4)
+                with socket.socket(type=socket.SOCK_DGRAM) as probe:
+                    probe.bind(('127.0.0.1',0))
+                    local=probe.getsockname()[1]
+                udp=dict(sample,listen=local,port=dest.getsockname()[1],protocol='udp',via='quic')
+                forward('add',rule=udp)
+                wait(lambda:status()['forwards'][1]['state']=='direct','live UDP forward')
+                client.sendto(b'query',('127.0.0.1',local))
+                data,addr=dest.recvfrom(128)
+                assert data==b'query'
+                dest.sendto(b'answer',addr)
+                assert client.recv(128)==b'answer'
+                forward('delete',2)
+                keep(held)
+                print('PASS dynamic UDP round trip with existing TCP stream',flush=True)
+            assert service.poll() is None and status()['state']=='online'
+        print('PASS live add, rename, disable, enable and delete preserved existing stream',flush=True)
         wait(lambda:any(p['name']=='uiTestBravo' and p['link']=='direct' for p in status()['peers']),'direct peer')
         def measured():
             return any(p['name']=='uiTestBravo' and p.get('rttUs',0)>0 for p in status()['peers'])
