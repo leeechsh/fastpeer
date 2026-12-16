@@ -86,6 +86,29 @@ final class SecretStore {
         }
     }
 
+    // Keep the seed inside the existing Keystore-wrapped atomic record.
+    // Never silently rotate an invalid or undecryptable identity.
+    static synchronized byte[] enrollmentSeed(Context c, String scope) throws Exception {
+        if (scope == null || scope.isEmpty()) throw new IOException("missing identity scope");
+        String name = "relaySeed." + scope;
+        JSONObject values = read(c);
+        if (values.has(name)) {
+            byte[] seed = android.util.Base64.decode(values.getString(name), android.util.Base64.NO_WRAP);
+            if (seed.length == 32) return seed;
+            Arrays.fill(seed, (byte) 0);
+            throw new IOException("invalid enrollment identity");
+        }
+        byte[] seed = new byte[32];
+        new java.security.SecureRandom().nextBytes(seed);
+        try {
+            write(c, values.put(name, android.util.Base64.encodeToString(seed, android.util.Base64.NO_WRAP)));
+            return seed;
+        } catch (Exception error) {
+            Arrays.fill(seed, (byte) 0);
+            throw error;
+        }
+    }
+
     private static synchronized String get(Context c, String name, String fallback) throws Exception {
         return read(c).optString(name, fallback);
     }

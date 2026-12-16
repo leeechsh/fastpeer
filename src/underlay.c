@@ -13,7 +13,7 @@
 #include "fastp2p.h"
 #endif
 
-#ifdef __APPLE__
+#if defined(__APPLE__) && !defined(FP_IOS)
 #include <net/if.h>
 #include <net/route.h>
 #include <stddef.h>
@@ -248,7 +248,7 @@ int op_underlay_connect(op_socket fd, const struct sockaddr *peer, op_socklen le
     return op_connect(fd, peer, len);
 }
 
-#if defined(__APPLE__) || defined(__linux__)
+#if (defined(__APPLE__) && !defined(FP_IOS)) || defined(__linux__)
 static op_ssize send_from_port(op_socket fd, const void *data, size_t size, int flags,
                                const struct sockaddr *peer, op_socklen len, unsigned index) {
     int v6 = peer->sa_family == AF_INET6;

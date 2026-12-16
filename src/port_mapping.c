@@ -1,6 +1,19 @@
 #include "platform.h"
 #include "port_mapping.h"
 
+#ifdef FP_IOS
+/* Packet Tunnel has no public default-router discovery API. */
+fp_port_mapping *fp_port_mapping_start(uint16_t tcp, uint16_t udp) {
+    (void)tcp;
+    (void)udp;
+    return NULL;
+}
+fp_mapped_ports fp_port_mapping_read(fp_port_mapping *mapping) {
+    (void)mapping;
+    return (fp_mapped_ports){.first_udp_done = 1};
+}
+void fp_port_mapping_stop(fp_port_mapping *mapping) { (void)mapping; }
+#else
 #include <curl/curl.h>
 #include <miniupnpc/miniupnpc.h>
 #include <miniupnpc/upnpreplyparse.h>
@@ -656,3 +669,5 @@ void fp_port_mapping_stop(fp_port_mapping *m) {
 #endif
     free(m);
 }
+
+#endif

@@ -321,7 +321,7 @@ size_t fp_sdwan_format_pf_rules(const fp_sdwan *state, const char *const *ext_if
     return used;
 }
 
-#if (defined(__linux__) && !defined(__ANDROID__)) || defined(__APPLE__)
+#if (defined(__linux__) && !defined(__ANDROID__)) || (defined(__APPLE__) && !defined(FP_IOS))
 #include <ifaddrs.h>
 #include <net/if.h>
 
@@ -1464,7 +1464,7 @@ int fp_sdwan_read(fp_sdwan *state, uint8_t packet[FP_SDWAN_MTU]) {
 int fp_sdwan_write(fp_sdwan *state, const uint8_t *packet, size_t length) {
     return write(state->fd, packet, length) == (ssize_t)length ? 0 : -1;
 }
-#elif defined(__APPLE__)
+#elif (defined(__APPLE__) && !defined(FP_IOS))
 #include <arpa/inet.h>
 #include <crt_externs.h>
 #include <errno.h>
@@ -2163,7 +2163,7 @@ int fp_sdwan_heal(fp_sdwan *state) {
 }
 #endif
 
-#if !(defined(__linux__) && !defined(__ANDROID__)) && !defined(__APPLE__) && !defined(_WIN32)
+#if !(defined(__linux__) && !defined(__ANDROID__)) && !(defined(__APPLE__) && !defined(FP_IOS)) && !defined(_WIN32)
 int fp_sdwan_sync_routes(fp_sdwan *state) {
     (void)state;
     return 0;

@@ -16,7 +16,7 @@ static void cleanup_lab(void) {
     if (!lab) return;
     lab->running = 0;
     free_client_sites(lab);
-    EVP_PKEY_free(lab->enroll_key);
+    EVP_PKEY_free(lab->host_enroll_key);
     if (lab->ws) {
         curl_multi_remove_handle(lab->multi, lab->ws);
         curl_easy_cleanup(lab->ws);
@@ -809,6 +809,12 @@ int main(int argc,char **argv) {
     if (io && (!strcmp(io, "host") || (!strcmp(io, "mixed") && sender)))
         REQUIRE(!fastp2p_client_set_ip_io(lab, host_read, host_write, lab));
 #endif
+    if (getenv("FASTPEER_TEST_HOST_SEED")) {
+        uint8_t seed[32];
+        REQUIRE(RAND_bytes(seed, sizeof(seed)) == 1);
+        REQUIRE(!fastp2p_client_set_enrollment_seed(lab, seed, sizeof(seed)));
+        OPENSSL_cleanse(seed, sizeof(seed));
+    }
     lab->running=1;
     lab->port=(uint16_t)atoi(argv[2]);
     strcpy(lab->host,"127.0.0.1");
@@ -989,9 +995,15 @@ int main(int argc,char **argv) {
         }
         char key_path[sizeof(lab->config_path) + 16];
         snprintf(key_path, sizeof(key_path), "%s.relay-id", config_path);
-        EVP_PKEY *reloaded = fp_enroll_open(key_path);
-        REQUIRE(reloaded && EVP_PKEY_eq(reloaded, lab->enroll_key) == 1);
-        EVP_PKEY_free(reloaded);
+        if (lab->host_enroll_key) {
+            REQUIRE(EVP_PKEY_eq(lab->host_enroll_key, lab->enroll_key) == 1);
+            FILE *unexpected = fopen(key_path, "rb");
+            REQUIRE(!unexpected && errno == ENOENT);
+        } else {
+            EVP_PKEY *reloaded = fp_enroll_open(key_path);
+            REQUIRE(reloaded && EVP_PKEY_eq(reloaded, lab->enroll_key) == 1);
+            EVP_PKEY_free(reloaded);
+        }
     }
 #ifdef _WIN32
     closesocket(sock);

@@ -223,6 +223,57 @@ JNIEXPORT void JNICALL Java_top_fastp2p_cclient_NativeClient_setUnderlayNetwork(
     fastp2p_android_set_underlay_network(family, (uint64_t)network, index > 0 ? (unsigned)index : 0);
 }
 
+JNIEXPORT jint JNICALL Java_top_fastp2p_cclient_NativeClient_setEnrollmentSeed(
+        JNIEnv *env, jclass cls, jlong handle, jbyteArray seed) {
+    (void)cls;
+    binding *b = (binding *)(intptr_t)handle;
+    if (!b || !seed || (*env)->GetArrayLength(env, seed) != 32)
+        return FASTP2P_EINVAL;
+    uint8_t key[32] = {0};
+    (*env)->GetByteArrayRegion(env, seed, 0, 32, (jbyte *)key);
+    int result = (*env)->ExceptionCheck(env) ? FASTP2P_EIO :
+                 fastp2p_client_set_enrollment_seed(b->client, key, sizeof(key));
+    for (size_t i = 0; i < sizeof(key); ++i)
+        ((volatile uint8_t *)key)[i] = 0;
+    return result;
+}
+
+JNIEXPORT jbyteArray JNICALL Java_top_fastp2p_cclient_NativeClient_snapshot(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)cls;
+    binding *b = (binding *)(intptr_t)handle;
+    if (!b)
+        return NULL;
+    size_t needed = 0, cap = 16384;
+    for (;;) {
+        char *buf = malloc(cap);
+        if (!buf)
+            return NULL;
+        int rc = fastp2p_client_snapshot(b->client, buf, cap, &needed);
+        jbyteArray result = rc ? NULL : (*env)->NewByteArray(env, (jsize)needed - 1);
+        if (result)
+            (*env)->SetByteArrayRegion(env, result, 0, (jsize)needed - 1, (jbyte *)buf);
+        free(buf);
+        if (rc != FASTP2P_ELIMIT || needed > 1024 * 1024)
+            return result;
+        cap = needed * 2;
+    }
+}
+
+JNIEXPORT jint JNICALL Java_top_fastp2p_cclient_NativeClient_probePeer(
+        JNIEnv *env, jclass cls, jlong handle, jstring peer) {
+    (void)cls;
+    binding *b = (binding *)(intptr_t)handle;
+    if (!b || !peer)
+        return FASTP2P_EINVAL;
+    const char *name = (*env)->GetStringUTFChars(env, peer, NULL);
+    if (!name)
+        return FASTP2P_ENOMEM;
+    int rc = fastp2p_client_probe_peer(b->client, name);
+    (*env)->ReleaseStringUTFChars(env, peer, name);
+    return rc;
+}
+
 JNIEXPORT jint JNICALL Java_top_fastp2p_cclient_NativeClient_start(JNIEnv *env, jclass cls,
                                                                       jlong handle) {
     (void)cls;

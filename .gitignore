@@ -9,3 +9,6 @@ dist/
 
 /ui/version_windows_amd64.syso
 *.relay-id
+
+/android/.gradle/
+/android/app/.cxx/

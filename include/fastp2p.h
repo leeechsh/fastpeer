@@ -169,6 +169,16 @@ FASTP2P_API int fastp2p_client_add_forward(fastp2p_client *client, const fastp2p
  * are rejected.
  * Strings copied; listener lifetime matches add_forward. Existing ABI 1 is preserved. */
 FASTP2P_API int fastp2p_client_add_socks5(fastp2p_client *client, const fastp2p_socks5 *proxy, uint64_t *id);
+/* Owner thread, outside callbacks. The host owns storage of the 32-byte
+ * Ed25519 seed, scoped to a gateway/account. Set before start. The core
+ * retains its own key across reconnects and never persists a supplied seed. */
+FASTP2P_API int fastp2p_client_set_enrollment_seed(fastp2p_client *, const uint8_t *, size_t);
+/* Read-only UTF-8 JSON. *needed includes NUL. ELIMIT reports required size
+ * without partial output. Retry if the snapshot has grown. No credentials. */
+FASTP2P_API int fastp2p_client_snapshot(const fastp2p_client *, char *, size_t, size_t *needed);
+/* Request a heartbeat on an existing direct path to a named peer. */
+FASTP2P_API int fastp2p_client_probe_peer(fastp2p_client *, const char *peer);
+
 FASTP2P_API int fastp2p_client_start(fastp2p_client *client);
 /* Service once, waiting at most min(max_wait_ms, 10) milliseconds for WSS events.
  * Call repeatedly while running. Network/peer errors are reported via events;

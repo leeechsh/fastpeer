@@ -364,6 +364,13 @@ public final class FastP2PService extends VpnService {
                 JSONObject network = enrollmentConfig.getJSONObject("network");
                 UnderlayNetwork underlay = new UnderlayNetwork(this, "system".equals(network.optString("UnderlayRouting")));
                 underlay.refresh();
+                byte[] seed = SecretStore.enrollmentSeed(this, configurationSource);
+                try {
+                    if (NativeClient.setEnrollmentSeed(handle, seed) != 0)
+                        throw new IllegalStateException("无法加载设备身份");
+                } finally {
+                    java.util.Arrays.fill(seed, (byte) 0);
+                }
                 if (NativeClient.enableConfigPush(handle) != 0) throw new IllegalStateException();
                 if ((tun != null && NativeClient.attachSdwanTun(handle, tun.device.getFd()) != 0) ||
                         NativeClient.start(handle) != 0) {

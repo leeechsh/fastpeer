@@ -8,7 +8,11 @@
 #elif defined(_WIN32)
 #define FASTP2P_PLATFORM_OS "windows-c"
 #elif defined(__APPLE__)
-#if defined(__aarch64__) || defined(__arm64__)
+#include <TargetConditionals.h>
+#if TARGET_OS_IOS
+#define FP_IOS 1
+#define FASTP2P_PLATFORM_OS "ios-c"
+#elif defined(__aarch64__) || defined(__arm64__)
 #define FASTP2P_PLATFORM_OS "darwin-arm64-c"
 #else
 #define FASTP2P_PLATFORM_OS "darwin-x86_64-c"
@@ -116,7 +120,7 @@ int op_shutdown_write(op_socket fd);
 int op_bind(op_socket fd, const struct sockaddr *address, op_socklen length);
 int op_connect(op_socket fd, const struct sockaddr *address, op_socklen length);
 /* Peer transport/NAT only. Application forwarding and WSS use normal I/O. */
-#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
+#if (defined(__APPLE__) && !defined(FP_IOS)) || defined(__linux__) || defined(_WIN32)
 #define FP_SCOPED_UNDERLAY 1
 #endif
 int op_underlay_physical_enabled(void);

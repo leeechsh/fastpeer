@@ -997,7 +997,7 @@ struct fastp2p_client {
     bool relay_resume, relay_snapshot_due, node_sync;
     uint8_t relay_mask;
     bool refresh_ticket;
-    EVP_PKEY *enroll_key;
+    EVP_PKEY *enroll_key, *host_enroll_key;
     uint8_t enroll_proof[FP_CLAIM_SIZE];
     uint64_t enroll_next, relay_provider, site_revision, site_expiry;
     fp_node_table node_permits;
@@ -18666,7 +18666,7 @@ static bool enrollment_enabled(const fastp2p_client *c) {
     const char *path = getenv("FASTPEER_RELAY_IDENTITY");
     const char *role = getenv("FASTPEER_NODE_RELAY");
     return !c->validate_only && (!role || strcmp(role, "serve")) &&
-           (c->config_path[0] || (path && *path)) &&
+           (c->host_enroll_key || c->config_path[0] || (path && *path)) &&
            fastp2p_env_enabled("FASTPEER_AUTO_RELAY", 1);
 }
 
@@ -18677,8 +18677,12 @@ static void enroll_device(fastp2p_client *c, const uint8_t *challenge) {
         snprintf(local, sizeof(local), "%s.relay-id", c->config_path);
         path = local;
     }
-    if (!c->enroll_key)
-        c->enroll_key = fp_enroll_open(path);
+    if (!c->enroll_key) {
+        if (!c->host_enroll_key)
+            c->enroll_key = fp_enroll_open(path);
+        else if (EVP_PKEY_up_ref(c->host_enroll_key))
+            c->enroll_key = c->host_enroll_key;
+    }
     if (!fp_enroll_claim(c->enroll_key, challenge, c->node_id, c->enroll_proof)) {
         c->enroll_error = true;
         emit(c, FASTP2P_EVENT_ERROR, 0, FASTP2P_EIO, "relay device identity unavailable");
@@ -32530,6 +32534,20 @@ unsigned fastp2p_client_ip_state(const fastp2p_client *c, uint32_t *addr) {
     return flags;
 }
 
+int fastp2p_client_set_enrollment_seed(fastp2p_client *c, const uint8_t *seed, size_t len) {
+    static const uint8_t zero[32] = {0};
+    if (!c || !seed || len != sizeof(zero) || !CRYPTO_memcmp(seed, zero, len))
+        return FASTP2P_EINVAL;
+    if (c->running || c->stepping || c->in_callback)
+        return FASTP2P_ESTATE;
+    EVP_PKEY *key = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL, seed, len);
+    if (!key)
+        return FASTP2P_EIO;
+    EVP_PKEY_free(c->host_enroll_key);
+    c->host_enroll_key = key;
+    return FASTP2P_OK;
+}
+
 int fastp2p_client_set_ip_io(fastp2p_client *c, fastp2p_ip_read_fn read_ip,
                              fastp2p_ip_write_fn write_ip, void *user) {
     if (!c || (read_ip == NULL) != (write_ip == NULL))
@@ -34257,6 +34275,7 @@ void fastp2p_client_destroy(fastp2p_client *c) {
     if (!c || c->in_callback || c->stepping)
         return;
     fastp2p_client_stop(c);
+    EVP_PKEY_free(c->host_enroll_key);
     sdwan_free_snapshot(c->sdwan);
     OPENSSL_cleanse(c, sizeof(*c));
     free(c);
@@ -34313,6 +34332,8 @@ const char *fp_ui_node_maintenance(fastp2p_client *c, const char *peer, const ch
     return "无可用的目标节点中继通道";
 }
 
+#endif
+
 const char *fp_ui_ping(fastp2p_client *c, const char *peer) {
     uint64_t now = mono();
     int found = 0, failed = 0;
@@ -34349,7 +34370,6 @@ static json_object *ui_peer(json_object *index, const char *name) {
     }
     return p;
 }
-#endif
 
 /* Shared by the local UI and the periodic gateway report, including SDK builds.
  * The provider can be healthy even while direct wins every packet. */
@@ -34500,6 +34520,8 @@ void fp_ui_node_trace(const fastp2p_client *c, json_object *reply) {
     }
 }
 
+#endif
+
 void fp_ui_add_network_status(const fastp2p_client *c, json_object *status) {
     json_object *index = json_object_new_object(), *out = json_object_new_array();
     uint64_t now = mono();
@@ -34581,4 +34603,54 @@ void fp_ui_add_network_status(const fastp2p_client *c, json_object *status) {
     json_object_put(index);
     json_object_object_add(status, "peers", out);
 }
-#endif
+
+int fastp2p_client_probe_peer(fastp2p_client *c, const char *name) {
+    if (!c || !name || !*name)
+        return FASTP2P_EINVAL;
+    if (!c->running || !c->login_ok || c->stepping || c->in_callback)
+        return FASTP2P_ESTATE;
+    return fp_ui_ping(c, name) ? FASTP2P_EIO : FASTP2P_OK;
+}
+
+int fastp2p_client_snapshot(const fastp2p_client *c, char *buf, size_t cap, size_t *needed) {
+    if (!c || !needed || (!buf && cap))
+        return FASTP2P_EINVAL;
+    if (c->stepping || c->in_callback)
+        return FASTP2P_ESTATE;
+    json_object *root = json_object_new_object(), *routes = json_object_new_array();
+    if (!root || !routes) {
+        json_object_put(root);
+        json_object_put(routes);
+        return FASTP2P_ENOMEM;
+    }
+    op_ju(root, "schema", 1);
+    op_ju(root, "state", c->state);
+    op_ju(root, "gatewayOnline", c->running && c->login_ok);
+    op_ju(root, "clientBytes", sizeof(*c));
+    op_js(root, "relayEnrollment", c->enroll_error ? "error" :
+          c->auto_site && !c->refresh_ticket ? "ticket" : c->enroll_next ? "pending" : "unknown");
+    fp_ui_add_network_status(c, root);
+    json_object_object_add(root, "routes", routes);
+    uint32_t address = 0;
+    if (fastp2p_client_ip_state(c, &address) & FASTP2P_NETWORK_READY) {
+        const fp_net_table *table = &c->sdwan->table;
+        char ip[OP_ADDR_TEXT], cidr[OP_ADDR_TEXT + 4];
+        ipv4_to_text(address, ip);
+        op_js(root, "localIP", ip);
+        for (unsigned i = 0; i < table->count; ++i) {
+            const fp_sdwan_route *r = &table->routes[i];
+            if (r->owner < 0 || table->skipped[i] || c->sdwan->route_lan_bypass[i])
+                continue;
+            ipv4_to_text(r->network, ip);
+            snprintf(cidr, sizeof(cidr), "%s/%u", ip, r->bits);
+            json_object_array_add(routes, json_object_new_string(cidr));
+        }
+    }
+    const char *json = json_object_to_json_string_ext(root, JSON_C_TO_STRING_PLAIN);
+    *needed = json ? strlen(json) + 1 : 0;
+    int result = !json ? FASTP2P_ENOMEM : cap < *needed ? FASTP2P_ELIMIT : FASTP2P_OK;
+    if (!result)
+        memcpy(buf, json, *needed);
+    json_object_put(root);
+    return result;
+}

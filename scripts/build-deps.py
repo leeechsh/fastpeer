@@ -27,7 +27,7 @@ LINUX_MUSL = {
     'mips64el': ('mips64el-linux-musl', 'linux64-mips64', ''),
 }
 parser.add_argument('target',choices=['linux-x86_64','windows-x86_64','android-arm64-v8a','android-x86_64',
-    'macos-arm64','macos-x86_64']+['linux-'+a+'-musl' for a in LINUX_MUSL])
+    'macos-arm64','macos-x86_64','ios-arm64','ios-simulator-arm64']+['linux-'+a+'-musl' for a in LINUX_MUSL])
 parser.add_argument('--work',default=str(Path.home()/'fastp2p-dev/cross'))
 parser.add_argument('--ndk',default=os.environ.get('ANDROID_NDK_HOME',''))
 parser.add_argument('--jobs',type=int,default=min(4,os.cpu_count() or 2))
@@ -167,6 +167,19 @@ elif args.target.endswith('-musl'):
                    '-DCMAKE_AR='+str(archiver),
                    '-DCMAKE_RANLIB='+str(ranlib),
                    '-DCMAKE_EXE_LINKER_FLAGS=-static']
+elif args.target.startswith('ios-'):
+    if sys.platform != 'darwin':
+        raise SystemExit('iOS dependencies require Xcode on macOS')
+    simulator = args.target == 'ios-simulator-arm64'
+    sdk = 'iphonesimulator' if simulator else 'iphoneos'
+    root = subprocess.check_output(['xcrun', '--sdk', sdk, '--show-sdk-path'], text=True).strip()
+    environment['SDKROOT'] = root
+    environment['CC'] = 'clang'
+    environment['CFLAGS'] += ' -target arm64-apple-ios16.0' + ('-simulator' if simulator else '')
+    environment['CFLAGS'] += ' -fapplication-extension'
+    openssl_target = 'iossimulator-arm64-xcrun' if simulator else 'ios64-xcrun'
+    cmake_common += ['-DCMAKE_SYSTEM_NAME=iOS', '-DCMAKE_MACOSX_BUNDLE=OFF', '-DCMAKE_OSX_SYSROOT=' + root,
+                     '-DCMAKE_OSX_ARCHITECTURES=arm64', '-DCMAKE_OSX_DEPLOYMENT_TARGET=16.0']
 elif args.target.startswith('macos-'):
     if sys.platform!='darwin': raise SystemExit('macOS dependencies require an Apple SDK on macOS')
     arch=args.target.removeprefix('macos-')
@@ -224,8 +237,9 @@ igd = ['-DUPNPC_BUILD_SHARED=OFF', '-DUPNPC_BUILD_TESTS=OFF', '-DUPNPC_BUILD_SAM
 if args.target == 'windows-x86_64':
     igd += ['-DMINIUPNPC_TARGET_WINDOWS_VERSION=0x0A00',
             '-DCMAKE_C_FLAGS='+environment['CFLAGS']+' -DMINIUPNPC_SET_SOCKET_TIMEOUT']
-cmake('miniupnpc', igd)
-cmake('libnatpmp', ['-DCMAKE_POLICY_VERSION_MINIMUM=3.5'])
+if not args.target.startswith('ios-'):
+    cmake('miniupnpc', igd)
+    cmake('libnatpmp', ['-DCMAKE_POLICY_VERSION_MINIMUM=3.5'])
 curl=['-DBUILD_CURL_EXE=OFF','-DBUILD_EXAMPLES=OFF','-DBUILD_LIBCURL_DOCS=OFF','-DBUILD_MISC_DOCS=OFF',
       '-DCURL_DISABLE_LDAP=ON','-DCURL_DISABLE_LDAPS=ON',
       '-DUSE_LIBIDN2=OFF','-DCURL_USE_LIBPSL=OFF','-DCURL_BROTLI=OFF','-DCURL_ZSTD=OFF','-DCURL_ZLIB=OFF',
@@ -243,7 +257,7 @@ else:
     if args.target=='windows-x86_64':
         curl+=['-DCURL_USE_SCHANNEL=OFF']
     curl+=ssl+['-DCURL_USE_OPENSSL=ON']
-    if args.target.startswith('macos-'): curl+=['-DCURL_USE_SECTRUST=ON']
+    if args.target.startswith(('macos-', 'ios-')): curl+=['-DCURL_USE_SECTRUST=ON']
     if args.target.startswith('android-'): curl+=['-DCURL_CA_PATH=/system/etc/security/cacerts']
 cmake('curl',curl)
 stamp.write_text(json.dumps(fingerprint,indent=2)+'\n')
