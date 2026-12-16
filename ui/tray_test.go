@@ -123,14 +123,14 @@ func TestViewerMenu(t *testing.T) {
 	app.WaitUntil(3*time.Second, func() bool { return len(app.Surfaces()) > 1 })
 	details := app.Surface("index:1")
 	details.Find("text:节点详情")
-	details.Find("text:节点中继 · 已验证待命")
+	details.Find("label:节点中继 · 已验证待命")
 	app.ClickTray("index:0", core.MouseButtonRight)
 	app.ChoosePopup("查看状态…")
 	app.WaitUntil(3*time.Second, func() bool { return len(app.Surfaces()) > 2 })
 	view := app.Surface("index:2")
 	view.Find("text:" + readOnlyNotice)
 	view.Find("text:本机组网 IP：10.20.30.40")
-	view.Find("text:peer  ·  直连")
+	view.Find("label:peer  ·  直连")
 	for _, id := range []string{"server", "token", "toggle", "save", "service", "uninstall", "service-stop", "service-start"} {
 		if view.Exists("id:" + id) {
 			t.Fatalf("viewer can access %s", id)

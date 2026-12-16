@@ -52,11 +52,11 @@ func trayApp(cx *core.Scope) {
 		if m.state.Get().ReadOnly {
 			title = "FastPeer · 连接状态"
 		}
-		desktop.OpenWindow(cx, desktop.WindowOptions{Title: title, Key: "settings", Width: 430, Height: 640}, func(s *core.Scope) core.Node { return screen(s, m) })
+		desktop.OpenWindow(cx, desktop.WindowOptions{Title: title, Key: "settings", Width: 460, Height: 680}, func(s *core.Scope) core.Node { return screen(s, m) })
 	}
 	details := func() {
 		desktop.OpenWindow(cx, desktop.WindowOptions{Title: "FastPeer · 节点详情", Key: "peers", Width: 520, Height: 650}, func(*core.Scope) core.Node {
-			return core.Scroll{Class: "flex-1", Children: []core.Node{core.View{Class: "p-4", Children: []core.Node{peerList(m)}}}}
+			return page(m, peerList(m))
 		})
 	}
 	login := core.NewSignal(cx, false)

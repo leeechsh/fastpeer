@@ -50,20 +50,29 @@ func meshPreference(target string, peers []control.Peer) string {
 	return ""
 }
 
-func forwardLabel(f control.Forward, peers []control.Peer) string {
-	state := map[string]string{"stopped": "未监听", "listening": "监听中，等待隧道", "direct": "直连", "relay": "中继", "disabled": "已停用"}[f.State]
+func forwardState(f control.Forward, peers []control.Peer) string {
 	if f.Via == "mesh" {
 		switch f.State {
 		case "paused":
-			state = "已暂停，需无 TUN 模式"
+			return "已暂停，需无 TUN 模式"
 		case "listening":
-			state = "监听中" + meshPreference(f.Peer, peers)
+			return "监听中" + meshPreference(f.Peer, peers)
 		case "unavailable":
-			state = "监听失败，请检查端口"
+			return "监听失败，请检查端口"
 		}
-		return fmt.Sprintf("%s · %s · %s / Mesh 自动选路", f.Name, state, strings.ToUpper(f.Protocol))
 	}
-	return fmt.Sprintf("%s · %s · %s / %s", f.Name, state, strings.ToUpper(f.Protocol), strings.ToUpper(f.Via))
+	return map[string]string{"stopped": "未监听", "listening": "监听中，等待隧道", "direct": "直连", "relay": "中继", "disabled": "已停用"}[f.State]
+}
+
+func forwardVia(f control.Forward) string {
+	if f.Via == "mesh" {
+		return "Mesh 自动选路"
+	}
+	return strings.ToUpper(f.Via)
+}
+
+func forwardLabel(f control.Forward, peers []control.Peer) string {
+	return fmt.Sprintf("%s · %s · %s / %s", f.Name, forwardState(f, peers), strings.ToUpper(f.Protocol), forwardVia(f))
 }
 
 func forwardRoute(f control.Forward) string {

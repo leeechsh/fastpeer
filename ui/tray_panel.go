@@ -101,19 +101,7 @@ func panelHeader(m *model) core.Node {
 		}},
 		core.View{Class: "gap-1", Children: []core.Node{
 			core.View{Class: "flex-row gap-2 items-center", Children: []core.Node{
-				core.View{ClassFunc: func() string {
-					const dot = "size-2 rounded-full "
-					switch state().State {
-					case "online":
-						return dot + "bg-emerald-500"
-					case "connecting", "reconnecting":
-						return dot + "bg-amber-500"
-					case "failed", "unavailable":
-						return dot + "bg-rose-500"
-					default:
-						return dot + "bg-slate-400"
-					}
-				}},
+				statusDot(func() string { return stateTone(state()) }),
 				core.Text{ContentFunc: func() string { return stateText(state(), m.svc.Get()) }, Class: "flex-1 text-sm " + panelTitle, MaxLines: 1},
 				core.Show{When: func() bool { return hasModes(state()) }, Then: func(*core.Scope) core.Node {
 					return core.View{Class: "rounded px-2 py-0.5 bg-blue-100 dark:bg-blue-950", Children: []core.Node{
@@ -151,30 +139,8 @@ func panelAction(id string, icon *core.SVG, label func() string, run func(), dis
 		}}
 }
 
-type routeStyle struct {
-	icon      *core.SVG
-	tile, ink string
-}
-
-func trayRouteStyle(p control.Peer) routeStyle {
-	if !peerOffline(p) {
-		switch peerRoute(p) {
-		case "direct":
-			return routeStyle{lucide.ArrowRightLeft(), "bg-emerald-50 dark:bg-emerald-950", "text-emerald-700 dark:text-emerald-300"}
-		case "site":
-			return routeStyle{lucide.Cloud(), "bg-violet-50 dark:bg-violet-950", "text-violet-700 dark:text-violet-300"}
-		case "relay", "node":
-			return routeStyle{lucide.Waypoints(), "bg-blue-50 dark:bg-blue-950", panelBlue}
-		}
-		if peerConnecting(p) {
-			return routeStyle{lucide.Clock3(), "bg-amber-50 dark:bg-amber-950", "text-amber-700 dark:text-amber-300"}
-		}
-	}
-	return routeStyle{lucide.Link2Off(), "bg-slate-100 dark:bg-slate-800", "text-slate-500 dark:text-slate-400"}
-}
-
 func trayPeer(m *model, peer func() control.Peer, details func()) core.Node {
-	style := func() routeStyle { return trayRouteStyle(peer()) }
+	style := func() routeStyle { return peerStyle(peer()) }
 	detail := func() string { _, v := peerPathParts(peer()); return v }
 	return core.View{TestID: "tray-peer-" + peer().Name, Role: core.RoleButton,
 		LabelFunc: func() string { return linkText(peer()) },
@@ -189,11 +155,7 @@ func trayPeer(m *model, peer func() control.Peer, details func()) core.Node {
 		},
 		Class: "flex-row items-center gap-3 rounded-lg px-3 py-1.5 " + panelHover,
 		Children: []core.Node{
-			core.View{ClassFunc: func() string {
-				return "size-8 rounded-lg items-center justify-center " + style().tile + " " + style().ink
-			}, Children: []core.Node{
-				core.Icon{SVGFunc: func() *core.SVG { return style().icon }, Class: "size-4"},
-			}},
+			routeTile(style),
 			core.View{Class: "flex-1 gap-0.5", Children: []core.Node{
 				core.Text{ContentFunc: func() string { return peer().Name }, ClassFunc: func() string {
 					if peerOffline(peer()) {

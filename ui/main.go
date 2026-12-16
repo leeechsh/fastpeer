@@ -2,11 +2,13 @@ package main
 
 import (
 	"errors"
+	"fmt"
 
 	"github.com/leeechsh/fastpeer/ui/internal/control"
 	"github.com/leeechsh/fastpeer/ui/internal/service"
 	"github.com/leeechsh/fastpeer/ui/internal/userdaemon"
 	"github.com/nsgo-dev/nsgo/core"
+	"github.com/nsgo-dev/nsgo/icons/lucide"
 	"net"
 	"reflect"
 	"runtime"
@@ -219,9 +221,6 @@ func action(s control.Status) (string, string) {
 	}
 	return "连接", "connect"
 }
-func button(id string, label func() string, fn func()) core.Node {
-	return core.View{TestID: id, Role: core.RoleButton, LabelFunc: label, Class: "px-3 py-1 rounded bg-blue-700", OnPress: func(core.PressEvent) { fn() }, Children: []core.Node{core.Text{ContentFunc: label, Class: "text-white"}}}
-}
 
 var readOnlyNotice = func() string {
 	if runtime.GOOS == "windows" {
@@ -261,22 +260,23 @@ func settings(cx *core.Scope, m *model) core.Node {
 		}
 		m.send(cx, control.Request{Op: "configure", Host: h, Port: n, Token: k}, func() { key.Set(""); edited = false })
 	}
-	toggle := func() { _, op := action(m.state.Get()); m.send(cx, control.Request{Op: op}, nil) }
-	field := "h-9 px-2 rounded border border-neutral-400 text-neutral-900 bg-white"
-	return core.View{Class: "gap-2", Children: []core.Node{
-		core.Show{When: func() bool { return hasModes(m.state.Get()) },
-			Then: func(scope *core.Scope) core.Node { return modeSettings(scope, m, field) }},
-		core.Text{Content: "服务器地址（主机:端口）"},
-		core.Input{TestID: "server", Value: addr.Get, OnChange: func(v string) { edited = true; addr.Set(v) }, Placeholder: "vpn.example.com:27183", Class: field, MaxLength: 258},
-		core.Text{ContentFunc: func() string {
-			if m.state.Get().Configured {
-				return "Token 已设置，同一服务器可留空"
-			}
-			return "Token"
+	return card(
+		cardTitle(lucide.Server(), label("网关")),
+		core.View{Class: stackField, Children: []core.Node{
+			text("服务器地址（主机:端口）", noteText),
+			core.Input{TestID: "server", Value: addr.Get, OnChange: func(v string) { edited = true; addr.Set(v) }, Placeholder: "vpn.example.com:27183", NoAutoCorrect: true, Class: inputLook, MaxLength: 258},
 		}},
-		core.Input{TestID: "token", Value: key.Get, Masked: true, NoAutoCorrect: true, MaxLength: 16, OnChange: key.Set, Class: field},
-		core.View{Class: "flex-row gap-2", Children: []core.Node{button("save", func() string { return "保存配置" }, save), button("toggle", func() string { v, _ := action(m.state.Get()); return v }, toggle)}},
-	}}
+		core.View{Class: stackField, Children: []core.Node{
+			liveText(func() string {
+				if m.state.Get().Configured {
+					return "Token 已设置，同一服务器可留空"
+				}
+				return "Token"
+			}, noteText),
+			core.Input{TestID: "token", Value: key.Get, Masked: true, NoAutoCorrect: true, MaxLength: 16, OnChange: key.Set, Placeholder: "16 位数字", Class: inputLook},
+		}},
+		buttonRow(button("save", primary, nil, label("保存配置"), save)),
+	)
 }
 
 func screen(cx *core.Scope, m *model) core.Node {
@@ -290,97 +290,225 @@ func screen(cx *core.Scope, m *model) core.Node {
 }
 
 func connectionScreen(cx *core.Scope, m *model, openForwards func()) core.Node {
-	return core.Scroll{Class: "flex-1", Children: []core.Node{core.View{Class: "p-4 gap-2", Children: []core.Node{
-		core.Text{Content: productLabel, Class: "text-xl font-semibold"},
-		core.Text{ContentFunc: func() string { return stateText(m.state.Get(), m.svc.Get()) }},
-		core.Show{When: func() bool { return hasModes(m.state.Get()) }, Then: func(*core.Scope) core.Node {
-			return core.Text{ContentFunc: func() string { return modeText(m.state.Get()) }, Class: "font-semibold"}
-		}},
-		core.Show{When: func() bool { return m.state.Get().LocalIP != "" }, Then: func(*core.Scope) core.Node {
-			return core.Text{ContentFunc: func() string { return localIPText(m.state.Get()) }}
-		}},
-		core.Show{When: func() bool { return canForward(m.state.Get()) }, Then: func(*core.Scope) core.Node {
-			return button("forwards", func() string { return "管理端口转发" }, openForwards)
-		}},
-		core.Show{When: func() bool { return canEdit(m.state.Get()) },
+	state, svc := m.state.Get, m.svc.Get
+	missing := func() bool { return svc().Checked && !svc().Installed }
+	footer := "退出界面不会断开连接。"
+	if inTerminal {
+		footer += "Tab 切换，Enter 确认，Ctrl+Q 退出。"
+	}
+	return page(m,
+		statusCard(cx, m),
+		// Nothing else works before the service exists, so installing it comes first.
+		when(missing, func() core.Node { return serviceCard(m) }),
+		core.Show{When: func() bool { return canEdit(state()) },
 			Then: func(scope *core.Scope) core.Node { return settings(scope, m) },
 			Else: func(*core.Scope) core.Node {
-				return core.Text{ContentFunc: func() string {
-					if m.state.Get().ReadOnly {
-						return readOnlyNotice
-					}
-					return ""
-				}}
+				return when(func() bool { return state().ReadOnly }, func() core.Node {
+					return card(core.View{Class: "flex-row items-center gap-2", Children: nodes(
+						glyph(lucide.Lock(), "size-4 text-slate-500 dark:text-slate-400"),
+						text(readOnlyNotice, "flex-1 "+bodyText),
+					)})
+				})
 			}},
-		core.Text{ContentFunc: func() string { return message(m) }},
-		button("check-update", func() string { return "检查更新" }, m.checkUpdate),
-		core.Show{When: func() bool { return m.updateTag.Get() != "" && !m.state.Get().ReadOnly }, Then: func(*core.Scope) core.Node {
-			return button("apply-update", func() string {
-				return "更新至 " + service.ShortTag(m.updateTag.Get()) + " 并重启服务（隧道将断开）"
-			}, m.installUpdate)
-		}},
+		core.Show{When: func() bool { return canEdit(state()) && hasModes(state()) },
+			Then: func(scope *core.Scope) core.Node { return modeSettings(scope, m) }},
+		when(func() bool { return canForward(state()) }, func() core.Node {
+			return card(core.View{Class: twoLines + "gap-3", Children: nodes(
+				core.View{Class: "flex-1 " + stackTight, Children: []core.Node{
+					cardTitle(lucide.Cable(), label("端口转发")),
+					liveText(func() string {
+						if n := len(state().Forwards); n > 0 {
+							return fmt.Sprintf("已有 %d 条规则", n)
+						}
+						return "把本机端口转发到其他节点的服务"
+					}, noteText),
+				}},
+				button("forwards", secondary, nil, label("管理端口转发"), openForwards),
+			)})
+		}),
 		peerList(m),
-		core.Text{ContentFunc: func() string {
-			if v := m.svc.Get().InstalledVersion; v != "" {
+		when(func() bool { return !missing() }, func() core.Node { return serviceCard(m) }),
+		text(footer, "text-center "+noteText),
+	)
+}
+
+func statusCard(cx *core.Scope, m *model) core.Node {
+	state := m.state.Get
+	return card(
+		core.View{Class: "flex-row items-center gap-2", Children: nodes(
+			appMark(),
+			text("FastPeer", heading),
+			text(strings.TrimSpace(versionFile), "flex-1 "+noteText),
+			when(func() bool { s := state(); return canEdit(s) && s.State != "unavailable" && s.State != "loading" }, func() core.Node {
+				toggle := func() { _, op := action(state()); m.send(cx, control.Request{Op: op}, nil) }
+				title := func() string { v, _ := action(state()); return v }
+				return core.Show{When: func() bool { return state().Wanted },
+					Then: func(*core.Scope) core.Node { return button("toggle", secondary, lucide.Power(), title, toggle) },
+					Else: func(*core.Scope) core.Node { return button("toggle", primary, lucide.Power(), title, toggle) }}
+			}),
+		)},
+		core.View{Class: stackTight, Children: []core.Node{
+			core.View{Class: "flex-row items-center gap-2", Children: []core.Node{
+				statusDot(func() string { return stateTone(state()) }),
+				liveText(func() string { return stateText(state(), m.svc.Get()) }, "flex-1 "+titleText),
+			}},
+			when(func() bool { return state().LocalIP != "" }, func() core.Node {
+				return liveText(func() string { return localIPText(state()) }, "pl-4 "+noteText)
+			}),
+			when(func() bool { return hasModes(state()) }, func() core.Node {
+				return liveText(func() string { return modeText(state()) }, "pl-4 "+noteText)
+			}),
+		}},
+	)
+}
+
+func serviceCard(m *model) core.Node {
+	state, svc := m.state.Get, m.svc.Get
+	return card(
+		cardTitle(lucide.HardDrive(), func() string {
+			if v := svc().InstalledVersion; v != "" {
 				return "后台服务 · " + v
 			}
 			return "后台服务"
-		}, Class: "font-semibold"},
-		core.Text{ContentFunc: func() string { return serviceText(m.svc.Get(), m.state.Get()) }},
-		core.Show{When: func() bool {
-			return !m.state.Get().ReadOnly && (runtime.GOOS == "darwin" || m.state.Get().State != "loading")
-		},
-			Then: func(*core.Scope) core.Node {
-				return core.View{Class: "gap-2", Children: []core.Node{
-					core.Show{When: func() bool { return m.svc.Get().Installed }, Then: func(*core.Scope) core.Node {
-						return core.View{Class: "flex-row gap-2", Children: []core.Node{
-							button("service-start", func() string { return "启动后台服务" }, func() { m.manage(service.Start) }),
-							button("service-stop", func() string { return "停止后台服务" }, func() { m.manage(service.Stop) }),
-						}}
-					}},
-					core.Show{When: func() bool { return userdaemon.Dir() == "" }, Then: func(*core.Scope) core.Node {
-						return core.View{Class: "gap-2", Children: []core.Node{core.View{Class: "flex-row gap-2", Children: []core.Node{
-							button("service", func() string { return installLabel(m.svc.Get()) }, func() { m.manage(service.Install) }),
-							button("uninstall", func() string { return "卸载后台服务" }, func() { m.manage(service.Uninstall) })}},
-							core.Text{Content: "卸载会保留配置和节点身份，重新安装后可直接连接。"}}}
-					}},
-				}}
-			}},
-		core.Text{Content: "退出界面不会断开连接。终端用 Tab 切换，Enter 确认，Ctrl+Q 退出。"}}}}}
+		}, button("check-update", quiet, lucide.RefreshCw(), label("检查更新"), m.checkUpdate)),
+		liveText(func() string { return serviceText(svc(), state()) }, bodyText),
+		when(func() bool { return m.updateTag.Get() != "" && !state().ReadOnly }, func() core.Node {
+			return core.View{Class: stackTight + " items-start", Children: []core.Node{
+				button("apply-update", primary, lucide.Download(), func() string {
+					return "更新至 " + service.ShortTag(m.updateTag.Get()) + " 并重启服务"
+				}, m.installUpdate),
+				text("重启服务时隧道会短暂断开。", noteText),
+			}}
+		}),
+		when(func() bool { return !state().ReadOnly && (runtime.GOOS == "darwin" || state().State != "loading") }, func() core.Node {
+			system := userdaemon.Dir() == ""
+			return core.View{Class: stackLoose, Children: nodes(
+				when(func() bool { return svc().Installed }, func() core.Node {
+					return buttonRow(
+						button("service-start", secondary, lucide.Play(), label("启动后台服务"), func() { m.manage(service.Start) }),
+						button("service-stop", secondary, lucide.Square(), label("停止后台服务"), func() { m.manage(service.Stop) }),
+					)
+				}),
+				when(func() bool { return system && !svc().Installed }, func() core.Node {
+					return buttonRow(button("service", primary, lucide.Download(), func() string { return installLabel(svc()) }, func() { m.manage(service.Install) }))
+				}),
+				when(func() bool { return system && svc().Installed }, func() core.Node {
+					return core.View{Class: stackLoose, Children: []core.Node{
+						buttonRow(
+							button("service", secondary, lucide.RotateCw(), func() string { return installLabel(svc()) }, func() { m.manage(service.Install) }),
+							button("uninstall", danger, lucide.Trash(), label("卸载后台服务"), func() { m.manage(service.Uninstall) }),
+						),
+						text("卸载会保留配置和节点身份，重新安装后可直接连接。", noteText),
+					}}
+				}),
+			)}
+		}),
+	)
 }
 
 func peerList(m *model) core.Node {
-	return core.View{Class: "gap-2", Children: []core.Node{
-		core.Show{When: func() bool { return m.state.Get().NodeProvider != nil }, Then: func(*core.Scope) core.Node {
-			return core.Text{ContentFunc: func() string { return providerText(m.state.Get().NodeProvider) }, Class: "text-sm"}
-		}},
-		core.Text{Content: "节点详情", Class: "font-semibold"},
-		core.Show{When: func() bool { return canPingAll(m.state.Get()) }, Then: func(*core.Scope) core.Node {
-			return button("ping-all", func() string { return "测试全部直连节点延迟" }, func() { m.ping("") })
-		}},
-		core.Show{When: func() bool { return len(m.state.Get().Peers) == 0 }, Then: func(*core.Scope) core.Node {
-			return core.Text{Content: "暂无节点"}
-		}},
-		core.Each(func() []control.Peer { return m.state.Get().Peers }, func(p control.Peer) string { return p.Name },
-			func(_ *core.Scope, peer func() control.Peer, _ func() int) core.Node {
-				label := func() string { return linkText(peer()) }
-				details := func() string { return trafficDetails(peer()) }
-				return core.View{Class: "p-2 gap-1 rounded border border-neutral-400", Children: []core.Node{
-					core.View{Class: "flex-row gap-2", Children: []core.Node{
-						core.Text{ContentFunc: label, Class: "flex-1 font-semibold"},
-						core.Show{When: func() bool { return m.state.Get().CanPing && peer().Link == "direct" && !peerOffline(peer()) }, Then: func(*core.Scope) core.Node {
-							return button("ping-"+peer().Name, func() string {
-								if t := peer().Traffic; t != nil && t.Preferred != "direct" {
-									return "测直连延迟"
-								}
-								return "测延迟"
-							}, func() { m.ping(peer().Name) })
-						}},
-					}},
-					core.Show{When: func() bool { return details() != "" }, Then: func(*core.Scope) core.Node {
-						return core.Text{ContentFunc: details, Class: "text-sm"}
-					}},
-				}}
+	state := m.state.Get
+	return core.View{Class: stackLoose, Children: []core.Node{
+		when(func() bool { return state().NodeProvider != nil }, func() core.Node {
+			return card(cardTitle(lucide.Waypoints(), label("本机节点中继")),
+				core.View{Class: stackTight, Children: []core.Node{
+					factRow(func() detail {
+						p := state().NodeProvider
+						if p == nil {
+							return detail{}
+						}
+						return detail{Key: "配对", Value: fmt.Sprintf("已配对 %d · 等待 %d", p.Paired, p.Waiting)}
+					}),
+					factRow(func() detail {
+						p := state().NodeProvider
+						if p == nil {
+							return detail{}
+						}
+						return detail{Key: "累计转发", Value: fmt.Sprintf("%s · %d 个业务包 · 验证包 %d", byteText(p.Bytes), p.Packets, p.Probes)}
+					}),
+				}})
+		}),
+		core.View{Class: "flex-row items-center gap-2", Children: []core.Node{
+			text("节点详情", titleText),
+			badge(func() string { return strconv.Itoa(len(state().Peers)) }, toneSlate),
+			core.View{Class: "flex-1"},
+			when(func() bool { return canPingAll(state()) }, func() core.Node {
+				return button("ping-all", quiet, lucide.Activity(), label("测试全部直连节点延迟"), func() { m.ping("") })
 			}),
+		}},
+		when(func() bool { return len(state().Peers) == 0 }, func() core.Node {
+			return card(text("暂无节点", "text-center "+noteText))
+		}),
+		core.Each(func() []control.Peer { return state().Peers }, func(p control.Peer) string { return p.Name },
+			func(_ *core.Scope, peer func() control.Peer, _ func() int) core.Node { return peerCard(m, peer) }),
+	}}
+}
+
+func peerCard(m *model, peer func() control.Peer) core.Node {
+	style := func() routeStyle { return peerStyle(peer()) }
+	extra := func() string { _, v := peerPathParts(peer()); return v }
+	facts := func(volume bool) func() []detail {
+		return func() []detail {
+			var out []detail
+			for _, d := range peerDetails(peer()) {
+				if d.Volume == volume {
+					out = append(out, d)
+				}
+			}
+			return out
+		}
+	}
+	list := func(volume bool) core.Node {
+		rows := facts(volume)
+		return when(func() bool { return len(rows()) > 0 }, func() core.Node {
+			return core.View{Class: stackLoose, Children: nodes(
+				divider(),
+				core.View{Class: stackTight, Children: []core.Node{
+					core.Each(rows, func(d detail) string { return d.Key }, func(_ *core.Scope, d func() detail, _ func() int) core.Node { return factRow(d) }),
+				}},
+			)}
+		})
+	}
+	return card(
+		core.View{Class: twoLines + "gap-3", Children: []core.Node{
+			core.View{Class: twoLines + "flex-1 gap-3", LabelFunc: func() string { return linkText(peer()) }, Children: []core.Node{
+				routeTile(style),
+				core.View{Class: "flex-1 " + stackTight, Children: []core.Node{
+					core.Text{ContentFunc: func() string { return peer().Name }, Class: titleText, MaxLines: 1, EllipsizeMode: core.EllipsizeMiddle},
+					when(func() bool { return peer().IP != "" }, func() core.Node { return liveText(func() string { return peer().IP }, noteText) }),
+				}},
+				core.View{Class: "max-w-40 items-end " + stackTight, Children: []core.Node{
+					core.Text{ContentFunc: func() string { v, _ := peerPathParts(peer()); return v }, MaxLines: 1,
+						ClassFunc: func() string { return buttonFont + style().ink }},
+					when(func() bool { return extra() != "" }, func() core.Node {
+						return core.Text{ContentFunc: extra, Class: "text-right " + noteText, MaxLines: 1, EllipsizeMode: core.EllipsizeMiddle}
+					}),
+				}},
+			}},
+			when(func() bool { return m.state.Get().CanPing && peer().Link == "direct" && !peerOffline(peer()) }, func() core.Node {
+				return button("ping-"+peer().Name, secondary, nil, func() string {
+					if t := peer().Traffic; t != nil && t.Preferred != "direct" {
+						return "测直连延迟"
+					}
+					return "测延迟"
+				}, func() { m.ping(peer().Name) })
+			}),
+		}},
+		list(false), list(true),
+	)
+}
+
+// factRow aligns values in a column. Sentences take the whole row.
+func factRow(d func() detail) core.Node {
+	return core.View{Class: "flex-row items-start gap-2", LabelFunc: func() string { return withLabel(d().Key, d().Value) }, Children: []core.Node{
+		core.Text{ContentFunc: func() string { return d().Key }, ClassFunc: func() string {
+			if d().Value == "" {
+				return "flex-1 " + valueText
+			}
+			return "w-20 " + noteText
+		}},
+		when(func() bool { return d().Value != "" }, func() core.Node {
+			return liveText(func() string { return d().Value }, "flex-1 "+valueText)
+		}),
 	}}
 }

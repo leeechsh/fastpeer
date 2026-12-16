@@ -7,6 +7,7 @@ import (
 
 	"github.com/leeechsh/fastpeer/ui/internal/control"
 	"github.com/nsgo-dev/nsgo/core"
+	"github.com/nsgo-dev/nsgo/icons/lucide"
 )
 
 // The editor owns its draft. Watch updates may change live route status but
@@ -24,17 +25,19 @@ func forwardPanel(cx *core.Scope, m *model) core.Node {
 		m.notice.Set("")
 		draft.Set(control.Request{Op: "forward", Action: action, Index: index, Revision: s.ForwardRevision, Rule: &rule})
 	}
-	return core.View{Class: "gap-2", Children: []core.Node{
-		core.Text{Content: "端口转发", Class: "text-xl font-semibold"},
-		core.Text{ContentFunc: func() string {
-			if m.state.Get().MeshForward && m.state.Get().Mode == "tun" {
-				return "TUN 模式可直接访问组网 IP。切换至无 TUN 模式可使用 Mesh 端口转发。"
-			}
-			if !m.state.Get().Wanted {
-				return "当前已断开。保存后，下次连接时开始监听。"
-			}
-			return "仅本机监听。同一台电脑上的其他用户也可以访问这些端口。"
-		}, Class: "text-sm"},
+	return core.View{Class: stackLoose, Children: []core.Node{
+		core.View{Class: stackTight, Children: []core.Node{
+			text("端口转发", heading),
+			liveText(func() string {
+				if m.state.Get().MeshForward && m.state.Get().Mode == "tun" {
+					return "TUN 模式可直接访问组网 IP。切换至无 TUN 模式可使用 Mesh 端口转发。"
+				}
+				if !m.state.Get().Wanted {
+					return "当前已断开。保存后，下次连接时开始监听。"
+				}
+				return "仅本机监听。同一台电脑上的其他用户也可以访问这些端口。"
+			}, noteText),
+		}},
 		core.Show{When: func() bool { return draft.Get().Rule != nil }, Then: func(scope *core.Scope) core.Node {
 			return forwardEditor(scope, m, draft.Get(), func() { draft.Set(control.Request{}) })
 		}, Else: func(scope *core.Scope) core.Node {
@@ -44,19 +47,25 @@ func forwardPanel(cx *core.Scope, m *model) core.Node {
 				rule     control.Forward
 				revision string
 			}
-			return core.View{Class: "gap-2", Children: []core.Node{
-				core.Show{When: func() bool { return m.state.Get().MeshForward && m.state.Get().Mode == "no-tun" }, Then: func(*core.Scope) core.Node {
-					return button("forward-mesh", func() string { return "添加 Mesh 转发" }, func() { start(0, true) })
+			mesh := func() bool { return m.state.Get().MeshForward && m.state.Get().Mode == "no-tun" }
+			addLabel := func() string {
+				if m.state.Get().MeshForward {
+					return "高级 · 添加传统转发"
+				}
+				return "添加转发"
+			}
+			return core.View{Class: stackLoose, Children: []core.Node{
+				core.Show{When: mesh, Then: func(*core.Scope) core.Node {
+					return buttonRow(
+						button("forward-mesh", primary, lucide.Plus(), label("添加 Mesh 转发"), func() { start(0, true) }),
+						button("forward-add", secondary, nil, addLabel, func() { start(0, false) }),
+					)
+				}, Else: func(*core.Scope) core.Node {
+					return buttonRow(button("forward-add", secondary, lucide.Plus(), addLabel, func() { start(0, false) }))
 				}},
-				button("forward-add", func() string {
-					if m.state.Get().MeshForward {
-						return "高级 · 添加传统转发"
-					}
-					return "添加转发"
-				}, func() { start(0, false) }),
-				core.Show{When: func() bool { return len(m.state.Get().Forwards) == 0 }, Then: func(*core.Scope) core.Node {
-					return core.Text{Content: "暂无规则。可将本机端口转发到对端的 SSH 或其他服务。"}
-				}},
+				when(func() bool { return len(m.state.Get().Forwards) == 0 }, func() core.Node {
+					return card(text("暂无规则。可将本机端口转发到对端的 SSH 或其他服务。", "text-center "+noteText))
+				}),
 				core.Each(func() []row {
 					s := m.state.Get()
 					rows := make([]row, len(s.Forwards))
@@ -71,28 +80,44 @@ func forwardPanel(cx *core.Scope, m *model) core.Node {
 					send := func(action string) {
 						m.send(scope, control.Request{Op: "forward", Revision: item.revision, Index: item.index, Action: action}, func() { confirm.Set("") })
 					}
-					return core.View{Class: "p-2 gap-1 rounded border border-neutral-400", Children: []core.Node{
-						core.Text{ContentFunc: func() string { return forwardLabel(current().rule, m.state.Get().Peers) }, Class: "font-semibold"},
-						core.Text{ContentFunc: func() string { return forwardRoute(current().rule) }, Class: "text-sm"},
+					return card(
+						core.View{Class: stackTight, Children: []core.Node{
+							core.View{Class: "flex-row items-center gap-2", LabelFunc: func() string { return forwardLabel(current().rule, m.state.Get().Peers) }, Children: []core.Node{
+								core.Text{ContentFunc: func() string { return current().rule.Name }, Class: "flex-1 " + titleText, MaxLines: 1},
+								badge(func() string { return strings.ToUpper(current().rule.Protocol) }, toneSlate),
+								badge(func() string {
+									if r := current().rule; r.Via != "mesh" {
+										return "隧道 " + forwardVia(r)
+									}
+									return forwardVia(current().rule)
+								}, toneBlue),
+							}},
+							liveText(func() string { return forwardRoute(current().rule) }, bodyText),
+							core.View{Class: "flex-row items-center gap-2", Children: []core.Node{
+								statusDot(func() string { return forwardTone(current().rule.State) }),
+								liveText(func() string { return forwardState(current().rule, m.state.Get().Peers) }, "flex-1 "+noteText),
+							}},
+						}},
+						divider(),
 						core.Show{When: func() bool { return confirm.Get() == key }, Then: func(*core.Scope) core.Node {
-							return core.View{Class: "gap-1", Children: []core.Node{
-								core.Text{Content: "删除后，此规则上的连接会关闭。"},
-								core.View{Class: "flex-row gap-2", Children: []core.Node{
-									button("forward-confirm-"+id, func() string { return "确认删除" }, func() { send("delete") }),
-									button("forward-keep-"+id, func() string { return "取消" }, func() { confirm.Set("") }),
-								}},
+							return core.View{Class: stackLoose, Children: []core.Node{
+								text("删除后，此规则上的连接会关闭。", bodyText),
+								buttonRow(
+									button("forward-confirm-"+id, danger, lucide.Trash(), label("确认删除"), func() { send("delete") }),
+									button("forward-keep-"+id, secondary, nil, label("取消"), func() { confirm.Set("") }),
+								),
 							}}
 						}, Else: func(*core.Scope) core.Node {
-							return core.View{Class: "flex-row gap-2", Children: []core.Node{
-								core.Show{When: func() bool { return current().rule.State == "unavailable" }, Then: func(*core.Scope) core.Node {
-									return button("forward-retry-"+id, func() string { return "重试" }, func() { send("enable") })
-								}},
-								button("forward-edit-"+id, func() string { return "编辑" }, func() {
+							return buttonRow(
+								when(func() bool { return current().rule.State == "unavailable" }, func() core.Node {
+									return button("forward-retry-"+id, primary, lucide.RotateCw(), label("重试"), func() { send("enable") })
+								}),
+								button("forward-edit-"+id, secondary, nil, label("编辑"), func() {
 									if m.state.Get().ForwardRevision == item.revision {
 										start(item.index, false)
 									}
 								}),
-								button("forward-toggle-"+id, func() string {
+								button("forward-toggle-"+id, secondary, nil, func() string {
 									if current().rule.State == "disabled" {
 										return "启用"
 									}
@@ -104,10 +129,10 @@ func forwardPanel(cx *core.Scope, m *model) core.Node {
 										send("disable")
 									}
 								}),
-								button("forward-delete-"+id, func() string { return "删除" }, func() { confirm.Set(key) }),
-							}}
+								button("forward-delete-"+id, danger, nil, label("删除"), func() { confirm.Set(key) }),
+							)
 						}},
-					}}
+					)
 				}),
 			}}
 		}},
@@ -135,24 +160,15 @@ func forwardEditor(cx *core.Scope, m *model, req control.Request, closeForm func
 	local, port := core.NewSignal(cx, number(r.Listen)), core.NewSignal(cx, number(r.Port))
 	proto, via := core.NewSignal(cx, r.Protocol), core.NewSignal(cx, r.Via)
 	choose := core.NewSignal(cx, false)
-	field := func(key, label, example string, s *core.Signal[string], limit int) core.Node {
-		class := "gap-1"
+	field := func(key, title, example string, s *core.Signal[string], limit int) core.Node {
+		class := stackField
 		if key == "listen" {
 			class += " flex-1"
 		}
 		return core.View{Class: class, Children: []core.Node{
-			core.Text{Content: label, Class: "text-sm"},
-			core.Input{TestID: "forward-" + key, Value: s.Get, OnChange: s.Set, Placeholder: example, NoAutoCorrect: true, Class: "h-9 px-2 rounded border border-neutral-400 bg-white text-neutral-900", MaxLength: limit},
+			text(title, noteText),
+			core.Input{TestID: "forward-" + key, Value: s.Get, OnChange: s.Set, Placeholder: example, NoAutoCorrect: true, Class: inputLook, MaxLength: limit},
 		}}
-	}
-	cycle := func(id, title, a, b string, s *core.Signal[string]) core.Node {
-		return button("forward-"+id, func() string { return title + " " + strings.ToUpper(s.Get()) }, func() {
-			if s.Get() == a {
-				s.Set(b)
-			} else {
-				s.Set(a)
-			}
-		})
 	}
 	save := func() {
 		if req.Revision != m.state.Get().ForwardRevision {
@@ -173,55 +189,80 @@ func forwardEditor(cx *core.Scope, m *model, req control.Request, closeForm func
 		req.Rule = &f
 		m.send(cx, req, closeForm)
 	}
-	title := "新建规则"
+	title, warning := "新建规则", ""
 	if req.Index > 0 {
-		title = fmt.Sprintf("编辑 #%d · 修改转发路径会关闭本规则上的连接", req.Index)
+		title, warning = fmt.Sprintf("编辑 #%d", req.Index), "修改转发路径会关闭本规则上的连接。"
 	}
-	return core.View{Class: "gap-2", Children: []core.Node{
-		core.Text{Content: title, Class: "font-semibold"},
-		core.Show{When: func() bool { return mesh }, Then: func(*core.Scope) core.Node {
-			return core.Text{Content: "仅监听 127.0.0.1，自动复用组网直连或中继。请确认可通过组网地址访问目标服务。"}
-		}},
+	if mesh {
+		warning = strings.TrimSpace(warning + " 仅监听 127.0.0.1，自动复用组网直连或中继。请确认可通过组网地址访问目标服务。")
+	}
+	return card(
+		cardTitle(lucide.Cable(), label(title)),
+		when(func() bool { return warning != "" }, func() core.Node { return text(warning, noteText) }),
 		field("name", "规则名", "autodl-ssh", name, 63),
-		core.View{Class: "flex-row gap-2 items-center", Children: []core.Node{
+		core.View{Class: "flex-row gap-3 items-end", Children: []core.Node{
 			field("listen", "本机端口", "2222", local, 5),
-			legacy(cycle("bind", "监听", "127.0.0.1", "::1", bind)),
+			legacy(segments("forward-bind", "监听地址", bind, [2]string{"127.0.0.1", "127.0.0.1"}, [2]string{"::1", "::1"})),
 		}},
 		field("peer", peerLabel, "输入节点名或从列表选择", peer, 31),
-		core.Show{When: func() bool { return len(m.state.Get().Peers) > 0 }, Then: func(*core.Scope) core.Node {
-			return core.View{Class: "gap-1", Children: []core.Node{
-				button("forward-choose", func() string {
+		when(func() bool { return len(m.state.Get().Peers) > 0 }, func() core.Node {
+			return core.View{Class: stackField, Children: []core.Node{
+				core.View{Class: "flex-row " + outdent, Children: []core.Node{button("forward-choose", quiet, lucide.ListTree(), func() string {
 					if choose.Get() {
 						return "收起节点列表"
 					}
 					return "选择节点"
-				}, func() { choose.Set(!choose.Get()) }),
-				core.Show{When: choose.Get, Then: func(*core.Scope) core.Node {
-					return core.Each(func() []control.Peer { return m.state.Get().Peers }, func(p control.Peer) string { return p.Name }, func(_ *core.Scope, p func() control.Peer, _ func() int) core.Node {
-						return button("forward-peer-"+p().Name, func() string { return strings.TrimSpace(p().Name + "  " + p().IP) }, func() { peer.Set(p().Name); choose.Set(false) })
-					})
-				}},
+				}, func() { choose.Set(!choose.Get()) })}},
+				when(choose.Get, func() core.Node {
+					return core.Scroll{Class: pickerLook, Children: []core.Node{
+						core.Each(func() []control.Peer { return m.state.Get().Peers }, func(p control.Peer) string { return p.Name }, func(_ *core.Scope, p func() control.Peer, _ func() int) core.Node {
+							return core.View{TestID: "forward-peer-" + p().Name, Role: core.RoleButton, Class: pickerRow,
+								LabelFunc: func() string { return strings.TrimSpace(p().Name + "  " + p().IP) },
+								OnPress:   func(core.PressEvent) { peer.Set(p().Name); choose.Set(false) },
+								Children: []core.Node{
+									core.Text{ContentFunc: func() string { return p().Name }, Class: "flex-1 " + bodyText, MaxLines: 1, EllipsizeMode: core.EllipsizeMiddle},
+									core.Text{ContentFunc: func() string { return p().IP }, Class: noteText, MaxLines: 1},
+								}}
+						}),
+					}}
+				}),
 			}}
-		}},
+		}),
 		legacy(field("host", "目标主机（从对端访问）", "127.0.0.1", host, 253)),
 		field("port", "目标端口", "22", port, 5),
-		core.View{Class: "flex-row gap-2", Children: []core.Node{cycle("protocol", "业务", "tcp", "udp", proto), legacy(cycle("via", "隧道", "tcp", "quic", via))}},
-		core.View{Class: "flex-row gap-2", Children: []core.Node{
-			button("forward-save", func() string { return "保存规则" }, save),
-			button("forward-cancel", func() string { return "取消" }, func() { m.notice.Set(""); closeForm() }),
+		core.View{Class: "flex-row gap-4", Children: []core.Node{
+			segments("forward-protocol", "业务协议", proto, [2]string{"tcp", "TCP"}, [2]string{"udp", "UDP"}),
+			legacy(segments("forward-via", "隧道协议", via, [2]string{"tcp", "TCP"}, [2]string{"quic", "QUIC"})),
 		}},
-	}}
+		buttonRow(
+			button("forward-save", primary, nil, label("保存规则"), save),
+			button("forward-cancel", secondary, nil, label("取消"), func() { m.notice.Set(""); closeForm() }),
+		),
+	)
+}
+
+func forwardTone(state string) string {
+	switch state {
+	case "direct":
+		return "bg-emerald-500"
+	case "relay", "listening":
+		return "bg-blue-500"
+	case "unavailable":
+		return "bg-rose-500"
+	}
+	return "bg-slate-400"
 }
 
 func canForward(s control.Status) bool { return !s.ReadOnly && s.ForwardRevision != "" && s.Configured }
 
 func forwardScreen(cx *core.Scope, m *model, back func()) core.Node {
-	children := []core.Node{}
+	var top core.Node
 	if back != nil {
-		children = append(children, button("forward-back", func() string { return "返回连接设置" }, back))
+		top = core.View{Class: "flex-row " + outdent, Children: []core.Node{
+			button("forward-back", quiet, lucide.ArrowLeft(), label("返回连接设置"), back),
+		}}
 	}
-	children = append(children, core.Text{ContentFunc: m.notice.Get}, core.Show{When: func() bool { return canForward(m.state.Get()) }, Then: func(scope *core.Scope) core.Node { return forwardPanel(scope, m) }, Else: func(*core.Scope) core.Node {
-		return core.Text{Content: "请检查后台版本、配置和本机管理权限"}
+	return page(m, top, core.Show{When: func() bool { return canForward(m.state.Get()) }, Then: func(scope *core.Scope) core.Node { return forwardPanel(scope, m) }, Else: func(*core.Scope) core.Node {
+		return card(text("请检查后台版本、配置和本机管理权限", bodyText))
 	}})
-	return core.Scroll{Class: "flex-1", Children: []core.Node{core.View{Class: "p-4 gap-2", Children: children}}}
 }

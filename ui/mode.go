@@ -11,6 +11,7 @@ import (
 
 	"github.com/leeechsh/fastpeer/ui/internal/control"
 	"github.com/nsgo-dev/nsgo/core"
+	"github.com/nsgo-dev/nsgo/icons/lucide"
 )
 
 // An absent mode identifies an older service. Do not send it mode changes.
@@ -61,7 +62,7 @@ func proxyPort(input string) (int, error) {
 	return int(v), nil
 }
 
-func modeSettings(cx *core.Scope, m *model, field string) core.Node {
+func modeSettings(cx *core.Scope, m *model) core.Node {
 	port := core.NewSignal(cx, "")
 	previous := 0
 	cx.Effect(func() {
@@ -71,7 +72,7 @@ func modeSettings(cx *core.Scope, m *model, field string) core.Node {
 			port.Set(strconv.Itoa(p))
 		}
 	})
-	label := func(text string) string {
+	reconnect := func(text string) string {
 		if m.state.Get().Wanted {
 			return text + " 并重连"
 		}
@@ -86,27 +87,36 @@ func modeSettings(cx *core.Scope, m *model, field string) core.Node {
 		s := m.state.Get()
 		m.send(cx, control.Request{Op: "setMode", Mode: "no-tun", SocksPort: p, Reconnect: s.Wanted}, nil)
 	}
-	return core.View{Class: "gap-1", Children: []core.Node{
-		core.Text{Content: "无 TUN 模式下，本机所有用户均可免密使用 SOCKS5。Mesh 对端可 Ping 本机，并按网关授权访问本机服务。", Class: "text-sm"},
+	return card(
+		cardTitle(lucide.Network(), label("接入模式"), badge(func() string {
+			if m.state.Get().Mode == "tun" {
+				return "TUN"
+			}
+			return "无 TUN"
+		}, toneBlue)),
+		text("无 TUN 模式下，本机所有用户均可免密使用 SOCKS5。Mesh 对端可 Ping 本机，并按网关授权访问本机服务。", noteText),
 		core.View{Class: "flex-row gap-2 items-center", Children: []core.Node{
-			core.Text{Content: "SOCKS5 端口"},
-			core.Input{TestID: "socks-port", Value: port.Get, OnChange: port.Set, MaxLength: 5, Class: "w-20 " + field},
-			button("no-tun", func() string {
+			text("SOCKS5 端口", "flex-1 "+bodyText),
+			core.Input{TestID: "socks-port", Value: port.Get, OnChange: port.Set, MaxLength: 5, Class: "w-20 " + inputLook},
+			button("no-tun", secondary, nil, func() string {
 				if m.state.Get().Mode == "no-tun" {
-					return label("保存端口")
+					if m.state.Get().Wanted {
+						return "保存端口并重连"
+					}
+					return "保存端口"
 				}
-				return label("切换到无 TUN")
+				return reconnect("切换到无 TUN")
 			}, apply),
 		}},
-		core.Show{When: func() bool { return m.state.Get().Mode == "no-tun" }, Then: func(*core.Scope) core.Node {
-			return button("tun", func() string { return label("切回 TUN") }, func() {
+		when(func() bool { return m.state.Get().Mode == "no-tun" }, func() core.Node {
+			return buttonRow(button("tun", secondary, nil, func() string { return reconnect("切回 TUN") }, func() {
 				m.send(cx, control.Request{Op: "setMode", Mode: "tun", Reconnect: m.state.Get().Wanted}, nil)
-			})
-		}},
-		core.Show{When: func() bool { return m.state.Get().Wanted }, Then: func(*core.Scope) core.Node {
-			return core.Text{Content: "切换模式或修改端口会中断当前连接。", Class: "text-sm"}
-		}},
-	}}
+			}))
+		}),
+		when(func() bool { return m.state.Get().Wanted }, func() core.Node {
+			return text("切换模式或修改端口会中断当前连接。", noteText)
+		}),
+	)
 }
 
 func modeCLI(ctx context.Context, c control.Client, args []string, out, errs io.Writer) (bool, int) {

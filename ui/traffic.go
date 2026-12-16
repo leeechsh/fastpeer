@@ -141,25 +141,49 @@ func siteHint(p control.Peer) string {
 	}[state]
 }
 
+// detail is one fact about a peer. A fact without a value is a sentence.
+// Volume marks traffic counters, which the window lists separately.
+type detail struct {
+	Key, Value string
+	Volume     bool
+	line       string // replaces "Key · Value" in text output
+}
+
+func (d detail) String() string {
+	if d.line != "" {
+		return d.line
+	}
+	return withLabel(d.Key, d.Value)
+}
+
 func trafficDetails(p control.Peer) string {
+	var rows []string
+	for _, d := range peerDetails(p) {
+		rows = append(rows, d.String())
+	}
+	return strings.Join(rows, "\n")
+}
+
+func peerDetails(p control.Peer) []detail {
 	t := p.Traffic
 	if t == nil {
-		return ""
+		return nil
 	}
-	var rows []string
+	var rows []detail
+	add := func(key, value string) { rows = append(rows, detail{Key: key, Value: value}) }
 	if !peerOffline(p) {
 		if p.GatewayOnline != nil && !*p.GatewayOnline {
-			rows = append(rows, "对端已断开网关连接，数据路径仍可用")
+			add("对端已断开网关连接，数据路径仍可用", "")
 		}
 		protocol := map[string]string{"quic": "QUIC / UDP", "tcp": "TCP"}[p.DirectProtocol]
 		if p.Link == "direct" && t.Preferred == "direct" && protocol != "" {
-			rows = append(rows, "直连协议 · "+protocol)
+			add("直连协议", protocol)
 		} else if (t.Preferred == "node" || t.Preferred == "site") && t.SiteState != "" {
 			switch p.Link {
 			case "pending":
-				rows = append(rows, "直连尝试中")
+				rows = append(rows, detail{Key: "直连", Value: "尝试中", line: "直连尝试中"})
 			case "direct":
-				rows = append(rows, withLabel("直连验证中", protocol))
+				rows = append(rows, detail{Key: "直连", Value: withLabel("验证中", protocol), line: withLabel("直连验证中", protocol)})
 			}
 		}
 		if label := map[string]string{
@@ -167,7 +191,11 @@ func trafficDetails(p control.Peer) string {
 			"verifying": "等待双向验证", "preferred": "当前首选", "standby": "已验证待命",
 		}[t.NodeState]; label != "" {
 			transport := map[string]string{"shared": "复用 QUIC", "dedicated": "专用通道", "selecting": "选择通道中"}[t.NodeTransport]
-			rows = append(rows, withLabel(withLabel("节点中继", p.NodeName)+" · "+label, transport))
+			value := withLabel(label, transport)
+			if p.NodeName != "" {
+				value = p.NodeName + " · " + value
+			}
+			add("节点中继", value)
 		}
 		switch t.SiteState {
 		case "preferred", "standby":
@@ -175,23 +203,26 @@ func trafficDetails(p control.Peer) string {
 			if t.SiteState == "preferred" {
 				label = "当前首选"
 			}
-			line := withLabel("私有站点", p.SiteHost) + " · " + label
+			line := label
+			if p.SiteHost != "" {
+				line = p.SiteHost + " · " + label
+			}
 			if p.SiteRTTMs != 0 {
 				line += fmt.Sprintf(" · %d ms", p.SiteRTTMs)
 			}
-			rows = append(rows, line)
+			add("私有站点", line)
 		default:
 			if hint := siteHint(p); hint != "" {
-				rows = append(rows, "私有站点 · "+hint)
+				add("私有站点", hint)
 			}
 		}
 	}
 	if t.LastTx != "" {
-		last := "最近发送 · " + pathLabel(t.LastTx)
+		last := pathLabel(t.LastTx)
 		if t.IdleMs >= 1000 {
 			last += " · " + elapsedText(t.IdleMs) + "前"
 		}
-		rows = append(rows, last)
+		add("最近发送", last)
 		if t.Switches > 0 {
 			why := map[string]string{
 				"direct_expired": "直连验证过期", "direct_not_selected": "直连未选中",
@@ -199,21 +230,21 @@ func trafficDetails(p control.Peer) string {
 				"node_verified": "节点中继验证通过", "site_selected": "站点可用",
 				"relay_selected": "原生中继可用",
 			}[t.Reason]
-			change := fmt.Sprintf("切换 %d 次 · %s → %s", t.Switches, pathLabel(t.Previous), pathLabel(t.LastTx))
+			change := pathLabel(t.Previous) + " → " + pathLabel(t.LastTx)
 			if why != "" {
 				change += " · " + why
 			}
-			rows = append(rows, change)
+			add(fmt.Sprintf("切换 %d 次", t.Switches), change)
 		}
 		if t.FallbackMs != nil {
-			rows = append(rows, "已离开直连 "+elapsedText(*t.FallbackMs))
+			rows = append(rows, detail{Key: "离开直连", Value: "已 " + elapsedText(*t.FallbackMs), line: "已离开直连 " + elapsedText(*t.FallbackMs)})
 		}
 		if t.ReturnMs != nil {
-			rows = append(rows, "上次回退至再次直连发送 "+elapsedText(*t.ReturnMs))
+			rows = append(rows, detail{Key: "恢复直连", Value: "上次用时 " + elapsedText(*t.ReturnMs), line: "上次回退至再次直连发送 " + elapsedText(*t.ReturnMs)})
 		}
 	}
 	var total control.TrafficBytes
-	var paths []string
+	var paths []detail
 	for _, v := range []struct {
 		kind string
 		data control.TrafficBytes
@@ -225,11 +256,12 @@ func trafficDetails(p control.Peer) string {
 		}
 		total.Tx += v.data.Tx
 		total.Rx += v.data.Rx
-		paths = append(paths, fmt.Sprintf("%s · 发 %s · 收 %s", pathLabel(v.kind), byteText(v.data.Tx), byteText(v.data.Rx)))
+		paths = append(paths, detail{Key: pathLabel(v.kind), Value: "发 " + byteText(v.data.Tx) + " · 收 " + byteText(v.data.Rx), Volume: true})
 	}
 	if len(paths) > 0 {
-		rows = append(rows, fmt.Sprintf("累计发送 %s · 累计接收 %s", byteText(total.Tx), byteText(total.Rx)))
+		sent, received := byteText(total.Tx), byteText(total.Rx)
+		rows = append(rows, detail{Key: "累计流量", Value: "发 " + sent + " · 收 " + received, Volume: true, line: "累计发送 " + sent + " · 累计接收 " + received})
 		rows = append(rows, paths...)
 	}
-	return strings.Join(rows, "\n")
+	return rows
 }

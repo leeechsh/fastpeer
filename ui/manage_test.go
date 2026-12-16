@@ -49,9 +49,8 @@ func TestInstallFromSettings(t *testing.T) {
 	actions := fakeService(t, service.State{Checked: true}, nil)
 	app := nsgotest.Start(t, func(cx *core.Scope) core.Node { return screen(cx, newModel(cx)) }, nsgotest.Size(480, 760))
 	app.WaitUntil(3*time.Second, func() bool { return app.Exists("text:后台服务未安装") })
-	app.Press("id:uninstall")
-	if !app.Exists("text:后台服务未安装") || len(actions) != 0 {
-		t.Fatal("uninstall should not run without a service")
+	if app.Exists("id:uninstall") || len(actions) != 0 {
+		t.Fatal("uninstall offered without a service")
 	}
 	app.Press("id:service")
 	if a := <-actions; a != service.Install {

@@ -92,7 +92,7 @@ func TestFormActions(t *testing.T) {
 	json.NewEncoder(subscriber).Encode(map[string]any{"ok": true, "status": control.Status{State: "online", Wanted: true, Configured: true, Host: "localhost", Port: 27183, CanPing: true, Peers: []control.Peer{{Name: "sample-peer", Link: "direct", RTTUs: 4250}}}})
 	mu.Unlock()
 	app.WaitUntil(time.Second, func() bool {
-		return app.Exists("text:已登录网关") && app.Exists("text:断开连接") && app.Exists("id:ping-all") && app.Exists("id:ping-sample-peer") && app.Exists("text:sample-peer  ·  直连 · 4.25 ms")
+		return app.Exists("text:已登录网关") && app.Exists("text:断开连接") && app.Exists("id:ping-all") && app.Exists("id:ping-sample-peer") && app.Exists("label:sample-peer  ·  直连 · 4.25 ms")
 	})
 	app.WaitUntil(time.Second, func() bool { return app.Exists("text:操作已提交") })
 	// Same peer, same ready tunnel, new preferred and observed data path.
@@ -107,8 +107,8 @@ func TestFormActions(t *testing.T) {
 		t.Fatal(err)
 	}
 	app.WaitUntil(time.Second, func() bool {
-		return app.Exists("text:sample-peer  ·  站点中继") && app.Exists("text:最近发送 · 节点中继") &&
-			!app.Exists("text:sample-peer  ·  直连 · 4.25 ms")
+		return app.Exists("label:sample-peer  ·  站点中继") && app.Exists("label:最近发送 · 节点中继") &&
+			!app.Exists("label:sample-peer  ·  直连 · 4.25 ms")
 	})
 	app.Press("id:toggle")
 	take("disconnect")
@@ -161,7 +161,7 @@ func TestFormActions(t *testing.T) {
 	publish(s)
 	app.WaitUntil(time.Second, func() bool { return app.Exists("id:forward-edit-1") })
 	app.Press("id:forward-edit-1")
-	app.Press("id:forward-via")
+	app.Press("id:forward-via-quic")
 	app.Press("id:forward-save")
 	if r := take("forward"); r.Action != "edit" || r.Index != 1 || r.Rule.Via != "quic" || r.Revision != "second" {
 		t.Fatal("incorrect edit")
@@ -186,7 +186,7 @@ func TestFormActions(t *testing.T) {
 	publish(s)
 	app.WaitUntil(time.Second, func() bool { return app.Exists("id:forward-mesh") })
 	app.Press("id:forward-mesh")
-	for _, field := range []string{"host", "bind", "via"} {
+	for _, field := range []string{"host", "bind-::1", "via-quic"} {
 		if app.Exists("id:forward-" + field) {
 			t.Fatal("legacy field in mesh form", field)
 		}
@@ -213,7 +213,7 @@ func TestFormActions(t *testing.T) {
 		t.Fatal(err)
 	}
 	app.WaitUntil(time.Second, func() bool {
-		return app.Exists("text:"+readOnlyNotice) && app.Exists("text:visible-peer  ·  中继") &&
+		return app.Exists("text:"+readOnlyNotice) && app.Exists("label:visible-peer  ·  中继") &&
 			app.Exists("text:本机组网 IP：10.20.30.40")
 	})
 	for _, id := range []string{"server", "token", "save", "toggle", "service", "uninstall", "no-tun", "tun", "socks-port", "forwards"} {
