@@ -1,4 +1,4 @@
-# FastPeer 0.4.2
+# FastPeer 0.4.3
 
 界面是独立的 Go 模块，使用 NSGo v0.6.0。Windows 与 macOS 使用系统托盘，Linux 使用终端界面。网络由 C 服务负责，安装包附带配套的 FastP2P C 核心。界面版本由 `ui/VERSION` 定义。设置显示已安装后台的版本，界面单独升级不会改变 Token、节点身份或后台的发布标签。
 

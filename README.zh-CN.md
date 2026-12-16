@@ -4,11 +4,11 @@
 
 FastPeer 将不同网络中的电脑和服务器接入同一个虚拟 IPv4 网络。给服务器分配一个组网 IP 后，笔记本就可以用这个地址连接 SSH、远程桌面或文件共享。即使两台设备都在 NAT 后，也可以尝试直连。
 
-**优先直连，困难网络可用中继。** 在启用中继的 Mesh 中，双方可以先用已验证的中继传输数据，同时继续打洞。直连通过双向验证后，客户端自动切回直连。
+**优先直连，困难网络可用中继。** 在启用中继的 Mesh 中，双方可以先用已验证的中继传输数据，同时继续打洞。两端独立选择发送路径，连续验证直连稳定后再从可用的中继切回。
 
 ## 安装
 
-向管理员领取 16 位接入 Token。安装时按提示输入，或留空后在「连接设置」填写。默认控制网关为 `fastpeer.cslee.cc:27183`。
+向管理员领取 16 位数字接入码（Token）。默认网关为 `fastpeer.cslee.cc:27183`。如果旧脚本先询问「管理服务器」，使用默认网关时直接按回车。看到「接入码」或「Token」后再粘贴数字并按回车，输入时不会显示字符。首次安装也可以留空，稍后在「连接设置」填写。macOS 和 Linux 使用其他网关时，给安装脚本加上 `--server 主机:端口`。
 
 | 平台 | 支持的架构 | 打开方式 |
 | --- | --- | --- |
@@ -79,6 +79,7 @@ curl --proxy socks5h://127.0.0.1:1080 http://10.10.10.40:8080/
 | --- | --- |
 | 0.3.0 | 支持多站点切换、节点中继和共享 QUIC 通道。旧版提供者最多支持 4 组配对 |
 | [0.3.1](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.3.1/ui/releases/0.3.1.md) | 遇到 Fake-IP 或多个公网出口时，用打洞所用的 UDP 套接字复核映射。节点中继按需配对，有其他可用路径时可在空闲 45 秒后释放配对。配合网关 1.10.0 及以上版本可调至最多 64 组，实际负载取决于带宽和 CPU |
+| [0.4.3](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.4.3/ui/releases/0.4.3.md) | 直连稳定后再从中继切回，改进 macOS 和 Linux 安装提示 |
 | [0.4.2](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.4.2/ui/releases/0.4.2.md) | 无 TUN 用户态入站、在线管理端口转发和 Linux 用户后台 |
 | [0.4.1](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.4.1/ui/releases/0.4.1.md) | 向网关上报应用类型和设备名称 |
 | [0.4.0](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.4.0/ui/releases/0.4.0.md) | 可切换 TUN 和无 TUN 模式，应用可通过 SOCKS5 或本地端口转发访问对端 |
