@@ -520,6 +520,15 @@ static void check_parallel_paths(tunnel *direct, tunnel *node, uint64_t expiry) 
     REQUIRE(node_selected(lab, 0, NULL, now) == -1); /* READY alone */
     node->site_verified_until = expiry + 200 * MS;
     REQUIRE(node_selected(lab, 0, direct, now) == -1); /* D still wins */
+    app *a = &lab->apps[mesh.peers[0].app_index];
+    direct->direct.recovering = true;
+    REQUIRE(mesh_choose(lab, 0, a, now).kind == FP_ROUTE_NODE);
+    REQUIRE(node_selected(lab, 0, direct, now) == 1);
+    node->site_verified_until = now;
+    REQUIRE(mesh_choose(lab, 0, a, now).kind == FP_ROUTE_SITE);
+    node->site_verified_until = expiry + 200 * MS;
+    direct->direct.recovering = false;
+    REQUIRE(mesh_choose(lab, 0, a, now).kind == FP_ROUTE_DIRECT);
     REQUIRE(node_selected(lab, 0, direct, expiry) == 1);
     REQUIRE(node_selected(lab, 0, NULL, expiry) == 1);
     lab->login_ok = 0;
@@ -576,7 +585,21 @@ static void check_selection(int via_node) {
     REQUIRE(t->site_checks[0].sent && site_preferred(lab, 0, t, mono()));
     transfer(0, 1, TUN_PATH_CHECK);
     transfer(1, 0, TUN_PATH_REPLY);
-    REQUIRE(!t->site_checks[0].sent && !site_preferred(lab, 0, t, mono()));
+    REQUIRE(!t->site_checks[0].sent);
+    if (!via_node) {
+        /* A single good response does not displace a verified private site.
+         * Advance the probe clock without waiting or sending traffic. */
+        for (unsigned j = 1; j <= 2; ++j) {
+            uint64_t at = t->site_test_next;
+            REQUIRE(mesh_choose(lab, 0, a, at).kind == FP_ROUTE_SITE);
+            check_native_paths(lab, at);
+            REQUIRE(t->site_checks[j].sent == at);
+            native_proof(lab, 0, t->site_checks[j].nonce, at + MS, false, false);
+        }
+        op_buffer_clear(&t->tx);
+        REQUIRE(mesh_choose(lab, 0, a, t->site_last_proof + MS).kind == FP_ROUTE_DIRECT);
+    }
+    REQUIRE(!site_preferred(lab, 0, t, mono()));
     uint64_t expiry = t->site_verified_until;
     REQUIRE(!tseal(lab, other, TUN_PATH_REPLY, wrong, sizeof(wrong)));
     transfer(1, 0, TUN_PATH_REPLY);
@@ -588,13 +611,14 @@ static void check_selection(int via_node) {
     uint64_t retry = t->site_test_next;
     REQUIRE(retry + SITE_NATIVE_LEASE - SITE_NATIVE_PROBE == expiry);
     REQUIRE(expiry - retry >= 500 * MS && SITE_NATIVE_LEASE <= NS);
+    unsigned slot = t->site_cursor;
     check_native_paths(lab, retry);
     check_native_paths(lab, retry + SITE_NATIVE_PROBE);
     /* An RTT greater than the cadence is legal. The proof is timed from
      * send, so queuing and out-of-order replies never extend a stale lease. */
     uint8_t first[32], second[32];
-    memcpy(first, t->site_checks[1].nonce, sizeof(first));
-    memcpy(second, t->site_checks[2].nonce, sizeof(second));
+    memcpy(first, t->site_checks[slot].nonce, sizeof(first));
+    memcpy(second, t->site_checks[slot + 1].nonce, sizeof(second));
     native_proof(lab, 0, first, retry + 280 * MS, true, false);
     REQUIRE(t->site_verified_until == expiry);
     native_proof(lab, 0, first, retry + 280 * MS, false, false);

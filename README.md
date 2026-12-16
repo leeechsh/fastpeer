@@ -4,11 +4,11 @@
 
 FastPeer connects computers and servers on different networks through a virtual IPv4 network. Give a server an overlay IP and use that address for SSH, remote desktop, or file sharing. Devices can attempt a direct connection even when both are behind NAT.
 
-**Direct connections take priority.** In a mesh with relaying enabled, traffic can start on a verified relay while the clients continue hole punching. Once both endpoints verify the direct path, the clients switch back to it automatically.
+**Direct connections take priority.** In a mesh with relaying enabled, traffic can start on a verified relay while the clients continue hole punching. Each endpoint independently switches its outgoing traffic back after repeated successful checks on the direct path.
 
 ## Install
 
-Get a 16-digit access token from your administrator. Enter it when prompted or leave it blank and enter it later in connection settings. The default control gateway is `fastpeer.cslee.cc:27183`.
+Get a 16-digit access token from your administrator. If an older installer asks for a server, press Enter to use the default gateway `fastpeer.cslee.cc:27183`. Paste the digits only at the Token prompt and press Enter. Input stays hidden. You can also leave this blank and configure it later in connection settings. On macOS and Linux, pass `--server host:port` to the installer to use a different gateway.
 
 | Platform | Architectures | Where to find FastPeer |
 | --- | --- | --- |
@@ -79,6 +79,7 @@ A private site may be ready first. Clients can switch between sites as availabil
 | --- | --- |
 | 0.3.0 | Multiple sites, relay nodes, and shared QUIC connections. Providers on this version support up to four pairs |
 | [0.3.1](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.3.1/ui/releases/0.3.1.md) | Rechecks mappings on the UDP punch socket when DNS returns a Fake-IP or the network has multiple public addresses. Pairs on demand and can release a pair after 45 idle seconds if another path is available. With gateway 1.10.0 or later, providers can accept up to 64 configured pairs, subject to CPU and bandwidth |
+| [0.4.3](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.4.3/ui/releases/0.4.3.md) | Smoother transitions between direct paths and relays, plus clearer macOS and Linux installation prompts |
 | [0.4.2](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.4.2/ui/releases/0.4.2.md) | Userspace inbound networking, live port forwarding and a Linux user daemon |
 | [0.4.1](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.4.1/ui/releases/0.4.1.md) | Report application and device names to the gateway |
 | [0.4.0](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.4.0/ui/releases/0.4.0.md) | Switch between TUN and no-TUN modes. Apps can reach peers through SOCKS5 or local TCP and UDP forwards |

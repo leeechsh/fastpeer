@@ -852,7 +852,115 @@ static void test_filtered_egress_and_path_preference(void) {
     free(c);
 }
 
+/* A deterministic outgoing probe trace, independent of traffic and wall time.
+ * Skipped sequence numbers simulate missing responses, not a failed socket. */
+static void direct_reply(fastp2p_client *c, int ti, unsigned sequence, uint64_t sent, unsigned ms) {
+    tunnel *t = &c->tunnels[ti];
+    t->site_checks[0].sent = sent;
+    t->site_checks[0].sequence = sequence;
+    op_put64(t->site_checks[0].nonce, sequence);
+    native_proof(c, ti, t->site_checks[0].nonce, sent + ms * MS, false, false);
+}
+
+static void test_direct_recovery(void) {
+    fastp2p_client *c = calloc(1, sizeof(*c));
+    assert(c);
+    tunnel *t = &c->tunnels[0], *other = &c->tunnels[1];
+    t->state = T_ACTIVE;
+    t->keyed = t->key_acked = 1;
+    t->relay_link = -1;
+    t->transport = FASTP2P_TRANSPORT_TCP;
+    app a = {.synced = 1, .tunnel_index = 0};
+    uint64_t at = NS;
+    direct_reply(c, 0, 1, at, 20);
+    assert(!preferred_proof(t, at + 20 * MS));
+    /* No fallback: never suppress the only working tunnel. */
+    assert(mesh_choose(c, 0, &a, at + 20 * MS).kind == FP_ROUTE_DIRECT);
+    for (unsigned i = 2; i <= 3; ++i)
+        direct_reply(c, 0, i, at + (i - 1) * SITE_NATIVE_PROBE, 20);
+    uint64_t expiry = t->site_verified_until;
+    assert(preferred_proof(t, expiry - 1) && !preferred_proof(t, expiry));
+    /* Cross-expiry, out-of-order and replayed proofs cannot advance recovery. */
+    direct_reply(c, 0, 4, expiry - MS, 10);
+    assert(t->site_verified_until == expiry);
+    direct_reply(c, 0, 5, expiry, 20);
+    direct_reply(c, 0, 7, expiry + 400 * MS, 20);
+    direct_reply(c, 0, 6, expiry + 200 * MS, 240);
+    direct_reply(c, 0, 7, expiry + 400 * MS, 60);
+    assert(t->direct.consecutive == 1);
+    direct_reply(c, 0, 8, expiry + 600 * MS, 20);
+    assert(!preferred_proof(t, expiry + 620 * MS));
+    direct_reply(c, 0, 9, expiry + 800 * MS, 20);
+    assert(preferred_proof(t, expiry + 820 * MS));
+
+    /* Two more short-lived recoveries lengthen the observation window.
+     * Simultaneously keep the opposite direction healthy. */
+    unsigned sequence = 10, reverse = 0;
+    uint64_t next_reverse = t->site_verified_until - 2 * SITE_NATIVE_PROBE;
+    for (unsigned round = 1; round <= 3; ++round) {
+        at = t->site_verified_until;
+        unsigned steps = round == 1 ? 5 : 10;
+        for (unsigned i = 0; i <= steps; ++i) {
+            uint64_t sent = at + i * SITE_NATIVE_PROBE;
+            direct_reply(c, 0, sequence++, sent, 15);
+            while (next_reverse <= sent) {
+                direct_reply(c, 1, ++reverse, next_reverse, 30);
+                next_reverse += SITE_NATIVE_PROBE;
+            }
+            assert(preferred_proof(t, sent + 30 * MS) == (i == steps));
+            assert(preferred_proof(other, sent + 30 * MS));
+        }
+        assert(!preferred_proof(t, t->site_verified_until));
+    }
+    at = t->site_verified_until + 31 * NS;
+    for (unsigned i = 0; i < 3; ++i)
+        direct_reply(c, 0, sequence++, at + i * SITE_NATIVE_PROBE, 20);
+    assert(preferred_proof(t, at + 420 * MS) && !t->direct.penalty);
+
+    /* The active lease absorbs jitter but stays below the idle deadline.
+     * A hard failure overrides an unexpired proof. */
+    t->site_active_until = at + 10 * NS;
+    at += 600 * MS;
+    direct_reply(c, 0, sequence++, at, 20);
+    assert(t->site_verified_until == at + SITE_BUSY_LEASE);
+    bool extended = false;
+    for (int i = 0; i < 20; ++i) {
+        at += 130 * MS;
+        direct_reply(c, 0, sequence++, at, i % 2 ? 5 : 118);
+        assert(t->site_verified_until <= at + SITE_NATIVE_LEASE);
+        extended |= t->site_verified_until > at + SITE_WAN_LEASE;
+    }
+    assert(extended && preferred_proof(t, at + 120 * MS));
+    t->state = 0;
+    assert(mesh_choose(c, 0, &a, at + 120 * MS).kind == FP_ROUTE_NONE);
+
+    /* One answer per second for 12 seconds would produce 24 switches with
+     * immediate promotion. With a ready site, the sender should stay put. */
+    fp_route_stats stats = {0}, immediate = {0};
+    t->state = T_ACTIVE;
+    at += 2 * NS;
+    fp_route_sent(&stats, FP_ROUTE_SITE, 20, at, 0, 0);
+    fp_route_sent(&immediate, FP_ROUTE_SITE, 20, at, 0, 0);
+    for (unsigned i = 0; i < 12; ++i) {
+        at += NS;
+        sequence += 5;
+        direct_reply(c, 0, sequence, at, 20);
+        for (unsigned ms = 20; ms <= 920; ms += 900) {
+            uint64_t now = at + ms * MS;
+            bool valid = t->site_verified_until > now;
+            assert(valid == (ms == 20));
+            fp_route_kind old = fp_net_choose(FP_ROUTE_DIRECT, valid, false, true);
+            fp_route_sent(&immediate, old, 20, now, valid, !valid);
+            fp_route_kind kind = fp_net_choose(FP_ROUTE_DIRECT, preferred_proof(t, now), false, true);
+            fp_route_sent(&stats, kind, 20, now, valid, !valid);
+        }
+    }
+    assert(immediate.switches == 24 && !stats.switches && stats.last == FP_ROUTE_SITE);
+    free(c);
+}
+
 int main(void) {
+    test_direct_recovery();
     test_filtered_egress_and_path_preference();
     test_provider_capacity();
     fastp2p_client *on_demand = calloc(1, sizeof(*on_demand));

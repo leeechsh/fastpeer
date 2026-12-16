@@ -19,6 +19,18 @@
 curl -fsSL 'https://gh.cslee.cc/fastpeer/install' | bash -s -- --user --no-tun
 ```
 
+使用默认网关时，如果脚本先显示「管理服务器」，请直接按回车。等出现「接入码」或「Token」提示后再粘贴 16 位数字并回车，终端会隐藏输入。若误把接入码填在服务器栏，按 Ctrl+C 取消，联系管理员换发接入码后重新运行。自建网关可在上面的命令末尾加 `--server vpn.example.com:27183`，将示例地址换成自己的网关。
+
+首次安装跳过接入码时，可在容器中执行以下命令。接入码只在 `configure` 提示时输入。
+
+```bash
+fp="$HOME/.local/share/fastpeer/standalone/fastpeer"
+"$fp" start
+"$fp" configure --server fastpeer.cslee.cc:27183
+"$fp" connect
+"$fp" status
+```
+
 | 选项 | Linux 行为 |
 | --- | --- |
 | `--mode auto`（默认） | 探测创建 TUN 的能力，失败时使用无 TUN。重新安装已有服务时保留已选的无 TUN 模式 |
