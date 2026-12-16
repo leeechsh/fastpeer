@@ -12,6 +12,27 @@ static json_object *parse(const char *text) {
     return j;
 }
 
+#ifndef _WIN32
+static void check_user_helper(void) {
+    char base[] = "/tmp/fp-helper-XXXXXX", parent[128], dir[160], own[192], cli[192], helper[4096];
+    assert(mkdtemp(base));
+    snprintf(parent,sizeof(parent),"%s/fastpeer",base);
+    snprintf(dir,sizeof(dir),"%s/standalone",parent);
+    snprintf(own,sizeof(own),"%s/fastp2p",dir);
+    snprintf(cli,sizeof(cli),"%s/fastpeer",dir);
+    assert(!mkdir(parent,0700) && !mkdir(dir,0700));
+    assert(user_helper("/tmp/fastp2p",helper)==0);
+    assert(!close(open(own,O_CREAT|O_EXCL|O_WRONLY,0700)));
+    assert(user_helper(own,helper)<0);
+    assert(!close(open(cli,O_CREAT|O_EXCL|O_WRONLY,0700)));
+    assert(user_helper(own,helper)==1 && !strcmp(helper,cli));
+    assert(!chmod(dir,0755) && user_helper(own,helper)<0);
+    assert(!chmod(dir,0700) && !unlink(cli) && !symlink(own,cli));
+    assert(user_helper(own,helper)<0);
+    assert(!unlink(cli) && !unlink(own) && !rmdir(dir) && !rmdir(parent) && !rmdir(base));
+}
+#endif
+
 static void check_policy(void) {
     assert(fp_github_newer(NEW_TAG, FP_RELEASE_TAG));
     assert(!fp_github_newer(FP_RELEASE_TAG, NEW_TAG));
@@ -174,6 +195,9 @@ int main(int argc,char **argv) {
     }
     if (argc==2 && !strcmp(argv[1],"--live")) { check_public_api();return 0; }
     check_policy();
+#ifndef _WIN32
+    check_user_helper();
+#endif
     check_bundle_result();
     check_metadata();
     if (*fp_release_asset()) {

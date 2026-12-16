@@ -25,7 +25,13 @@ case "$1" in
   --version) echo 'fastp2p 2.0.204 ABI 1' ;;
   --release-tag) echo "${CORE_TAG:-development}" ;;
   --control-abi) echo "${CONTROL_ABI:-1}" ;;
-  --check-sdwan) exit 0 ;;
+  --check-sdwan) exit "${TUN_ERROR:-0}" ;;
+  control) exec python3 -c 'import socket, signal, sys
+s = socket.socket(socket.AF_UNIX)
+s.bind(sys.argv[1])
+s.listen()
+signal.pause()' "$5" ;;
+  run) test -s "$3" ;;
   setup-service) touch "$FIXTURE/service"; mkdir -p "$FASTP2P_TEST_ROOT/usr/local/fastpeer"
                  cp "$0" "$FASTP2P_TEST_ROOT/usr/local/fastpeer/fastp2p" ;;
   uninstall) rm -f "$FIXTURE/service" "$FASTP2P_TEST_ROOT/usr/local/fastpeer/fastp2p" ;;
@@ -35,13 +41,25 @@ esac
 UI = '''#!/bin/sh
 echo "ui $*" >>"$FIXTURE/log"
 case "$1" in
+  --user-abi) echo 1 ;;
+  --user-setup|start|stop) exit 0 ;;
   status)
+    if [ -n "${FASTP2P_UI_SOCKET:-}" ]; then test -S "$FASTP2P_UI_SOCKET"; exit $?; fi
     [ -e "$FIXTURE/service" ] || exit 1
+    if [ -f "$FIXTURE/no-tun" ]; then echo '接入模式 · 无 TUN'; else echo '接入模式 · TUN（系统网卡）'; fi
     if [ -e "$FIXTURE/current" ]; then echo "网关：$(cat "$FIXTURE/current")"
     else echo '配置：尚未设置服务器和 Token'; fi ;;
   disconnect) ;;
+  mode)
+    [ "${MODE_ERROR:-0}" = 0 ] || exit 1
+    if [ "$2" = no-tun ]; then touch "$FIXTURE/no-tun"; else rm -f "$FIXTURE/no-tun"; fi ;;
   configure)
     IFS= read -r token || token=''
+    if [ -n "${FASTP2P_UI_SOCKET:-}" ]; then
+      [ -n "$token" ] || exit 1
+      echo configured >pending
+      exit 0
+    fi
     if [ -n "$token" ]; then echo "$token" >"$FIXTURE/token"
     else [ -e "$FIXTURE/saved-$3" ] || exit 1; fi
     case "$3" in *:*) echo "$3" ;; *) echo "$3:27183" ;; esac >"$FIXTURE/current" ;;
@@ -101,11 +119,13 @@ class Installer(unittest.TestCase):
         self.dir = Path(tmp.name)
         self.root = self.dir / 'root'
         self.root.mkdir()
+        (self.root / 'run/systemd/system').mkdir(parents=True)
         self.bin = self.dir / 'bin'
         self.bin.mkdir()
         self.token = str(10**15 + secrets.randbelow(9 * 10**15))
         self.stub('uname', 'if [ "$1" = -s ]; then echo "${OS:-Linux}"; else echo "${CPU:-x86_64}"; fi')
         self.stub('sysctl', 'echo "${APPLE_ARM:-0}"')
+        self.stub('systemctl', 'exit 0')
         self.stub('sudo', 'echo "sudo $*" >>"$FIXTURE/sudo"; [ "$1" = -v ] && exit 0\n'
                           '[ "$1" = -u ] && shift 2\nexec "$@"')
         self.stub('curl', f'while [ "$1" != -o ]; do shift; done\n'
@@ -125,8 +145,9 @@ class Installer(unittest.TestCase):
         path.chmod(0o755)
 
     def run_script(self, *args, **env):
-        e = dict(os.environ, FIXTURE=str(self.dir), FASTP2P_TEST_ROOT=str(self.root),
+        e = dict(os.environ, HOME=str(self.dir), FIXTURE=str(self.dir), FASTP2P_TEST_ROOT=str(self.root),
                  PATH=f'{self.bin}{os.pathsep}{os.environ["PATH"]}', **env)
+        e.pop('FASTP2P_UI_SOCKET', None)
         # start_new_session: no controlling terminal, as under curl | bash in CI.
         p = subprocess.run(['/bin/bash', '-s', '--', *args], input=self.script, env=e, text=True,
                            capture_output=True, timeout=60, start_new_session=True)
@@ -188,6 +209,121 @@ class Installer(unittest.TestCase):
         self.assertTrue(old_link.is_symlink())
         self.assertNotIn('configure', self.read('log'))
         self.assertEqual(self.read('current'), 'kept.example:27183')
+
+    def test_linux_auto_fallback_and_saved_mode(self):
+        p = self.run_script('--mode', 'auto', '--token', self.token, TUN_ERROR='1')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        log = self.read('log')
+        self.assertIn('core --check-sdwan', log)
+        self.assertLess(log.index('ui mode no-tun'), log.index('ui connect'))
+        self.assertIn('免密', p.stdout)
+        (self.dir / 'log').write_text('')
+        p = self.run_script('--no-prompt', CORE_TAG=TAG)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn('ui mode', self.read('log'))
+        self.assertNotIn('ui disconnect', self.read('log'))
+        p = self.run_script('--mode', 'tun', '--no-connect', CORE_TAG=TAG)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        log = self.read('log')
+        self.assertLess(log.index('ui disconnect'), log.index('ui mode tun'))
+        self.assertNotIn('--reconnect', log)
+        self.assertNotIn('ui connect', log)
+
+    def test_linux_strict_tun_and_mode_errors(self):
+        p = self.run_script('--mode', 'tun', TUN_ERROR='1')
+        self.assertNotEqual(p.returncode, 0)
+        self.assertFalse(self.tui())
+        self.assertNotIn('setup-service', self.read('log'))
+        for args in [('--mode',), ('--mode', ''), ('--mode', 'wrong'), ('--no-tun', '--mode', 'tun')]:
+            self.assertNotEqual(self.run_script(*args).returncode, 0)
+        p = self.run_script('--mode', 'no-tun', '--token', self.token, MODE_ERROR='1')
+        self.assertNotEqual(p.returncode, 0)
+        self.assertNotIn('ui connect', self.read('log'))
+        self.assertNotIn('ui configure', self.read('log'))
+
+    def test_linux_explicit_no_tun(self):
+        p = self.run_script('--no-tun', '--token', self.token, '--no-connect', TUN_ERROR='1')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        log = self.read('log')
+        self.assertNotIn('--check-sdwan', log)
+        self.assertIn('ui mode no-tun', log)
+        self.assertNotIn('ui connect', log)
+        self.assertIn('ui configure', log)
+
+    def test_linux_container_without_manager(self):
+        (self.root / 'run/systemd/system').rmdir()
+        p = self.run_script('--token', self.token, TUN_ERROR='1')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        log = self.read('log')
+        self.assertIn('core control', log)
+        self.assertIn('ui --user-setup no-tun 1', log)
+        self.assertIn('ui start', log)
+        self.assertNotIn('core run --config', log)
+        self.assertNotIn('setup-service', log)
+        self.assertNotIn(self.token, log)
+        self.assertFalse(self.tui())
+        self.assertEqual(self.read('sudo'), '')
+        self.assertIn('127.0.0.1:1080', p.stdout)
+
+    def test_linux_user_install_lifecycle(self):
+        base = self.dir / '.local/share/fastpeer/standalone'
+        p = self.run_script('--user', '--no-tun', '--no-prompt')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertFalse((base / 'user.json').exists())
+        self.assertNotIn('core run', self.read('log'))
+        (self.dir / 'log').write_text('')
+        p = self.run_script('--user', '--mode', 'no-tun', '--token', self.token, '--no-connect')
+        self.assertNotIn('ui start', self.read('log'))
+        self.assertIn('ui --user-setup no-tun 0', self.read('log'))
+        self.assertEqual((base / 'fastpeer').stat().st_mode & 0o777, 0o700)
+        self.assertTrue((self.dir / '.local/bin/fastpeer').samefile(base / 'fastpeer'))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn('core run', self.read('log'))
+        self.assertNotIn('--check-sdwan', self.read('log'))
+        self.assertEqual(base.stat().st_mode & 0o777, 0o700)
+        self.assertEqual((base / 'user.json').stat().st_mode & 0o777, 0o600)
+        self.assertEqual((base / 'fastp2p').stat().st_mode & 0o777, 0o700)
+        p = self.run_script('--mode', 'tun', '--no-prompt')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn('ui --user-setup tun 1', self.read('log'))
+        self.assertTrue(self.read('log').strip().endswith('ui start'))
+        self.assertEqual(self.read('sudo'), '')
+        self.assertEqual(self.run_script('--user', '--uninstall').returncode, 0)
+        self.assertFalse((base / 'fastp2p').exists())
+        self.assertFalse((base / 'fastpeer').exists())
+        self.assertFalse((self.dir / '.local/bin/fastpeer').is_symlink())
+        self.assertTrue((base / 'user.json').exists())
+        self.assertEqual(self.run_script('--user', '--purge').returncode, 0)
+        self.assertFalse(base.exists())
+
+    def test_linux_user_dry_run_and_mac_isolation(self):
+        p = self.run_script('--user', '--mode', 'no-tun', '--dry-run')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertFalse((self.dir / '.local').exists())
+        for flag in ('--user', '--no-tun'):
+            self.assertNotEqual(self.run_script(flag, OS='Darwin').returncode, 0)
+        self.assertNotEqual(self.run_script(OS='Darwin', TUN_ERROR='1').returncode, 0)
+
+    def test_linux_existing_daemon_without_manager(self):
+        self.assertEqual(self.run_script('--token', self.token).returncode, 0)
+        (self.root / 'run/systemd/system').rmdir()
+        (self.dir / 'log').write_text('')
+        p = self.run_script('--no-prompt', CORE_TAG=TAG, TUN_ERROR='1')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn('ui mode no-tun --reconnect', self.read('log'))
+        self.assertNotIn('core run', self.read('log'))
+        self.assertNotIn('setup-service', self.read('log'))
+
+    def test_linux_user_refuses_unowned_directory_and_links(self):
+        base = self.dir / '.local/share/fastpeer/standalone'
+        base.mkdir(parents=True)
+        self.assertNotEqual(self.run_script('--user', '--no-tun').returncode, 0)
+        (base / '.installed').touch()
+        other = self.dir / 'keep'
+        other.write_text('untouched')
+        (base / 'user.json').symlink_to(other)
+        self.assertNotEqual(self.run_script('--user', '--no-tun', '--token', self.token).returncode, 0)
+        self.assertEqual(other.read_text(), 'untouched')
 
     def test_interface_only_preserves_service_and_connection_intent(self):
         self.assertEqual(self.run_script('--token', self.token).returncode, 0)

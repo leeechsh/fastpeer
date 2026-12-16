@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# FastPeer @UIVERSION@ (core @TAG@) for macOS and Linux: background service plus the interface
-# (FastPeer.app on macOS, fastpeer on Linux).
+# FastPeer @UIVERSION@ (core @TAG@) for macOS and Linux.
+# Linux can also install a private user service without system privileges.
 #   curl -fsSL '<this script>' | bash -s -- [--token <16 digits>] [--server host[:port]]
 # Without --token the script asks in the terminal; leave it empty to set it later.
 # Invoke only after the whole function arrives.
@@ -38,6 +38,9 @@ usage() {
   --server <主机[:端口]>  管理服务器（网关），默认 @SERVER@
   --no-prompt            不在终端询问；没有 Token 时只安装，稍后再配置
   --no-connect           只保存配置，不连接
+  --mode auto|tun|no-tun  Linux 接入模式，默认 auto，TUN 不可用时使用本机 SOCKS5
+  --no-tun               等同于 --mode no-tun
+  --user                 Linux 用户后台，提供 CLI 和终端界面，无需 sudo 或 systemd
   --package <文件>        使用已下载的安装包，仍校验 SHA-256
   --dry-run              只下载并校验，不改动系统
   --uninstall            卸载后台服务和界面，保留配置和节点身份
@@ -45,8 +48,84 @@ usage() {
 EOF
 }
 
+# Configure a private copy through the packaged control API. This preserves
+# gateway trust handling and device identity without parsing JSON in shell.
+configure_user() (
+  cd "$work"
+  if [ -f "$profile" ]; then cp "$profile" pending; fi
+  # An existing configured profile would otherwise immediately log in.
+  printf '%s\n' '{"connect":false}' >pending.ui-state
+  export FASTP2P_UI_SOCKET=./control.sock
+  "$core" control --config "$work/pending" --socket "$FASTP2P_UI_SOCKET" </dev/null &
+  helper=$!
+  trap 'kill "$helper" 2>/dev/null || true; wait "$helper" 2>/dev/null || true' EXIT
+  trap 'exit 1' HUP INT TERM
+  local i
+  for ((i=0; i<100; i++)); do
+    if [ -S "$FASTP2P_UI_SOCKET" ] && "$ui" status >/dev/null 2>&1; then
+      printf '%s\n' "$token" | "$ui" configure --server "$server" --token-stdin >/dev/null ||
+        fail '无法保存用户配置，请检查服务器和接入码'
+      [ -s pending ] || fail '用户配置未写入'
+      exit 0
+    fi
+    kill -0 "$helper" 2>/dev/null || break
+    sleep 0.1
+  done
+  fail '用户配置进程未就绪'
+)
+
+install_user() {
+  local profile="$personal/user.json" program="$personal/fastp2p"
+  local client="$personal/fastpeer" path preference="$mode"
+  say "Linux 用户安装 · 独立后台 · $mode"
+  [ "$("$ui" --user-abi 2>/dev/null)" = 1 ] || fail '安装包不支持用户后台'
+  if [ ! -d "$personal" ]; then
+    mkdir -p "$(dirname "$personal")"
+    mkdir -m 700 "$personal"
+    : >"$personal/.installed"
+  fi
+  chmod 700 "$personal"
+  for path in "$profile" "$program" "$client" "$profile.ui-state" "$personal/.new-profile" "$personal/.new-core" "$personal/.new-ui"; do
+    [ ! -L "$path" ] && { [ ! -e "$path" ] || [ -f "$path" ]; } || fail '拒绝覆盖非普通文件'
+  done
+  if [ -n "$token" ] || { [ "$chosen" = 1 ] && [ -f "$profile" ]; }; then
+    configure_user
+  fi
+  install -m 700 "$core" "$personal/.new-core"
+  install -m 700 "$ui" "$personal/.new-ui"
+  if [ -x "$client" ]; then
+    "$client" stop || fail '无法停止现有用户后台'
+  fi
+  if [ -s "$work/pending" ]; then
+    install -m 600 "$work/pending" "$personal/.new-profile"
+    mv -f "$personal/.new-profile" "$profile"
+  fi
+  mv -f "$personal/.new-core" "$program"
+  mv -f "$personal/.new-ui" "$client"
+  if [ -z "$requested" ] && [ "$mode" = tun ] && [ -s "$profile.ui-state" ]; then preference=keep; fi
+  "$client" --user-setup "$preference" "$connect" || fail '无法保存用户后台运行模式'
+  mkdir -p "$HOME/.local/bin"
+  if [ ! -e "$user_link" ] && [ ! -L "$user_link" ]; then
+    ln -s "$client" "$user_link"
+  fi
+  printf '用户实例管理命令：%q status | start | stop | restart | logs -f\n' "$client"
+  if [ "$(command -v fastpeer || true)" != "$user_link" ]; then
+    say '如需优先使用用户实例，请在当前终端执行 export PATH="$HOME/.local/bin:$PATH" 或使用上面的绝对路径。'
+  fi
+  say '无 TUN 模式默认在 127.0.0.1:1080 提供免密 SOCKS5，同机其他用户也能使用。'
+  say '卸载用户程序请使用 --user --uninstall，清除用户配置请使用 --user --purge。'
+  unset FASTP2P_TOKEN
+  if [ "$connect" = 1 ]; then
+    "$client" start || fail '用户后台启动失败'
+    if [ ! -s "$profile" ]; then say '请使用 fastpeer configure 和 fastpeer connect 配置并连接。'; fi
+  else
+    say '已保存，未启动。请使用 fastpeer start 启动后台，再用 fastpeer connect 连接。'
+  fi
+}
+
 main() {
   local token='' server='' chosen=0 prompt=1 connect=1 package='' dry_run=0 remove=''
+  local mode=auto requested='' standalone=0
   local tag='@TAG@' base='@BASE@' default_server='@SERVER@'
   local root=${FASTP2P_TEST_ROOT:-} sudo_cmd='' user='' actual answer os target expected=''
   while [ "$#" -gt 0 ]; do
@@ -56,6 +135,12 @@ main() {
       --package) [ "$#" -ge 2 ] && [ -n "$2" ] || fail '缺少 --package 的值'; package=$2; shift 2 ;;
       --no-prompt) prompt=0; shift ;;
       --no-connect) connect=0; shift ;;
+      --mode|--no-tun)
+        [ -z "$requested" ] || fail '请只指定一次接入模式'
+        if [ "$1" = --no-tun ]; then requested=no-tun; shift
+        else [ "$#" -ge 2 ] || fail '缺少 --mode 的值'; requested=$2; shift 2; fi
+        case "$requested" in auto|tun|no-tun) mode=$requested ;; *) fail '--mode 只支持 auto、tun 或 no-tun' ;; esac ;;
+      --user) standalone=1; shift ;;
       --dry-run) dry_run=1; shift ;;
       --uninstall) remove=keep; shift ;;
       --purge) remove=purge; shift ;;
@@ -83,6 +168,10 @@ main() {
       esac ;;
     *) fail "不支持的系统 $(uname -s)。Windows 请使用 PowerShell 安装命令" ;;
   esac
+  if [ "$os" != linux ] && { [ -n "$requested" ] || [ "$standalone" = 1 ]; }; then
+    fail '--mode、--no-tun 和 --user 仅用于 Linux'
+  fi
+  [ "$dry_run" = 0 ] || [ -z "$remove" ] || fail '--dry-run 不能用于卸载'
   target=$os-$arch
   case "$target" in
 @CHECKSUMS@
@@ -98,7 +187,46 @@ main() {
     cli="$dir/fastpeer"
   fi
 
-  if [ "$EUID" -ne 0 ]; then
+  # Match the native service managers. Preserve existing daemon-only installs,
+  # but on a new container prefer a private background process owned by the caller.
+  local personal="${HOME:-}/.local/share/fastpeer/standalone"
+  local user_link="${HOME:-}/.local/bin/fastpeer"
+  has_manager() {
+    { [ -d "$root/run/systemd/system" ] && command -v systemctl >/dev/null; } ||
+      { [ -f "$root/etc/openwrt_release" ] && [ -x "$root/etc/rc.common" ]; } ||
+      { [ -x "$root/sbin/openrc-run" ] && command -v rc-service >/dev/null && command -v rc-update >/dev/null; }
+  }
+  if [ "$os" = linux ] && [ ! -x "$dir/fastp2p" ] && [ "$standalone" = 0 ]; then
+    if [ -f "$personal/.installed" ] || { [ -z "$remove" ] && ! has_manager; } ||
+       { [ -z "$remove" ] && [ "$EUID" -ne 0 ] && ! command -v sudo >/dev/null; }; then
+      standalone=1
+    fi
+  fi
+  validate_personal() {
+    [[ "${HOME:-}" = /* ]] && [ -d "$HOME" ] && [ -O "$HOME" ] || fail '用户安装需要本人拥有的 HOME 目录'
+    [ ! -L "$personal" ] || fail '用户安装目录不能是符号链接'
+    if [ -e "$personal" ]; then
+      [ -O "$personal" ] && [ -f "$personal/.installed" ] || fail '拒绝覆盖非 FastPeer 用户目录'
+    fi
+  }
+  if [ "$standalone" = 1 ]; then
+    validate_personal
+    if [ -n "$remove" ]; then
+      [ -f "$personal/.installed" ] || fail '未找到当前用户的 FastPeer'
+      if [ -x "$personal/fastpeer" ]; then
+        [ ! -L "$personal/fastpeer" ] || fail '用户程序不能是符号链接'
+        "$personal/fastpeer" stop || fail '请先停止用户后台'
+      fi
+      if [ -L "$user_link" ] && [ "$(readlink "$user_link")" = "$personal/fastpeer" ]; then rm -f -- "$user_link"; fi
+      rm -f -- "$personal/fastp2p" "$personal/fastpeer" "$personal"/{daemon.lock,operation.lock,control.sock,control.sock.lock,stop.request}
+      rm -rf -- "$personal/.fastpeer-state"
+      if [ "$remove" = purge ]; then
+        rm -f -- "$personal"/fastp2p.log{,.1} "$personal"/user.json{,.identity,.relay-id,.ui-state} "$personal/.installed"
+        rmdir "$personal" 2>/dev/null || say '目录中还有其他文件，已保留。'
+      else say '已卸载用户程序，保留配置和身份。'; fi
+      return
+    fi
+  elif [ "$EUID" -ne 0 ]; then
     user=$(id -un)
     [ "$dry_run" = 1 ] || command -v sudo >/dev/null || fail '需要 root 权限：请用 root 运行，或先安装 sudo'
     sudo_cmd=sudo
@@ -137,12 +265,13 @@ main() {
 
   # The programs run from here, so skip directories mounted noexec.
   local tmp
-  for tmp in "${TMPDIR:-/tmp}" /var/tmp "$HOME"; do
+  for tmp in "${TMPDIR:-/tmp}" /var/tmp "${HOME:-}"; do
     [ -d "$tmp" ] && [ -w "$tmp" ] || continue
     command -v findmnt >/dev/null 2>&1 && findmnt -no OPTIONS -T "$tmp" 2>/dev/null | tr ',' '\n' | grep -qx noexec && continue
     break
   done
   work=$(mktemp -d "${tmp%/}/fastpeer-install.XXXXXXXX") || fail '无法创建临时目录'
+  work=$(CDPATH='' cd -- "$work" && pwd -P)
   trap 'rm -rf -- "$work"' EXIT
   trap 'exit 1' HUP INT TERM
   say "FastPeer @UIVERSION@ · $target"
@@ -200,10 +329,27 @@ main() {
   case "$address" in *:*) ;; *) address=$address:27183 ;; esac
 
   if [ -n "$sudo_cmd" ]; then
-    say '安装后台服务需要管理员权限，用来创建虚拟网卡和注册系统服务。'
-    sudo -v || fail '没有获得管理员权限，什么都没有改动'
+    say '安装系统后台服务需要管理员权限。'
+    if ! sudo -v; then
+      if [ "$os" = linux ] && [ ! -x "$dir/fastp2p" ]; then
+        validate_personal
+        standalone=1
+        sudo_cmd=''
+      else fail '没有获得管理员权限，什么都没有改动'; fi
+    fi
   fi
-  as_root "$core" --check-sdwan || fail '这台设备不能创建虚拟网卡（TUN）'
+  if [ "$mode" != no-tun ]; then
+    if as_root "$core" --check-sdwan; then
+      mode=tun
+    elif [ "$os" = linux ] && [ "$mode" = auto ]; then
+      mode=no-tun
+      say 'TUN 不可用，自动切换至无 TUN 模式。'
+    else fail '这台设备不能创建虚拟网卡（TUN）'; fi
+  fi
+  if [ "$standalone" = 1 ]; then
+    install_user
+    return
+  fi
   # Updating the interface to the same core must not interrupt an active tunnel.
   # Release tags order the cores: fastpeer-vX.Y.Z comes after every
   # fastp2p-client-vA.B.C-cslee.N.
@@ -258,23 +404,42 @@ main() {
   # update it reconnects with the saved settings. Keep those unless asked otherwise.
   local configured=0 current
   current=$(as_root "$cli" status 2>/dev/null || true)
-  local saved=1
+  local saved=1 disconnected=0
   printf '%s\n' "$current" | grep -q '尚未设置服务器和 Token' && saved=0
+  if [ "$os" = linux ]; then
+    # Auto preserves an intentional no-TUN selection on reinstall.
+    if [[ "$current" == *"接入模式 · 无 TUN"* ]] && [ "${requested:-auto}" = auto ]; then
+      mode=no-tun
+    fi
+    if [ "$mode" = no-tun ]; then
+      say '无 TUN 模式使用本机免密 SOCKS5，其他本机用户也能使用。'
+    fi
+    if [ "$saved" = 1 ] && { [ "$connect" = 0 ] || [ -n "$token" ]; }; then
+      as_root "$cli" disconnect >/dev/null || fail '无法断开原有连接'
+      disconnected=1
+    fi
+    if { [ "$mode" = no-tun ] && [[ "$current" != *"接入模式 · 无 TUN"* ]]; } ||
+       { [ "$mode" = tun ] && [[ "$current" == *"接入模式 · 无 TUN"* ]]; }; then
+      local -a change_mode=(mode "$mode")
+      if [ "$disconnected" = 0 ] && [ "$saved" = 1 ]; then change_mode+=(--reconnect); fi
+      as_root "$cli" "${change_mode[@]}" || fail '无法切换接入模式，请检查后台版本和 SOCKS5 端口'
+    fi
+  fi
   if [ -z "$token" ] && [ "$saved" = 1 ] && { [ "$chosen" = 0 ] || printf '%s\n' "$current" | grep -qxF "网关：$address"; }; then
     configured=1
     if [ "$keep_service" = 1 ] && [ "$chosen" = 0 ]; then connect=0; fi
     say '沿用已保存的服务器和 Token。'
   elif [ -n "$token" ]; then
-    as_root "$cli" disconnect >/dev/null 2>&1 || true
+    [ "$disconnected" = 1 ] || as_root "$cli" disconnect >/dev/null 2>&1 || true
     printf '%s\n' "$token" | as_root "$cli" configure --server "$server" --token-stdin >/dev/null || fail '保存配置失败'
     configured=1
   else
-    as_root "$cli" disconnect >/dev/null 2>&1 || true
+    [ "$disconnected" = 1 ] || as_root "$cli" disconnect >/dev/null 2>&1 || true
     if as_root "$cli" configure --server "$server" --token-stdin </dev/null >/dev/null 2>&1; then
       configured=1 # a token for this gateway was saved before
     elif [ "$saved" = 1 ]; then
       say "没有 $address 的 Token，保留原来的配置。"
-      as_root "$cli" connect --wait 0 >/dev/null 2>&1 || true
+      [ "$connect" = 0 ] || as_root "$cli" connect --wait 0 >/dev/null 2>&1 || true
     fi
   fi
   if [ "$configured" = 1 ] && [ "$connect" = 1 ]; then

@@ -122,6 +122,26 @@ func TestCLI(t *testing.T) {
 	}
 }
 
+func TestForwardCLICompatibility(t *testing.T) {
+	if !cliCommand("forward") {
+		t.Fatal("forward must dispatch from the tray executable")
+	}
+	for _, viewer := range []bool{false, true} {
+		got := fakeControl(t, viewer)
+		code, _, msg := run(t, "", "forward", "delete", "example")
+		if code != 1 || len(*got) != 1 || (*got)[0].Op != "status" || !strings.Contains(msg, map[bool]string{true: "只读", false: "升级后台"}[viewer]) {
+			t.Fatal("unexpected operation with unsupported daemon or viewer access")
+		}
+	}
+	duplicates := []control.Forward{{Name: "db"}, {Name: "db"}}
+	if _, err := forwardIndex(duplicates, "db"); err == nil {
+		t.Fatal("ambiguous rule accepted")
+	}
+	if id, err := forwardIndex(duplicates, "#2"); err != nil || id != 2 {
+		t.Fatal(id, err)
+	}
+}
+
 func TestSplitServer(t *testing.T) {
 	for in, want := range map[string]string{
 		"vpn.example.com":     "vpn.example.com 27183",

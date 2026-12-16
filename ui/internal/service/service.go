@@ -17,6 +17,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/leeechsh/fastpeer/ui/internal/userdaemon"
 )
 
 type Action int
@@ -88,6 +90,10 @@ func regular(p string) string {
 }
 
 func Inspect() State {
+	if d := userdaemon.Dir(); d != "" {
+		core := filepath.Join(d, "fastp2p")
+		return State{Checked: true, Installed: true, Stopped: userdaemon.Stopped(), Core: core, InstalledVersion: ShortTag(releaseTag(core))}
+	}
 	s := State{Checked: true, Installed: installed(), Core: Bundled()}
 	if s.Installed {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -204,6 +210,16 @@ func digest(p string) ([]byte, error) {
 // Run performs a with administrator rights. Removal uses the shipped program
 // when there is one, so it never runs a file it is about to delete.
 func Run(ctx context.Context, a Action) error {
+	if userdaemon.Dir() != "" {
+		switch a {
+		case Start:
+			return userdaemon.Exclusive(userdaemon.Start)
+		case Stop:
+			return userdaemon.Exclusive(userdaemon.Stop)
+		default:
+			return errors.New("用户安装请使用安装脚本的 --user 选项")
+		}
+	}
 	if a == Start || a == Stop {
 		if !installed() {
 			return errors.New("后台服务未安装")

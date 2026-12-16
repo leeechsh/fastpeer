@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"time"
+
+	"github.com/leeechsh/fastpeer/ui/internal/userdaemon"
 )
 
 var (
@@ -37,19 +39,19 @@ func code(err error) int {
 }
 
 func (l layout) init() error {
-	if !privileged() {
+	if !l.personal && !privileged() {
 		return errors.New("更新需要管理员权限")
 	}
 	if !filepath.IsAbs(l.dir) {
 		return errVerify
 	}
-	if err := trusted(l.dir); err != nil {
+	if err := l.check(l.dir); err != nil {
 		return err
 	}
 	if err := os.Mkdir(l.state(""), 0700); err != nil && !os.IsExist(err) {
 		return err
 	}
-	return trusted(l.state(""))
+	return l.check(l.state(""))
 }
 func (l layout) run(target string, ready func() error) error {
 	if err := l.init(); err != nil {
@@ -60,6 +62,9 @@ func (l layout) run(target string, ready func() error) error {
 		return err
 	}
 	defer lock.Close()
+	if l.personal {
+		return userdaemon.Exclusive(func() error { return l.apply(target, ready) })
+	}
 	return l.apply(target, ready)
 }
 
@@ -76,7 +81,13 @@ func (l layout) launch(tag string) int {
 	}
 	id := hex.EncodeToString(b[:])
 	file := l.state(id)
-	if err := detach(l.path(l.helper), tag, id); err != nil {
+	var err error
+	if l.personal {
+		err = userdaemon.DetachUpdate(tag, id)
+	} else {
+		err = detach(l.path(l.helper), tag, id)
+	}
+	if err != nil {
 		return 46
 	}
 	until := time.Now().Add(450 * time.Second)
@@ -129,6 +140,23 @@ func Worker(args []string) (bool, int) {
 	if len(args) == 0 {
 		return false, 0
 	}
+	if userdaemon.Dir() != "" {
+		switch args[0] {
+		case "--user-gateway-update":
+			if len(args) != 2 {
+				return true, 46
+			}
+			return true, localLayout().launch(args[1])
+		case "--user-supervise-update":
+			if len(args) != 3 || localLayout().supervise(args[1], args[2]) != nil {
+				return true, 46
+			}
+			return true, 0
+		case "--gateway-update", "--supervise-update", "--apply-release":
+			return true, 46
+		}
+		return false, 0
+	}
 	l := installed()
 	var err error
 	switch args[0] {
@@ -161,7 +189,10 @@ func Apply(tag string) error {
 	if tag != "rollback" && !validTag(tag) {
 		return errVerify
 	}
-	l := installed()
+	l := localLayout()
+	if l.personal {
+		return l.run(tag, nil)
+	}
 	if !filepath.IsAbs(l.dir) || trusted(l.dir) != nil || trusted(l.path(l.helper)) != nil {
 		return errors.New("找不到受保护的更新程序，请先运行完整安装脚本")
 	}
