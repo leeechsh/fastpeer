@@ -27,3 +27,5 @@ _fastp2p_client_ip_state
 _fastp2p_client_set_enrollment_seed
 _fastp2p_client_probe_peer
 _fastp2p_client_snapshot
+_fastp2p_client_set_mobile_state
+_fastp2p_client_wake

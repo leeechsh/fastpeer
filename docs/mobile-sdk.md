@@ -25,3 +25,43 @@ Android 沿用 android/ 的 Gradle 工程，准备好 android-arm64-v8a、androi
 - fastp2p_client_snapshot 返回 schema 1 的 UTF-8 JSON。先查询长度或预分配，遇到 ELIMIT 按 needed 扩容重试。仅在 owner 上按需调用。连接代次和系统 VPN 状态由宿主补充。快照含内网元数据，仅供应用内使用。
 - gatewayOnline 表示网关登录。relayEnrollment 表示中继准入证明进度，unknown 表示没有证据，不能当作已审批。networkReady、ipReady、tunActive 分别代表拓扑、IP 适配器及核心持有的 TUN。routes 排除本地及跳过的路由。安装路由前宿主还应检查授权和冲突。peers 提供路径、流量及有样本时的 RTT。fastp2p_client_probe_peer 只探测已有直连。
 - SDK 测试只链接公开库。网关隔离测试 TestAutoNativeMesh 配合 FASTPEER_TEST_IP_IO=host 和 FASTPEER_TEST_HOST_SEED=1 可验证内存密钥、票据续期、撤销恢复和双向传输，同时检查没有落盘身份文件。
+
+## 移动生命周期和资源限制
+
+Android、iOS 的库默认仅消费中继服务。每实例保留 64 个隧道槽，拓扑上限仍为 32 个对端，直接通道与备用通道共用槽位。桌面构建保留原有的 192 个槽位。主机可用 CMake 选项 FASTP2P_MOBILE_PROFILE=ON 构建同一容量的公共库。
+
+1. 创建实例并注入密钥。在 start 前用 fastp2p_client_set_mobile_state 初始化非零路径代次。初始离线也可调用 start，此时不打开网络。只有初始化成功后，才可向回调线程发布实例指针。
+2. 所有状态变更串行交付给 owner。切换出口或地址时增大代次，旧代次返回 ESTATE。相同代次的电源状态按交付顺序更新。重复事件不触发重连。ONLINE 丢失或 SUSPENDED 会停用传输、清空待发数据并释放连接，恢复后重新探测和登录。Android 保留已授权的 TUN 副本。切换时已有 TCP 会话可能断开，上层需要重试。
+3. BACKGROUND 和 LOW_POWER 不断开 VPN。移动空闲等待上限为前台 50 ms、后台 150 ms、省电 250 ms。传输繁忙、探测或建链时缩短等待，并检查 QUIC、网关心跳和重连截止时间。调用者传入更短的等待值会覆盖这些上限。离线时只等待唤醒或超时。
+4. fastp2p_client_wake 是唯一可跨线程调用的操作。先发布数据或控制事件再唤醒。通知可合并，唤醒管道跨传输重建保留。停止时先禁止新事件和自动恢复，再由 owner 执行 stop。解绑所有通知源，确保不会再进入 wake 后才能 destroy。新实例要有独立的回调和队列。
+5. Android 的 UnderlayNetwork 监听非 VPN 网络及锁屏和省电状态，回调只通知 owner。owner 根据最新网络表选择出口，按地址、接口、网关和网络句柄判断切换。注册失败回退到 2 秒轮询，正常情况下 60 秒复查。系统撤销时清除自动启动和待重启任务。
+6. iOS 宿主将 ios/ 下三个 Swift 文件加入扩展目标，先设置密钥、配置处理器及已授权路由，再将 C 实例交给 MobileTunnel。它串行调用 step，监听 NWPathMonitor 和低电量通知。系统睡眠/唤醒由 provider 转发 update(suspended:)，界面可见性通过 update(background:) 传入。调用 stop 等待完成后再释放宿主。入口队列限制 64 个 IPv4 包，单包上限 1280 字节，超限或旧代次回调丢弃，反向交给 packetFlow。保留该对象直至 stop 完成。
+7. iOS 的 Swift 宿主与 XCFramework 分发。构建脚本还会将 Swift 适配器和静态库链接成仅用于检查的动态库。宿主需要自行处理系统 VPN 授权、路由下发、扩展签名和 provider 消息。
+
+## 回归与设备验收
+
+在有完整桌面依赖的主机执行 CTest，mobile 用例覆盖资源上限、空闲等待、唤醒风暴、过期路径事件、暂停和终止。ip-sdk 只链接公开符号。以下命令使用独立的本机临时网关、临时身份与回环网络，先确保测试网关端口空闲。
+
+~~~sh
+python3 scripts/test-mobile-live.py build/mobile/libfastp2p.dylib /path/to/test-gateway --idle 50
+xcrun swiftc ios/PacketInbox.swift scripts/test-packet-inbox.swift -o build/test-packet-inbox
+build/test-packet-inbox
+~~~
+
+Android 离线 instrumentation 使用独立调试安装。传入 mobileSmoke=true 后只测试两个隔离的 Keystore 包装记录、JNI、离线启动、代次及唤醒，无需网关。测试会在调试沙箱中保留两个测试身份。禁止使用正式客户端的应用数据。
+
+~~~sh
+adb shell am instrument -w -e mobileSmoke true top.fastp2p.cclient.test/top.fastp2p.cclient.LiveInstrumentation
+~~~
+
+真机验收分别在非 Root Android 和已授权 Packet Tunnel 的 iPhone 上执行，记录系统、机型、网络类型及客户端版本。
+
+| 场景 | 记录和判据 |
+| --- | --- |
+| 前台、锁屏、后台、省电、唤醒 | 相同条件下分别关闭及开启 VPN，比较每小时电量、唤醒、热状态、内存峰值。锁屏期间保持业务探测，检查无需重建的登录是否被重复重建 |
+| Wi-Fi、蜂窝、飞行模式和回切 | 同步记录网络变更、登录、首次双向 IP 交付和首次业务成功的时间，分别统计中位数、P95、丢包与重试次数 |
+| 直连、中继与恢复 | 在可控测试网确认路径和双向字节增长，校验文件摘要与 UDP 回显，确认恢复后能继续传输 |
+| 用户停止、系统撤销、异常退出 | 禁止旧回调继续交付，系统撤销后不重抢 VPN。重启后核对同一账户身份，切换账户时不复用凭据 |
+| 容量 | 同步增加活跃对端，记录 Android PSS 或扩展 footprint 和队列丢包，检查反复切换后 fd、内存和连接数是否回落 |
+
+结构体布局、主机循环次数和本地回环重连只作为工程回归指标。耗电、持续可用性与实际蜂窝恢复时间以设备结果为准。

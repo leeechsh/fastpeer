@@ -26,11 +26,18 @@ for sdk in iphoneos iphonesimulator; do
         "$dep"/lib/lib{curl,json-c,ngtcp2,ngtcp2_crypto_ossl,ssl,crypto}.a
     sdkroot=$(xcrun --sdk "$sdk" --show-sdk-path)
     # A static archive alone does not catch missing or extension-unavailable APIs.
-    xcrun clang -target "$target" -isysroot "$sdkroot" -fapplication-extension \
+    xcrun --sdk "$sdk" clang -target "$target" -isysroot "$sdkroot" -fapplication-extension \
         -Iinclude scripts/test-ip-sdk.c "$b/libFastPeerCore.a" -framework Security \
         -framework CoreFoundation -framework SystemConfiguration -o "$b/link-check"
-    xcrun swiftc -module-cache-path "$d/modules" -sdk "$sdkroot" -target "$target" -application-extension \
-        -typecheck -I "$d/headers" ios/*.swift
+    xcrun --sdk "$sdk" swiftc -module-cache-path "$d/modules" -sdk "$sdkroot" -target "$target" -application-extension \
+        -emit-library -module-name FastPeerAdapter -I "$d/headers" ios/*.swift \
+        "$b/libFastPeerCore.a" -framework Security -framework CoreFoundation \
+        -framework SystemConfiguration -o "$b/libAdapterCheck.dylib"
     args+=(-library "$b/libFastPeerCore.a" -headers "$d/headers")
 done
-xcodebuild -create-xcframework "${args[@]}" -output "$d/FastPeerCore.xcframework"
+stage=$(mktemp -d "$d/xc.XXXXXX")
+name=FastPeerCore.xcframework
+xcodebuild -create-xcframework "${args[@]}" -output "$stage/$name"
+if [[ -d "$d/$name" ]]; then mv "$d/$name" "$stage/previous.xcframework"; fi
+mv "$stage/$name" "$d/$name"
+echo "Built $d/$name"

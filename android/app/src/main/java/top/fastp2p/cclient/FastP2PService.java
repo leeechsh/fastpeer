@@ -36,6 +36,13 @@ public final class FastP2PService extends VpnService {
     private Thread worker;
     private Intent pendingStartIntent;
     private boolean explicitStop;
+    private final AtomicBoolean revoked = new AtomicBoolean();
+    private volatile UnderlayNetwork activeUnderlay;
+
+    private void signalOwner() {
+        UnderlayNetwork network = activeUnderlay;
+        if (network != null) network.signal();
+    }
     private volatile boolean vpnPending;
     private volatile String sdwanStatus = "";
     private static final String[] MANAGED_FIELDS = {"apps", "socks5", "sdwan"};
@@ -220,6 +227,7 @@ public final class FastP2PService extends VpnService {
         NotificationManager manager = getSystemService(NotificationManager.class);
         if (manager != null) manager.cancel(3);
         running = true; state = 1; status = "正在校验网关";
+        revoked.set(false);
         stopping.set(false); reconfigure.set(false); workerExiting.set(false);
         explicitStop = false;
         enterForeground();
@@ -229,11 +237,17 @@ public final class FastP2PService extends VpnService {
     }
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
+        if ((intent == null || RECONFIGURE.equals(action)) &&
+                (revoked.get() || !SecretStore.preferences(this).getBoolean("enabled", false))) {
+            if (worker == null) stopSelf();
+            return START_NOT_STICKY;
+        }
         if (STOP.equals(action)) {
             SecretStore.preferences(this).edit().putBoolean("enabled", false).apply();
             pendingStartIntent = null;
             explicitStop = true;
             stopping.set(true);
+            signalOwner();
             if (worker == null) stopSelf();
             return START_NOT_STICKY;
         }
@@ -245,6 +259,7 @@ public final class FastP2PService extends VpnService {
                         pendingStartIntent = new Intent(this, FastP2PService.class);
                 } else {
                     reconfigure.set(true);
+                    signalOwner();
                 }
                 return START_STICKY;
             }
@@ -363,7 +378,6 @@ public final class FastP2PService extends VpnService {
                         (tun != null && (!exportingSubnet || tun.root));
                 JSONObject network = enrollmentConfig.getJSONObject("network");
                 UnderlayNetwork underlay = new UnderlayNetwork(this, "system".equals(network.optString("UnderlayRouting")));
-                underlay.refresh();
                 byte[] seed = SecretStore.enrollmentSeed(this, configurationSource);
                 try {
                     if (NativeClient.setEnrollmentSeed(handle, seed) != 0)
@@ -372,107 +386,112 @@ public final class FastP2PService extends VpnService {
                     java.util.Arrays.fill(seed, (byte) 0);
                 }
                 if (NativeClient.enableConfigPush(handle) != 0) throw new IllegalStateException();
-                if ((tun != null && NativeClient.attachSdwanTun(handle, tun.device.getFd()) != 0) ||
-                        NativeClient.start(handle) != 0) {
-                    if (rejectManaged(saved)) {
-                        NativeClient.destroy(handle);
-                        handle = 0;
-                        if (tun != null) { tun.close(); tun = null; }
-                        restart = true;
-                        continue;
-                    }
-                    if (pending != null && SecretStore.enrolled(this) && !stopping.get()) {
-                        AppLog.warning(this, "could not start new enrollment, keeping saved credentials", null);
-                        NativeClient.destroy(handle);
-                        handle = 0;
-                        if (tun != null) { tun.close(); tun = null; }
-                        pending = null;
-                        restart = true;
-                        continue;
-                    }
-                    throw new IllegalStateException();
-                }
-                int portToSave = network.optInt("PublicIPPort") == 0 ? NativeClient.publicPort(handle) : 0;
-                long deadline = SystemClock.elapsedRealtime() + 30000;
-                boolean dnsMounted = false;
-                long dnsTransitionSince = 0;
-                long dnsRetryAfter = 0;
-                while (!stopping.get()) {
-                    if (reconfigure.getAndSet(false) ||
-                            (managedReloadAt != 0 && SystemClock.elapsedRealtime() >= managedReloadAt)) {
-                        restart = true;
-                        break;
-                    }
-                    underlay.refresh();
-                    int step = NativeClient.step(handle);
-                    restart = step == NativeClient.STEP_RESTART_REQUESTED;
-                    if (step != 0 && !restart) throw new IllegalStateException();
-                    if (!restart && tun != null && plan != null && plan.dns != null
-                            && (tun.root || plan.dnsRouted)) {
-                        long nowMs = SystemClock.elapsedRealtime();
-                        boolean wantDns = NativeClient.sdwanDnsReady(handle) == 1;
-                        if (wantDns != dnsMounted) {
-                            if (dnsTransitionSince == 0) {
-                                dnsTransitionSince = nowMs;
-                            } else if (nowMs - dnsTransitionSince >= (wantDns ? 1000L : 4000L)
-                                    && nowMs >= dnsRetryAfter) {
-                                dnsTransitionSince = 0;
-                                boolean switched = false;
-                                if (tun.root) {
-                                    switched = tun.setRootDns(wantDns);
-                                } else if (VpnService.prepare(this) == null) {
-                                    try {
-                                        SdwanTun next = SdwanTun.vpn(this, new Builder(), plan, wantDns);
-                                        if (next != null) {
-                                            if (NativeClient.replaceSdwanTun(handle, next.device.getFd()) == 0) {
-                                                tun.close();
-                                                tun = next;
-                                                switched = true;
-                                            } else {
-                                                next.close();
-                                            }
-                                        }
-                                    } catch (Exception error) {
-                                        AppLog.warning(this, "could not update VPN DNS state", error);
-                                    }
-                                }
-                                if (switched) {
-                                    dnsMounted = wantDns;
-                                    AppLog.info(this, wantDns ? "SD-WAN DNS mounted (" + plan.dns + ")"
-                                            : "SD-WAN DNS withdrawn");
-                                } else {
-                                    dnsRetryAfter = nowMs + 10000L;
-                                }
-                            }
-                        } else {
-                            dnsTransitionSince = 0;
+                try {
+                    underlay.start(handle);
+                    activeUnderlay = underlay;
+                    if (stopping.get()) break;
+                    if ((tun != null && NativeClient.attachSdwanTun(handle, tun.device.getFd()) != 0) ||
+                            NativeClient.start(handle) != 0) {
+                        if (rejectManaged(saved)) {
+                            restart = true;
+                            continue;
                         }
-                    }
-                    if (!stopping.get() && state == 2 && (pending != null || portToSave != 0)) {
-                        if (portToSave != 0) network.put("PublicIPPort", portToSave);
-                        if (pending != null) { pending.commit(this, enrollmentConfig.toString()); pending = null; }
-                        else SecretStore.saveConfig(this, enrollmentConfig.toString());
-                        portToSave = 0;
-                    } else if (pending != null && SystemClock.elapsedRealtime() > deadline) {
-                        if (SecretStore.enrolled(this) && !stopping.get()) {
-                            AppLog.warning(this, "new enrollment verification timed out, keeping saved credentials", null);
+                        if (pending != null && SecretStore.enrolled(this) && !stopping.get()) {
+                            AppLog.warning(this, "could not start new enrollment, keeping saved credentials", null);
                             pending = null;
+                            restart = true;
+                            continue;
+                        }
+                        throw new IllegalStateException();
+                    }
+                    int portToSave = network.optInt("PublicIPPort") == 0 ? NativeClient.publicPort(handle) : 0;
+                    long deadline = SystemClock.elapsedRealtime() + 30000;
+                    boolean dnsMounted = false;
+                    long dnsTransitionSince = 0;
+                    long dnsRetryAfter = 0;
+                    while (!stopping.get()) {
+                        if (reconfigure.getAndSet(false) ||
+                                (managedReloadAt != 0 && SystemClock.elapsedRealtime() >= managedReloadAt)) {
                             restart = true;
                             break;
                         }
-                        throw new IllegalArgumentException("无法校验网关证书或安装 Token");
+                        underlay.refresh(handle);
+                        if (stopping.get()) break;
+                        int step = NativeClient.step(handle);
+                        if (stopping.get()) break;
+                        restart = step == NativeClient.STEP_RESTART_REQUESTED;
+                        if (step != 0 && !restart) throw new IllegalStateException();
+                        if (!restart && tun != null && plan != null && plan.dns != null
+                                && (tun.root || plan.dnsRouted)) {
+                            long nowMs = SystemClock.elapsedRealtime();
+                            boolean wantDns = NativeClient.sdwanDnsReady(handle) == 1;
+                            if (wantDns != dnsMounted) {
+                                if (dnsTransitionSince == 0) {
+                                    dnsTransitionSince = nowMs;
+                                } else if (nowMs - dnsTransitionSince >= (wantDns ? 1000L : 4000L)
+                                        && nowMs >= dnsRetryAfter) {
+                                    dnsTransitionSince = 0;
+                                    boolean switched = false;
+                                    if (tun.root) {
+                                        switched = tun.setRootDns(wantDns);
+                                    } else if (VpnService.prepare(this) == null) {
+                                        try {
+                                            SdwanTun next = SdwanTun.vpn(this, new Builder(), plan, wantDns);
+                                            if (next != null) {
+                                                if (NativeClient.replaceSdwanTun(handle, next.device.getFd()) == 0) {
+                                                    tun.close();
+                                                    tun = next;
+                                                    switched = true;
+                                                } else {
+                                                    next.close();
+                                                }
+                                            }
+                                        } catch (Exception error) {
+                                            AppLog.warning(this, "could not update VPN DNS state", error);
+                                        }
+                                    }
+                                    if (switched) {
+                                        dnsMounted = wantDns;
+                                        AppLog.info(this, wantDns ? "SD-WAN DNS mounted (" + plan.dns + ")"
+                                                : "SD-WAN DNS withdrawn");
+                                    } else {
+                                        dnsRetryAfter = nowMs + 10000L;
+                                    }
+                                }
+                            } else {
+                                dnsTransitionSince = 0;
+                            }
+                        }
+                        if (!stopping.get() && state == 2 && (pending != null || portToSave != 0)) {
+                            if (portToSave != 0) network.put("PublicIPPort", portToSave);
+                            if (pending != null) { pending.commit(this, enrollmentConfig.toString()); pending = null; }
+                            else SecretStore.saveConfig(this, enrollmentConfig.toString());
+                            portToSave = 0;
+                        } else if (pending != null && SystemClock.elapsedRealtime() > deadline) {
+                            if (SecretStore.enrolled(this) && !stopping.get()) {
+                                AppLog.warning(this, "new enrollment verification timed out, keeping saved credentials", null);
+                                pending = null;
+                                restart = true;
+                                break;
+                            }
+                            throw new IllegalArgumentException("无法校验网关证书或安装 Token");
+                        }
+                        if (restart) break;
                     }
-                    if (restart) break;
+                } finally {
+                    activeUnderlay = null;
+                    underlay.close();
+                    NativeClient.destroy(handle);
+                    handle = 0;
+                    if (tun != null) { tun.close(); tun = null; }
                 }
-                NativeClient.destroy(handle);
-                handle = 0;
-                if (tun != null) { tun.close(); tun = null; }
             } while (restart && !stopping.get());
         } catch (Exception error) {
             failure = error instanceof IllegalArgumentException ? error.getMessage() : "连接或配置保存失败";
             AppLog.warning(this, "client stopped: " + failure, error);
         } finally {
             workerExiting.set(true);
+            if (revoked.get()) SecretStore.preferences(this).edit().putBoolean("enabled", false).apply();
             configurationBase = null;
             configurationToken = null;
             configurationCa = null;
@@ -490,7 +509,7 @@ public final class FastP2PService extends VpnService {
                 if (next == null && wantReconfigure && !explicitStop && SecretStore.enrolled(this)) {
                     next = new Intent(this, FastP2PService.class);
                 }
-                if (next != null) {
+                if (next != null && !revoked.get()) {
                     startWorker(next);
                     return;
                 }
@@ -510,6 +529,19 @@ public final class FastP2PService extends VpnService {
             updateReady(message.substring("update-ready:".length()));
         if (type == 0) main.post(() -> { if (running && canNotify()) getSystemService(NotificationManager.class).notify(1, notification(true)); });
     }
-    @Override public void onDestroy() { stopping.set(true); super.onDestroy(); }
-    @Override public void onRevoke() { reconfigure.set(true); }
+    @Override public void onDestroy() { stopping.set(true); signalOwner(); super.onDestroy(); }
+    @Override public void onRevoke() {
+        // Android may call this off the main thread. No sticky restart or
+        // delayed managed-config callback may reacquire a revoked VPN.
+        revoked.set(true);
+        stopping.set(true);
+        signalOwner();
+        reconfigure.set(false);
+        SecretStore.preferences(this).edit().putBoolean("enabled", false).apply();
+        main.post(() -> {
+            explicitStop = true;
+            pendingStartIntent = null;
+            if (worker == null) stopSelf();
+        });
+    }
 }

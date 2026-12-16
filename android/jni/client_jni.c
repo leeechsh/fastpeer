@@ -274,6 +274,23 @@ JNIEXPORT jint JNICALL Java_top_fastp2p_cclient_NativeClient_probePeer(
     return rc;
 }
 
+JNIEXPORT jint JNICALL Java_top_fastp2p_cclient_NativeClient_mobileState(
+        JNIEnv *env, jclass cls, jlong handle, jlong generation, jint flags) {
+    (void)env;
+    (void)cls;
+    binding *b = (binding *)(intptr_t)handle;
+    return b && generation > 0 ?
+        fastp2p_client_set_mobile_state(b->client, (uint64_t)generation, (unsigned)flags) : FASTP2P_EINVAL;
+}
+
+JNIEXPORT jint JNICALL Java_top_fastp2p_cclient_NativeClient_wake(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)env;
+    (void)cls;
+    binding *b = (binding *)(intptr_t)handle;
+    return b ? fastp2p_client_wake(b->client) : FASTP2P_EINVAL;
+}
+
 JNIEXPORT jint JNICALL Java_top_fastp2p_cclient_NativeClient_start(JNIEnv *env, jclass cls,
                                                                       jlong handle) {
     (void)cls;
@@ -324,7 +341,6 @@ static int bind_config(JNIEnv *env, binding *b) {
     }
     if (b->config_callback &&
         fastp2p_client_set_config_handler(b->client, receive_config, b) == FASTP2P_OK) {
-        (void)fastp2p_client_set_config_path(b->client, "secretstore");
         return FASTP2P_OK;
     }
     b->config_callback = NULL;
@@ -368,7 +384,7 @@ JNIEXPORT jint JNICALL Java_top_fastp2p_cclient_NativeClient_step(JNIEnv *env, j
     binding *b = (binding *)(intptr_t)handle;
     if (!b)
         return FASTP2P_EINVAL;
-    int rv = fastp2p_client_step(b->client, 10);
+    int rv = fastp2p_client_step(b->client, 250);
     if (b->callback_failed)
         return FASTP2P_EIO;
     return !rv && b->restart_requested ? STEP_RESTART_REQUESTED : rv;

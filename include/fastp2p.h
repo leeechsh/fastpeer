@@ -179,8 +179,24 @@ FASTP2P_API int fastp2p_client_snapshot(const fastp2p_client *, char *, size_t, 
 /* Request a heartbeat on an existing direct path to a named peer. */
 FASTP2P_API int fastp2p_client_probe_peer(fastp2p_client *, const char *peer);
 
+/* Optional mobile host mode on POSIX. Set once before start, then update
+ * on the owner thread. Increase the nonzero generation when egress changes.
+ * Loss of ONLINE or SUSPENDED releases transport resources. BACKGROUND and
+ * LOW_POWER only tune idle waits. Stop cancels all automatic resumption. */
+enum {
+    FASTP2P_MOBILE_ONLINE = 1u,
+    FASTP2P_MOBILE_BACKGROUND = 2u,
+    FASTP2P_MOBILE_LOW_POWER = 4u,
+    FASTP2P_MOBILE_SUSPENDED = 8u
+};
+FASTP2P_API int fastp2p_client_set_mobile_state(fastp2p_client *, uint64_t generation, unsigned flags);
+/* The only cross-thread operation. Publish the client after mobile setup.
+ * Stop and join all producers before destroy. Wakes may coalesce. */
+FASTP2P_API int fastp2p_client_wake(fastp2p_client *);
+
 FASTP2P_API int fastp2p_client_start(fastp2p_client *client);
-/* Service once, waiting at most min(max_wait_ms, 10) milliseconds for WSS events.
+/* Service once, polling at most max_wait_ms (10 ms default cap,
+ * up to 250 ms when mobile and idle, 1000 ms when suspended).
  * Call repeatedly while running. Network/peer errors are reported via events;
  * reconnect is automatic. A zero wait is nonblocking. */
 FASTP2P_API int fastp2p_client_step(fastp2p_client *client, unsigned max_wait_ms);

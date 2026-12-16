@@ -33,6 +33,8 @@
 #if defined(_WIN32)
 #include <process.h>
 #else
+#include <fcntl.h>
+#include <unistd.h>
 #include <sys/resource.h>
 #endif
 #if defined(__linux__)
@@ -43,7 +45,13 @@
 
 /* Each provider pair keeps two logical legs, even on shared QUIC.
  * Leave space for direct peers and the local endpoint's warm paths. */
+#if defined(__ANDROID__) || defined(FP_IOS) || defined(FASTP2P_MOBILE_PROFILE)
+/* Consumer builds do not reserve the 128 extra relay-provider legs. */
+#define FP_MOBILE_CONSUMER 1
+#define NT (2 * FP_SDWAN_MAX_PEERS)
+#else
 #define NT (2 * FP_SDWAN_MAX_PEERS + 2 * FP_NODE_CAPACITY)
+#endif
 #define NA 64
 #define NO 256
 #define NP 16
@@ -802,6 +810,13 @@ struct fastp2p_client {
     fp_port_mapping *port_mapping;
     fp_mapped_ports mapped_listener;
     uint64_t port_mapping_wait_until;
+    struct {
+        uint64_t generation, restarts, busy_until;
+        unsigned flags;
+        bool paused;
+        bool wake_ready;
+        int wake[2];
+    } mobile;
     uint64_t token, node_id, reconnect_at, last_rx, heartbeat_at, heartbeat_sent;
     int64_t clock_delta;
     struct {
@@ -18659,7 +18674,11 @@ static void site_deliver(void *ctx, uint64_t remote, const uint8_t *packet, size
 static void relay_roles(fastp2p_client *c) {
     const char *role = getenv("FASTPEER_NODE_RELAY");
     c->node_use = role && (!strcmp(role, "use") || !strcmp(role, "both"));
+#ifdef FP_MOBILE_CONSUMER
+    c->node_serve = false;
+#else
     c->node_serve = role && (!strcmp(role, "serve") || !strcmp(role, "both"));
+#endif
 }
 
 static bool enrollment_enabled(const fastp2p_client *c) {
@@ -30946,6 +30965,7 @@ int fastp2p_client_create(const fastp2p_config *cfg, fastp2p_client **out) {
         c->nat[family].phase = 0;
     }
     fp_tcp_nat_init(&c->tcp_nat);
+    c->udp_pool_probe_fd = -1;
     c->stun.fd = -1;
     c->near_nat_fd = -1;
     c->tcp_level.listener = c->tcp_level.dialer = -1;
@@ -32538,7 +32558,7 @@ int fastp2p_client_set_enrollment_seed(fastp2p_client *c, const uint8_t *seed, s
     static const uint8_t zero[32] = {0};
     if (!c || !seed || len != sizeof(zero) || !CRYPTO_memcmp(seed, zero, len))
         return FASTP2P_EINVAL;
-    if (c->running || c->stepping || c->in_callback)
+    if (c->running || c->mobile.paused || c->stepping || c->in_callback)
         return FASTP2P_ESTATE;
     EVP_PKEY *key = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL, seed, len);
     if (!key)
@@ -32552,7 +32572,7 @@ int fastp2p_client_set_ip_io(fastp2p_client *c, fastp2p_ip_read_fn read_ip,
                              fastp2p_ip_write_fn write_ip, void *user) {
     if (!c || (read_ip == NULL) != (write_ip == NULL))
         return FASTP2P_EINVAL;
-    if (c->running || c->in_callback || c->stepping || fp_sdwan_active(c->sdwan))
+    if (c->running || c->mobile.paused || c->in_callback || c->stepping || fp_sdwan_active(c->sdwan))
         return FASTP2P_ESTATE;
     c->access_wait = NULL;
     c->ip_port = (fp_ip_port){read_ip, write_ip, read_ip ? user : NULL};
@@ -33596,8 +33616,90 @@ int fp_client_start(fastp2p_client *c, int retry_gateway_dns) {
     }
     return FASTP2P_OK;
 }
+static int stop_transport(fastp2p_client *, bool);
+
+static bool mobile_offline(unsigned flags) {
+    return !(flags & FASTP2P_MOBILE_ONLINE) || (flags & FASTP2P_MOBILE_SUSPENDED);
+}
+
+#ifndef _WIN32
+static int mobile_pipe(int fd[2]) {
+    if (pipe(fd))
+        return FASTP2P_EIO;
+    for (int i = 0; i < 2; ++i) {
+        if (fcntl(fd[i], F_SETFD, FD_CLOEXEC) || fcntl(fd[i], F_SETFL, O_NONBLOCK)) {
+            close(fd[0]);
+            close(fd[1]);
+            return FASTP2P_EIO;
+        }
+    }
+    return 0;
+}
+
+static void drain_mobile_wake(fastp2p_client *c) {
+    char buf[1024];
+    /* Bound work even if another producer is continually notifying us. */
+    for (int i = 0; i < 64 && read(c->mobile.wake[0], buf, sizeof(buf)) > 0; ++i) {}
+}
+#endif
+
+int fastp2p_client_wake(fastp2p_client *c) {
+#ifndef _WIN32
+    /* The pipe, unlike c->multi, is stable across stop and path changes. */
+    if (!c || !c->mobile.wake_ready)
+        return FASTP2P_ESTATE;
+    ssize_t n;
+    do {
+        n = write(c->mobile.wake[1], "w", 1);
+    } while (n < 0 && errno == EINTR);
+    return n == 1 || (n < 0 && errno == EAGAIN) ? FASTP2P_OK : FASTP2P_EIO;
+#else
+    (void)c;
+    return FASTP2P_ESTATE;
+#endif
+}
+
+int fastp2p_client_set_mobile_state(fastp2p_client *c, uint64_t generation, unsigned flags) {
+    const unsigned allowed = FASTP2P_MOBILE_ONLINE | FASTP2P_MOBILE_BACKGROUND |
+                             FASTP2P_MOBILE_LOW_POWER | FASTP2P_MOBILE_SUSPENDED;
+    if (!c || !generation || (flags & ~allowed))
+        return FASTP2P_EINVAL;
+    if (c->stepping || c->in_callback || c->stopping || generation < c->mobile.generation)
+        return FASTP2P_ESTATE;
+    if (!c->mobile.generation) {
+#ifdef _WIN32
+        return FASTP2P_ESTATE;
+#else
+        if (c->running)
+            return FASTP2P_ESTATE;
+        if (mobile_pipe(c->mobile.wake))
+            return FASTP2P_EIO;
+        c->mobile.wake_ready = true;
+#endif
+    }
+    bool changed = generation != c->mobile.generation;
+    c->mobile.generation = generation;
+    c->mobile.flags = flags;
+    if (c->running && (changed || mobile_offline(flags))) {
+        stop_transport(c, true);
+        c->mobile.paused = true;
+    }
+    if (c->mobile.paused && !mobile_offline(flags)) {
+        c->mobile.paused = false;
+        ++c->mobile.restarts;
+        return fp_client_start(c, 1);
+    }
+    return FASTP2P_OK;
+}
+
 int fastp2p_client_start(fastp2p_client *c) {
-    return fp_client_start(c, 0);
+    if (!c || c->in_callback || c->running || c->mobile.paused || c->stepping)
+        return FASTP2P_ESTATE;
+    if (c->mobile.generation && mobile_offline(c->mobile.flags)) {
+        c->mobile.paused = true;
+        return FASTP2P_OK;
+    }
+    return fp_client_start(c, c->mobile.generation != 0);
 }
 /* Bound repeated immediate poll returns only during setup and without
  * payload progress. Nonblocking SDK calls and paced batches never sleep. */
@@ -33621,7 +33723,48 @@ static bool setup_yield(fastp2p_client *c, bool eligible, uint64_t elapsed) {
     return false;
 }
 
+static unsigned mobile_wait(fastp2p_client *c, uint64_t now, uint64_t packets_before) {
+    if (!c->mobile.generation)
+        return 10;
+    if (c->sdwan && (c->sdwan_more || c->sdwan->backlog.count ||
+                     packets_before != c->sdwan->tx_packets + c->sdwan->rx_packets))
+        c->mobile.busy_until = now + 250 * MS;
+    if (!c->nat_settled || (!c->login_ok && !c->reconnect_at) || c->tcp_level.phase ||
+        c->tcp_nat.family[0].phase || c->tcp_nat.family[1].phase ||
+        c->tcp_nat.family[0].resolving || c->tcp_nat.family[1].resolving ||
+        now < c->mobile.busy_until || op_buffer_size(&c->ws_tx))
+        return 10;
+    for (int i = 0; i < NT; ++i)
+        if (c->tunnels[i].state && !tunnel_ready(&c->tunnels[i]))
+            return 10;
+    for (int i = 0; i < NO; ++i)
+        if (c->overlays[i].used)
+            return 10;
+    for (int i = 0; i < NP; ++i)
+        if (c->pending[i].fd >= 0)
+            return 10;
+    unsigned flags = c->mobile.flags;
+    unsigned cap = flags & FASTP2P_MOBILE_LOW_POWER ? 250 :
+                   flags & FASTP2P_MOBILE_BACKGROUND ? 150 : 50;
+    uint64_t due = c->login_ok ? c->heartbeat_at + 15 * NS : c->reconnect_at;
+    if (c->login_ok && c->enroll_next && c->enroll_next > now && c->enroll_next < due)
+        due = c->enroll_next;
+    if (due <= now)
+        return 10;
+    uint64_t remaining = (due - now + MS - 1) / MS;
+    return remaining < cap ? (unsigned)remaining : cap;
+}
+
 int fastp2p_client_step(fastp2p_client *c, unsigned wait_ms) {
+#ifndef _WIN32
+    if (c && c->mobile.paused && !c->stepping && !c->in_callback) {
+        op_pollfd fd = {.fd = c->mobile.wake[0], .events = POLLIN};
+        int n = op_poll(&fd, 1, wait_ms > 1000 ? 1000 : (int)wait_ms);
+        if (n > 0)
+            drain_mobile_wake(c);
+        return n < 0 && errno != EINTR ? FASTP2P_EIO : FASTP2P_OK;
+    }
+#endif
     if (!c || !c->running || c->in_callback || c->stepping)
         return FASTP2P_ESTATE;
     c->stepping = 1;
@@ -33837,7 +33980,7 @@ int fastp2p_client_step(fastp2p_client *c, unsigned wait_ms) {
         node_tick(c, now);
     check_native_paths(c, now);
     c->overlay_dirty_tx = 0;
-    int low_lat = fastp2p_env_enabled("FASTP2P_LOW_LATENCY_POLL", 1);
+    int low_lat = c->mobile.generation || fastp2p_env_enabled("FASTP2P_LOW_LATENCY_POLL", 1);
     if (low_lat) {
         tick_accept(c, now);
         tick_port_mapping(c);
@@ -33879,8 +34022,9 @@ int fastp2p_client_step(fastp2p_client *c, unsigned wait_ms) {
         tick_socks(c, now);
         tick_overlays(c, now);
     }
-    if (wait_ms > 10)
-        wait_ms = 10;
+    unsigned cap = mobile_wait(c, c->mobile.generation ? mono() : now, packets_before);
+    if (wait_ms > cap)
+        wait_ms = cap;
     if (low_lat && c->sdwan_more)
         wait_ms = 0;
     uint64_t subburst_sleep_ns = 0;
@@ -33978,6 +34122,10 @@ int fastp2p_client_step(fastp2p_client *c, unsigned wait_ms) {
         enum { POLL_EXTRA_CAP = 32 + NP + 96 * NT + NA + NO + SDWAN_LAN_PROBE_SLOTS };
         struct curl_waitfd extra[POLL_EXTRA_CAP];
         unsigned count = 0;
+#ifndef _WIN32
+        if (c->mobile.wake_ready)
+            extra[count++] = (struct curl_waitfd){.fd = c->mobile.wake[0], .events = CURL_WAIT_POLLIN};
+#endif
         if (c->ws_connected && count < POLL_EXTRA_CAP) {
             extra[count] = (struct curl_waitfd){
                 .fd = c->ws_socket,
@@ -34137,6 +34285,10 @@ int fastp2p_client_step(fastp2p_client *c, unsigned wait_ms) {
             poll_ms = (int)(subburst_sleep_ns / 1000000ull);
 #endif
         curl_multi_poll(c->multi, extra, count, poll_ms, &events);
+#ifndef _WIN32
+        if (c->mobile.wake_ready && extra[0].revents)
+            drain_mobile_wake(c);
+#endif
 #if defined(_WIN32)
         if (win_spin_subburst && !events) {
             uint64_t wake_at = mono() + subburst_sleep_ns;
@@ -34174,6 +34326,12 @@ int fastp2p_client_step(fastp2p_client *c, unsigned wait_ms) {
     return FASTP2P_OK;
 }
 int fastp2p_client_stop(fastp2p_client *c) {
+    if (c)
+        c->mobile.paused = false;
+    return stop_transport(c, false);
+}
+
+static int stop_transport(fastp2p_client *c, bool switching) {
     if (!c)
         return FASTP2P_EINVAL;
     if (c->in_callback || c->stepping) {
@@ -34199,7 +34357,14 @@ int fastp2p_client_stop(fastp2p_client *c) {
     sdwan_close_lan_probes(c);
     /* Teardown may remove system DNS. Never run it for a parsed but
      * unopened profile, a host port, or a repeated stop during destroy. */
-    if (!c->validate_only && fp_sdwan_active(c->sdwan))
+    if (switching && c->sdwan)
+        c->discarded += fp_net_clear(&c->sdwan->backlog);
+    bool release_tun = !c->validate_only && fp_sdwan_active(c->sdwan);
+#ifdef __ANDROID__
+    /* The service still owns the VPN. Keep the duplicated fd until a real stop. */
+    release_tun = release_tun && !switching;
+#endif
+    if (release_tun)
         fp_sdwan_stop(c->sdwan);
     c->sdwan_retry_at = 0;
     c->sdwan_retry_delay = 0;
@@ -34276,6 +34441,12 @@ void fastp2p_client_destroy(fastp2p_client *c) {
         return;
     fastp2p_client_stop(c);
     EVP_PKEY_free(c->host_enroll_key);
+#ifndef _WIN32
+    if (c->mobile.wake_ready) {
+        close(c->mobile.wake[0]);
+        close(c->mobile.wake[1]);
+    }
+#endif
     sdwan_free_snapshot(c->sdwan);
     OPENSSL_cleanse(c, sizeof(*c));
     free(c);
@@ -34626,6 +34797,11 @@ int fastp2p_client_snapshot(const fastp2p_client *c, char *buf, size_t cap, size
     op_ju(root, "schema", 1);
     op_ju(root, "state", c->state);
     op_ju(root, "gatewayOnline", c->running && c->login_ok);
+    op_ju(root, "pathGeneration", c->mobile.generation);
+    op_ju(root, "mobileFlags", c->mobile.flags);
+    op_ju(root, "paused", c->mobile.paused);
+    op_ju(root, "transportRestarts", c->mobile.restarts);
+    op_ju(root, "steps", c->steps);
     op_ju(root, "clientBytes", sizeof(*c));
     op_js(root, "relayEnrollment", c->enroll_error ? "error" :
           c->auto_site && !c->refresh_ticket ? "ticket" : c->enroll_next ? "pending" : "unknown");
