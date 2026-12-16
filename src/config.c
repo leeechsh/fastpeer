@@ -118,7 +118,7 @@ static int create_json(const char *text, const char *token_text, const char *ca,
         json_object_put(root);
         return FASTP2P_EINVAL;
     }
-    const char *network_strings[] = {"Node", "ServerHost", "DeviceID"};
+    const char *network_strings[] = {"Node", "ServerHost", "DeviceID", "AppType", "DeviceName"};
     for (size_t i = 0; i < sizeof(network_strings) / sizeof(network_strings[0]); ++i) {
         json_object *value = op_get(network, network_strings[i]);
         if (value && (!json_object_is_type(value, json_type_string) ||
@@ -186,6 +186,8 @@ static int create_json(const char *text, const char *token_text, const char *ca,
                        .on_event = callback,
                        .user = user};
     rv = fastp2p_client_create(&cfg, out);
+    if (!rv)
+        rv = fp_client_set_display(*out, op_string(network, "AppType"), op_string(network, "DeviceName"));
     if (!rv) {
         const char *hint = op_string(network, "NodeHint");
         if (*hint) (void)fp_client_set_node_hint(*out, hint);

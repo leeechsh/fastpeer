@@ -797,6 +797,7 @@ struct fastp2p_client {
     char error[192], path[2048], hostname[256], device_id[33];
     int automatic_node;
     char node_hint[32];
+    char display_app[32], display_device[129];
     uint16_t port, public_port, requested_public_port;
     int auto_port_mapping;
     fp_port_mapping *port_mapping;
@@ -1782,6 +1783,14 @@ static int copy_string(char *dst, size_t cap, const char *src) {
         return -1;
     memcpy(dst, src, strlen(src) + 1);
     return 0;
+}
+// Optional display-only metadata. Never use these fields for login, node IDs or authorization.
+int fp_client_set_display(fastp2p_client *c, const char *app, const char *device) {
+    if (!c || c->running || c->in_callback ||
+        copy_string(c->display_app, sizeof(c->display_app), app) ||
+        copy_string(c->display_device, sizeof(c->display_device), device))
+        return FASTP2P_EINVAL;
+    return FASTP2P_OK;
 }
 static void emit(fastp2p_client *c, fastp2p_event_type type, uint64_t id, int code, const char *message) {
     if (type == FASTP2P_EVENT_ERROR)
@@ -28215,6 +28224,8 @@ static void report_client(fastp2p_client *c) {
     const char *lan_v4 = primary_lan_ipv4(c, lan_buf);
     op_js(j, "os", FASTP2P_PLATFORM_OS);
     op_js(j, "hostname", c->hostname);
+    op_js(j, "appType", c->display_app[0] ? c->display_app : "FastPeer");
+    op_js(j, "deviceName", c->display_device[0] ? c->display_device : c->hostname);
     op_js(j, "version", WIRE_VERSION);
 #ifdef FASTP2P_GITHUB_UPDATE
     if (*fp_release_tag()) {
