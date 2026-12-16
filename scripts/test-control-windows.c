@@ -81,6 +81,7 @@ static void check_reply(SOCKET fd, int ok, int view) {
         json_object *s = get(reply, "status");
         assert(s && get(s, "peers") && get(s, "state"));
         assert(json_object_get_boolean(get(s, "readOnly")) == view);
+        assert(!!get(s, "meshForward") == !view);
         assert(!!get(s, "forwards") == !view && !!get(s, "forwardRevision") == !view);
         if (view)
             assert(!get(s, "host") && !get(s, "port") && !get(s, "configured") && !get(s, "socksPort"));

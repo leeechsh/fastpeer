@@ -38,7 +38,7 @@ typedef struct {
     unsigned char is_online;
     unsigned char lookup_inflight;
     unsigned char reprobe_requested;
-    uint64_t lookup_at;
+    uint64_t lookup_at, presence_at;
     fp_route_stats traffic;
     /* Last queued gateway sample. No tunnel handles or JSON retained. */
     struct {

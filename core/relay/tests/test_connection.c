@@ -225,6 +225,17 @@ int main(int argc, char **argv) {
         cfg.key = "key";
         fp_site_connection *site = fp_site_create(multi, &cfg);
         CHECK(site && fp_site_status(site) == FP_SITE_WAIT && !fp_site_epoch(site));
+        char authority[80];
+        CHECK(fp_site_authority(site, authority, sizeof(authority)) && !strcmp(authority, "127.0.0.1"));
+        CHECK(!fp_site_authority(site, authority, 5) && !fp_site_authority(NULL, authority, sizeof(authority)));
+        const char *urls[] = {"wss://service.example:443/v1/relay", "wss://[::1]:27443/v1/relay"};
+        const char *hosts[] = {"service.example", "[::1]:27443"};
+        for (unsigned i = 0; i < 2; ++i) {
+            cfg.url = urls[i];
+            fp_site_connection *other = fp_site_create(multi, &cfg);
+            CHECK(fp_site_authority(other, authority, sizeof(authority)) && !strcmp(authority, hosts[i]));
+            fp_site_destroy(other);
+        }
         fp_site_step(site, 0, 1);
         CHECK(fp_site_status(site) == FP_SITE_WAIT);
         fp_site_step(site, 10, 2);

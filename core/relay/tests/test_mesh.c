@@ -430,6 +430,25 @@ static fp_segment app_egress(fp_access *port, fp_route_kind kind) {
     return (fp_segment){0};
 }
 
+/* Start like the managed daemon: one SOCKS listener, then a live rule.
+ * Reserve an ephemeral loopback port and retry if another test grabs it. */
+static uint16_t add_mesh_forward(fp_access *a, fp_access_kind kind, uint16_t target) {
+    fp_access_rule rule = {.kind = kind, .target = target};
+    strcpy(rule.host, mesh.peers[0].node);
+    for (int i = 0; i < 8; ++i) {
+        op_socket fd = fp_access_listener(kind == FP_ACCESS_UDP, 0);
+        REQUIRE(fd >= 0);
+        rule.port = socket_port(fd);
+        op_close(fd);
+        if (!fp_access_change_forward(a, NULL, &rule, NULL, NULL)) {
+            REQUIRE(fp_access_listening(a, &rule));
+            return rule.port;
+        }
+    }
+    REQUIRE(0);
+    return 0;
+}
+
 static void check_app_paths(tunnel *d, tunnel *r) {
     if (!fp_ip_external(&lab->ip_port))
         return;
@@ -437,15 +456,13 @@ static void check_app_paths(tunnel *d, tunnel *r) {
     uint64_t direct_until = d->site_verified_until, node_until = r->site_verified_until;
     bool app_only = lab->app_only;
     fp_access_config cfg = {.count = 1};
-    cfg.rules[0].kind = FP_ACCESS_TCP;
-    cfg.rules[0].target = 8080;
-    strcpy(cfg.rules[0].host, mesh.peers[0].node);
+    cfg.rules[0].kind = FP_ACCESS_SOCKS;
     lab->running = 0;
     fp_access *port = fp_access_open(lab, &cfg);
     lab->running = 1;
     REQUIRE(port);
     op_addr addr;
-    REQUIRE(!op_addr_from_text(&addr, "127.0.0.1", fp_access_port(port, 0)));
+    REQUIRE(!op_addr_from_text(&addr, "127.0.0.1", add_mesh_forward(port, FP_ACCESS_TCP, 8080)));
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     REQUIRE(fd >= 0 && !connect(fd, &addr.u.sa, addr.len));
     uint8_t pkt[FP_SDWAN_MTU];
@@ -820,13 +837,11 @@ int main(int argc,char **argv) {
     const char *io = getenv("FASTPEER_TEST_IP_IO");
     if (io && !strcmp(io, "app") && sender) {
         fp_access_config local = {.count = 1};
-        local.rules[0].kind = FP_ACCESS_UDP;
-        local.rules[0].target = 0xab11;
-        strcpy(local.rules[0].host, mesh.peers[0].node);
+        local.rules[0].kind = FP_ACCESS_SOCKS;
         udp_access = fp_access_open(lab, &local);
         REQUIRE(udp_access);
         op_addr endpoint;
-        REQUIRE(!op_addr_from_text(&endpoint, "127.0.0.1", fp_access_port(udp_access, 0)));
+        REQUIRE(!op_addr_from_text(&endpoint, "127.0.0.1", add_mesh_forward(udp_access, FP_ACCESS_UDP, 0xab11)));
         udp_app = socket(AF_INET, SOCK_DGRAM, 0);
         REQUIRE(udp_app >= 0 && !connect(udp_app, &endpoint.u.sa, endpoint.len));
     }

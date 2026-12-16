@@ -141,6 +141,20 @@ uint64_t fp_site_epoch(const fp_site_connection *s) {
     return s && s->state == FP_SITE_READY ? s->epoch : 0;
 }
 
+bool fp_site_authority(const fp_site_connection *s, char *out, size_t capacity) {
+    if (!s || !out || !valid_url(s->url))
+        return false;
+    const char *start = s->url + 6;
+    size_t n = strcspn(start, "/");
+    if (n > 4 && !memcmp(start + n - 4, ":443", 4))
+        n -= 4;
+    if (!n || n >= capacity)
+        return false;
+    memcpy(out, start, n);
+    out[n] = 0;
+    return true;
+}
+
 bool fp_site_matches_url(const fp_site_connection *s, const uint8_t *url, size_t len) {
     return s && url && strlen(s->url) == len && !memcmp(s->url, url, len);
 }

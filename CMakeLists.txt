@@ -307,6 +307,7 @@ if(BUILD_TESTING AND FASTP2P_BUILD_CLI AND UNIX AND NOT ANDROID AND NOT CMAKE_CR
   add_test(NAME ip-io COMMAND test-ip-io)
   add_executable(test-direct-listener scripts/test-direct-listener.c)
   target_compile_options(test-direct-listener PRIVATE -UNDEBUG)
+  target_compile_definitions(test-direct-listener PRIVATE FASTP2P_GITHUB_UPDATE)
   target_link_libraries(test-direct-listener PRIVATE fastp2p_cli_core fastp2p_bootstrap)
   add_test(NAME direct-listener COMMAND test-direct-listener)
   set_tests_properties(direct-listener PROPERTIES TIMEOUT 10)

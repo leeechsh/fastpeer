@@ -1036,6 +1036,8 @@ struct fastp2p_client {
 #ifdef FASTP2P_GITHUB_UPDATE
     fp_github_job *github_job;
     uint64_t github_next;
+    uint64_t presence_tick;
+    unsigned presence_cursor;
 #endif
     int gateway_tcp_probe_v2, gateway_tcp_probe_v3, gateway_tcp_probe_v4;
     size_t ws_remaining;
@@ -1166,6 +1168,12 @@ static int punch_realign_family(fastp2p_client *, int);
 static void sdwan_reconcile(fastp2p_client *);
 static void sdwan_close_lan_probes(fastp2p_client *);
 static void sdwan_note_peer_online(fastp2p_client *, const char *);
+static int sdwan_peer_find(fp_sdwan *, const char *);
+static void sdwan_presence(fp_sdwan_peer *peer, bool online, uint64_t now) {
+    peer->online_known = 1;
+    peer->is_online = online;
+    peer->presence_at = now;
+}
 static void sdwan_learn_peer_lookup(fastp2p_client *, const char *, json_object *, int,
                                     const op_addr *);
 static void sdwan_learn_peer_signaling(fastp2p_client *, const char *, json_object *);
@@ -19351,6 +19359,13 @@ static void control_message(fastp2p_client *c, uint16_t main, uint16_t sub, cons
             emit(c, FASTP2P_EVENT_ERROR, 0, FASTP2P_EIO,
                  *detail ? detail : "gateway rejected a push");
             if (detail && (!strcmp(detail, "peer offline") || !strcmp(detail, "unknown peer"))) {
+                /* A named gateway rejection is authoritative even after the
+                 * initiating tunnel is gone. Never guess an unnamed peer. */
+                if (c->login_ok && !strcmp(detail, "peer offline")) {
+                    int owner = sdwan_peer_find(c->sdwan, peer);
+                    if (owner >= 0)
+                        sdwan_presence(&c->sdwan->peers[owner], false, c->last_rx);
+                }
                 int single_reply = -1, reply_count = 0;
                 for (int k = 0; k < NT; ++k) {
                     tunnel *ex = &c->tunnels[k];
@@ -28850,6 +28865,12 @@ static void close_gateway(fastp2p_client *c) {
     c->ws_socket = CURL_SOCKET_BAD;
     c->ws_remaining = 0;
     c->login_ok = c->report_ok = 0;
+    if (c->sdwan)
+        for (unsigned i = 0; i < c->sdwan->peer_count; ++i) {
+            fp_sdwan_peer *p = &c->sdwan->peers[i];
+            p->online_known = p->is_online = p->lookup_inflight = 0;
+            p->presence_at = p->lookup_at = 0;
+        }
     c->last_tcp_telemetry_at = c->last_udp_telemetry_at = 0;
     c->sdwan_report_at = 0;
     memset(&c->reports, 0, sizeof(c->reports));
@@ -33223,6 +33244,7 @@ static void sdwan_note_peer_online(fastp2p_client *c, const char *node) {
     if (idx < 0)
         return;
     fp_sdwan_peer *peer = &c->sdwan->peers[idx];
+    sdwan_presence(peer, true, mono());
     peer->reprobe_requested = 1;
     peer->lookup_inflight = 0;
     peer->lookup_at = 0;
@@ -33237,10 +33259,19 @@ static void sdwan_learn_peer_lookup(fastp2p_client *c, const char *peer_name, js
         return;
     fp_sdwan_peer *peer = &c->sdwan->peers[idx];
     peer->lookup_inflight = 0;
-    peer->online_known = 1;
-    int online = op_integer(j, "online") != 0;
-    peer->is_online = (unsigned char)(online != 0);
+    json_object *flag = op_get(j, "online");
+    int online = op_flag(j, "online");
     uint64_t now = mono();
+    if (json_object_is_type(flag, json_type_boolean) ||
+        (json_object_is_type(flag, json_type_int) &&
+         (json_object_get_int64(flag) == 0 || json_object_get_int64(flag) == 1))) {
+        sdwan_presence(peer, online, now);
+    } else {
+        /* Legacy replies can carry addresses without an explicit status.
+         * Keep processing them, but don't infer offline or poll every tick. */
+        peer->online_known = 0;
+        peer->presence_at = now;
+    }
     if (!online) {
         peer->lookup_at = now + 30 * NS;
         return;
@@ -33319,6 +33350,7 @@ static void sdwan_carry_over_lan_state(const fp_sdwan *old_state, fp_sdwan *new_
             new_state->peers[np].online_known = old_state->peers[op].online_known;
             new_state->peers[np].is_online = old_state->peers[op].is_online;
             new_state->peers[np].lookup_at = old_state->peers[op].lookup_at;
+            new_state->peers[np].presence_at = old_state->peers[op].presence_at;
             break;
         }
     }
@@ -33539,6 +33571,22 @@ static void sdwan_mark_route_lan_direct(fastp2p_client *c, unsigned r, uint64_t 
     }
 }
 
+static bool sdwan_query_peer(fastp2p_client *c, fp_sdwan_peer *peer, uint64_t now) {
+    json_object *ask = json_object_new_object();
+    if (!ask)
+        return false;
+    op_js(ask, "peerNode", peer->node);
+    int failed = ws_json(c, 7, 0, ask);
+    json_object_put(ask);
+    if (failed)
+        return false;
+    peer->lookup_inflight = 1;
+    peer->lookup_at = now + 5 * NS;
+    if (peer->reprobe_requested == 1u)
+        peer->reprobe_requested = 2u;
+    return true;
+}
+
 static void tick_sdwan_lan_bypass(fastp2p_client *c, uint64_t now) {
     if (!c || !c->sdwan)
         return;
@@ -33562,20 +33610,8 @@ static void tick_sdwan_lan_bypass(fastp2p_client *c, uint64_t now) {
                 if (peer->reprobe_requested == 2u)
                     peer->reprobe_requested = 1u;
             }
-            if (!peer->lookup_inflight &&
-                (!peer->online_known || peer->reprobe_requested == 1u || now >= peer->lookup_at)) {
-                json_object *ask = json_object_new_object();
-                if (ask) {
-                    op_js(ask, "peerNode", peer->node);
-                    if (!ws_json(c, 7, 0, ask)) {
-                        peer->lookup_inflight = 1;
-                        peer->lookup_at = now + 5 * NS;
-                        if (peer->reprobe_requested == 1u)
-                            peer->reprobe_requested = 2u;
-                    }
-                    json_object_put(ask);
-                }
-            }
+            if (!peer->lookup_inflight && (peer->reprobe_requested == 1u || now >= peer->lookup_at))
+                sdwan_query_peer(c, peer, now);
         }
     }
     int bypass_changed = 0;
@@ -33910,6 +33946,36 @@ static void tun_read_failed(fastp2p_client *c, int error) {
     c->sdwan_retry_at = mono() + c->sdwan_retry_delay;
 }
 
+#ifdef FASTP2P_GITHUB_UPDATE
+/* Ordinary /32 peers have no periodic LAN lookup. Reuse the gateway's
+ * existing lookup only for missing paths, independent of UI polling. */
+static void tick_peer_presence(fastp2p_client *c, uint64_t now) {
+    fp_sdwan *s = c->sdwan;
+    if (now < c->presence_tick || !c->login_ok || !c->report_ok ||
+        !c->ws_connected || !s || s->central || !s->peer_count)
+        return;
+    c->presence_tick = now + NS;
+    unsigned budget = 4;
+    for (unsigned n = 0; n < s->peer_count && budget; ++n) {
+        unsigned i = c->presence_cursor++ % s->peer_count;
+        fp_sdwan_peer *p = &s->peers[i];
+        if ((p->lookup_inflight && now < p->lookup_at) ||
+            (p->presence_at && now < p->presence_at + (p->is_online ? 15 : 60) * NS))
+            continue;
+        int ai = p->app_index;
+        if (ai >= 0 && ai < NA && c->apps[ai].used) {
+            const app *a = &c->apps[ai];
+            if ((a->peer_lookup_state == 1 && now < a->peer_lookup_deadline) ||
+                mesh_choose(c, (int)i, a, now).kind != FP_ROUTE_NONE)
+                continue;
+        }
+        if (!sdwan_query_peer(c, p, now))
+            return;
+        --budget;
+    }
+}
+#endif
+
 static void tick_sdwan(fastp2p_client *c) {
     if (!network_ready(c))
         return;
@@ -33919,6 +33985,9 @@ static void tick_sdwan(fastp2p_client *c) {
         tick_system_tun(c, now);
     if (!ip_ready(c))
         return;
+#ifdef FASTP2P_GITHUB_UPDATE
+    tick_peer_presence(c, now);
+#endif
     if (state->backlog.count)
         mesh_flush(c, now);
     for (int i = 0; i < 128; ++i) {
@@ -35086,8 +35155,17 @@ void fp_ui_add_network_status(const fastp2p_client *c, json_object *status) {
         }
         for (unsigned i = 0; i < s->peer_count; ++i) {
             json_object *p = ui_peer(index, s->peers[i].node);
-            if (p && !s->central)
+            const fp_sdwan_peer *peer = &s->peers[i];
+            if (p && c->login_ok && peer->online_known && now < peer->presence_at + 90 * NS)
+                json_object_object_add(p, "gatewayOnline", json_object_new_boolean(peer->is_online));
+            if (p && !s->central) {
                 ui_mesh_traffic(c, i, p, now);
+                /* The verified provider is the peer of the relay leg, not
+                 * the remote endpoint and not necessarily the policy hint. */
+                int ri = node_selected(c, (int)i, NULL, now);
+                if (ri >= 0)
+                    op_js(p, "nodeName", c->tunnels[ri].peer);
+            }
             for (unsigned r = 0; p && r < s->table.count; ++r) {
                 if (s->table.routes[r].owner != (int)i || s->table.routes[r].bits != 32)
                     continue;
@@ -35113,6 +35191,8 @@ void fp_ui_add_network_status(const fastp2p_client *c, json_object *status) {
             continue;
         json_object_object_add(p, "link", json_object_new_string(next));
         if (!strcmp(next, "direct")) {
+            if (t->transport == FASTP2P_TRANSPORT_QUIC || t->transport == FASTP2P_TRANSPORT_TCP)
+                op_js(p, "directProtocol", t->transport == FASTP2P_TRANSPORT_QUIC ? "quic" : "tcp");
             if (t->ping_sent && t->ping_sent == t->ping_manual)
                 json_object_object_add(p, "testing", json_object_new_boolean(1));
             else if (t->ping_timeout)
@@ -35127,5 +35207,37 @@ void fp_ui_add_network_status(const fastp2p_client *c, json_object *status) {
     }
     json_object_put(index);
     json_object_object_add(status, "peers", out);
+}
+
+/* Only the operator view includes site endpoints. Resolve each active or
+ * standby path from this peer's selection, never the first catalog entry. */
+void fp_ui_add_site_details(const fastp2p_client *c, json_object *status) {
+    if (!c || !c->sdwan || !c->site_mesh)
+        return;
+    uint64_t now = mono();
+    json_object *peers = op_get(status, "peers");
+    if (!json_object_is_type(peers, json_type_array))
+        return;
+    for (size_t i = 0; i < json_object_array_length(peers); ++i) {
+        json_object *p = json_object_array_get_idx(peers, i);
+        json_object *traffic = op_get(p, "traffic");
+        if (!traffic)
+            continue;
+        const char *state = op_string(traffic, "siteState");
+        if (strcmp(state, "preferred") && strcmp(state, "standby"))
+            continue;
+        const char *name = op_string(p, "name");
+        int owner = sdwan_peer_find(c->sdwan, name);
+        if (owner < 0)
+            continue;
+        fp_site_connection *site = fp_site_mesh_selected(c->site_mesh, owner, now);
+        char host[513];
+        if (fp_site_authority(site, host, sizeof(host))) {
+            op_js(p, "siteHost", host);
+            unsigned ms = fp_site_rtt_ms(site, op_node_id(name), now);
+            if (ms)
+                op_ju(p, "siteRttMs", ms);
+        }
+    }
 }
 #endif

@@ -28,6 +28,11 @@ int fp_access_add(fp_access_config *, fp_access_kind, const char *spec);
 int fp_access_allow(fp_access_config *, bool udp, const char *spec);
 fp_access *fp_access_open(fastp2p_client *, const fp_access_config *);
 uint16_t fp_access_port(const fp_access *, unsigned index);
+/* Managed forwards use the existing IP adapter. NULL before/after adds/removes
+ * a listener. Persist only after successful staging, before closing any flow. */
+int fp_access_listening(const fp_access *, const fp_access_rule *);
+int fp_access_change_forward(fp_access *, const fp_access_rule *before, const fp_access_rule *after,
+                             int (*persist)(void *), void *context);
 void fp_access_pump(fp_access *);
 void fp_access_close(fp_access *);
 

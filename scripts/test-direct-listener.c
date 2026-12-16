@@ -1244,7 +1244,95 @@ static void test_gateway_stream_recovery(void) {
     free(c);
 }
 
+/* Reproduce the tray's local control snapshot with no relay grant. */
+static int snapshot_presence(fastp2p_client *c) {
+    json_object *status = json_object_new_object();
+    fp_ui_add_network_status(c, status);
+    json_object *peer = json_object_array_get_idx(op_get(status, "peers"), 0);
+    assert(peer && !strcmp(op_string(peer, "name"), "FastRemote"));
+    json_object *online = op_get(peer, "gatewayOnline");
+    int result = online ? json_object_get_boolean(online) : -1;
+    json_object_put(status);
+    return result;
+}
+
+static void test_peer_presence(void) {
+    fastp2p_client *c = calloc(1, sizeof(*c));
+    fp_sdwan s = {.address = 1, .peer_count = 1};
+    assert(c);
+    c->running = c->login_ok = c->report_ok = c->ws_connected = 1;
+    c->state = FASTP2P_ONLINE;
+    c->sdwan = &s;
+    c->ws = (CURL *)c; /* queue frames only */
+    strcpy(s.peers[0].node, "FastRemote");
+    const char missing[] = "{\"peerNode\":\"FastRemote\"}";
+    const char offline[] = "{\"peerNode\":\"FastRemote\",\"online\":0}";
+    const char online[] = "{\"peerNode\":\"FastRemote\",\"online\":1}";
+    const char push[] = "{\"node\":\"FastRemote\"}";
+    const char error[] = "{\"error\":1,\"detail\":\"peer offline\",\"peer\":\"FastRemote\"}";
+    assert(snapshot_presence(c) == -1);
+    control_message(c, 7, 1, (const uint8_t *)missing, strlen(missing));
+    assert(snapshot_presence(c) == -1 && !op_buffer_size(&c->ws_tx));
+    tick_peer_presence(c, mono());
+    assert(!op_buffer_size(&c->ws_tx));
+    s.peers[0].presence_at = 0;
+    tick_peer_presence(c, mono() + NS);
+    assert(s.peers[0].lookup_inflight && op_buffer_size(&c->ws_tx));
+    op_buffer_clear(&c->ws_tx);
+    tick_peer_presence(c, mono() + 2 * NS);
+    assert(!op_buffer_size(&c->ws_tx));
+    control_message(c, 7, 1, (const uint8_t *)offline, strlen(offline));
+    assert(snapshot_presence(c) == 0);
+    tick_peer_presence(c, mono() + 20 * NS);
+    assert(!op_buffer_size(&c->ws_tx));
+    control_message(c, 3, PUSH_ONLINE, (const uint8_t *)push, strlen(push));
+    assert(snapshot_presence(c) == 1);
+    control_message(c, 3, 0, (const uint8_t *)error, strlen(error));
+    assert(snapshot_presence(c) == 0);
+    control_message(c, 7, 1, (const uint8_t *)online, strlen(online));
+    assert(snapshot_presence(c) == 1);
+    c->ws = NULL;
+    close_gateway(c);
+    c->login_ok = 1;
+    assert(snapshot_presence(c) == -1);
+
+    /* One working direct path plus five unreachable peers. Read-only UI
+     * refreshes do not trigger lookups, and the next tick reaches peer 5. */
+    c->ws = (CURL *)c;
+    c->report_ok = c->ws_connected = 1;
+    c->apps[0].used = c->apps[0].synced = c->apps[0].sdwan = 1;
+    strcpy(c->apps[0].peer, s.peers[0].node);
+    tunnel *t = &c->tunnels[0];
+    strcpy(t->peer, c->apps[0].peer);
+    t->state = T_ACTIVE;
+    t->relay_link = -1;
+    t->keyed = t->key_acked = 1;
+    t->transport = FASTP2P_TRANSPORT_TCP;
+    s.peer_count = 6;
+    for (unsigned i = 1; i < s.peer_count; ++i) {
+        snprintf(s.peers[i].node, sizeof(s.peers[i].node), "test-peer-%u", i);
+        s.peers[i].app_index = -1;
+    }
+    c->presence_cursor = 0;
+    uint64_t now = mono() + 30 * NS;
+    for (int i = 0; i < 10; ++i)
+        assert(snapshot_presence(c) == -1);
+    assert(!op_buffer_size(&c->ws_tx));
+    tick_peer_presence(c, now);
+    assert(!s.peers[0].lookup_inflight && !s.peers[5].lookup_inflight);
+    for (unsigned i = 1; i <= 4; ++i)
+        assert(s.peers[i].lookup_inflight);
+    op_buffer_clear(&c->ws_tx);
+    tick_peer_presence(c, now + 900 * MS);
+    assert(!op_buffer_size(&c->ws_tx));
+    tick_peer_presence(c, now + NS);
+    assert(!s.peers[0].lookup_inflight && s.peers[5].lookup_inflight);
+    op_buffer_clear(&c->ws_tx);
+    free(c);
+}
+
 int main(void) {
+    test_peer_presence();
     test_gateway_stream_recovery();
     test_direct_recovery();
     test_filtered_egress_and_path_preference();

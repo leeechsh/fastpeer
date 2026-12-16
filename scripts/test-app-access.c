@@ -493,6 +493,57 @@ static void managed_services(fastp2p_config *cfg, json_object *j) {
     fp_access_close(access_port);
 }
 
+static int reject_save(void *context) {
+    ++*(int *)context;
+    return -1;
+}
+
+static void managed_forwards(void) {
+    op_socket tmp = fp_access_listener(0, 0);
+    assert(tmp >= 0);
+    fp_access_rule tcp = {.kind = FP_ACCESS_TCP, .port = socket_port(tmp), .target = 2222, .host = "client-b"};
+    op_close(tmp);
+    int saves = 0;
+    assert(fp_access_change_forward(access_port, NULL, &tcp, reject_save, &saves) == -2);
+    assert(saves == 1 && !fp_access_listening(access_port, &tcp));
+    assert(!fp_access_change_forward(access_port, NULL, &tcp, NULL, NULL));
+    int fd = local_socket(tcp.port, 0);
+    fp_segment syn = read_ip();
+    assert(syn.flags == FP_SYN && syn.dport == tcp.target);
+    fp_segment peer = {.src = syn.dst, .dst = syn.src, .sport = syn.dport, .dport = syn.sport,
+                       .seq = 42, .ack = syn.seq + 1, .flags = FP_SYN|FP_ACK, .window = 4096};
+    assert(!inject(peer));
+    assert(read_ip().flags == FP_ACK);
+    fp_access_rule udp = tcp, changed = tcp;
+    udp.kind = FP_ACCESS_UDP;
+    ++changed.target;
+    assert(!fp_access_change_forward(access_port, NULL, &udp, NULL, NULL));
+    assert(!fp_access_change_forward(access_port, &tcp, &tcp, NULL, NULL));
+    assert(fp_access_change_forward(access_port, &tcp, &changed, reject_save, &saves) == -2);
+    assert(saves == 2 && fp_access_listening(access_port, &tcp));
+    int dg = local_socket(udp.port, 1);
+    assert(send(dg, "udp", 3, 0) == 3);
+    fp_segment msg = read_ip();
+    assert(msg.udp && msg.dport == udp.target);
+    assert(!fp_access_change_forward(access_port, &udp, NULL, NULL, NULL));
+    fp_segment reply = {.udp = true, .src = msg.dst, .dst = msg.src, .sport = msg.dport,
+                        .dport = msg.sport, .data = (const uint8_t *)"old", .length = 3};
+    assert(inject(reply));
+    close(dg);
+    assert(send(fd, "ok", 2, 0) == 2);
+    fp_segment data = read_ip();
+    assert(data.sport == syn.sport && data.seq == syn.seq + 1 && data.length == 2);
+    assert(!fp_access_change_forward(access_port, &tcp, &changed, NULL, NULL));
+    assert(recv(fd, packet, 1, 0) == 0);
+    close(fd);
+    fd = local_socket(tcp.port, 0);
+    assert(read_ip().dport == changed.target);
+    assert(!fp_access_change_forward(access_port, &changed, NULL, NULL, NULL));
+    assert(!fp_access_listening(access_port, &changed));
+    assert(recv(fd, packet, 1, 0) == 0);
+    close(fd);
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     fastp2p_config cfg = {.struct_size = sizeof(cfg), .abi_version = FASTP2P_ABI_VERSION,
@@ -533,6 +584,7 @@ int main(void) {
     assert(send(fd, unknown, sizeof(unknown), 0) == sizeof(unknown));
     take(fd, (uint8_t[]){5,0,5,2,0,1,0,0,0,0,0,0}, 12);
     close(fd);
+    managed_forwards();
     stream(true, false);
     stream(false, false);
     stream(false, true);

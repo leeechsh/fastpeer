@@ -447,6 +447,8 @@ static int client_main(int argc, char **argv) {
             rv = FASTP2P_EIO;
             goto done;
         }
+        if (managed_ui)
+            fp_ui_set_access(access);
         for (unsigned i = 0; i < access_config.inbound_count; ++i)
             fprintf(stderr, "no-TUN inbound %s %u allowed from mesh node %s\n",
                     access_config.inbound[i].udp ? "UDP" : "TCP",
@@ -510,6 +512,8 @@ done:
     if (rv && rv != FP_CONFIG_RELOAD)
         fprintf(stderr, "Client failed (%d): %s\n", rv, fastp2p_client_last_error(client));
     fastp2p_client_destroy(client);
+    if (managed_ui)
+        fp_ui_set_access(NULL);
     fp_access_close(access);
     fp_update_set_profile(NULL);
     if (rv == FP_CONFIG_RELOAD && fastp2p_runtime_stopping())

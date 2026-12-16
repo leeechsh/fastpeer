@@ -43,6 +43,7 @@ static void check_view(int fd, int viewer) {
     json_object *reply = receive_reply(fd), *s = get(reply, "status");
     assert(s && get(s, "state") && get(s, "peers"));
     assert(json_object_get_boolean(get(s, "readOnly")) == viewer);
+    assert(!!get(s, "meshForward") == !viewer);
     assert(!!get(s, "forwards") == !viewer && !!get(s, "forwardRevision") == !viewer);
     if (viewer)
         assert(!get(s, "host") && !get(s, "port") && !get(s, "configured") && !get(s, "socksPort"));

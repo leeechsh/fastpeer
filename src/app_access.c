@@ -26,7 +26,7 @@ enum phase { UNUSED, GREETING, OPENING, STREAM, DRAIN, ASSOC, DATAGRAM,
              SYN_RECEIVED, LOCAL_CONNECT, SEND_RESET, UDP_SERVICE };
 typedef struct {
     enum phase phase;
-    op_socket fd, udp_fd;
+    op_socket fd, udp_fd, forward_fd;
     op_addr origin;
     op_socks socks;
     fp_access_target target;
@@ -159,7 +159,7 @@ static flow *allocate_flow(fp_access *a, enum phase phase, op_socket fd, uint64_
         flow *f = &a->flows[i];
         if (f->phase)
             continue;
-        *f = (flow){.phase = phase, .fd = fd, .udp_fd = -1, .deadline = now + 15 * SECOND,
+        *f = (flow){.phase = phase, .fd = fd, .udp_fd = -1, .forward_fd = -1, .deadline = now + 15 * SECOND,
                     .rto = RETRY, .mss = FP_APP_MSS, .cwnd = 4 * FP_APP_MSS};
         if (phase == SYN_RECEIVED || phase == UDP_SERVICE)
             return f;
@@ -369,6 +369,75 @@ uint16_t fp_access_port(const fp_access *a, unsigned index) {
            op_addr_port(&addr) : 0;
 }
 
+static int forward_index(const fp_access *a, const fp_access_rule *rule) {
+    if (!a || !rule || rule->kind == FP_ACCESS_SOCKS)
+        return -1;
+    for (unsigned i = 0; i < a->config.count; ++i) {
+        const fp_access_rule *r = &a->config.rules[i];
+        if (r->kind == rule->kind && r->port == rule->port &&
+            r->target == rule->target && !strcmp(r->host, rule->host))
+            return (int)i;
+    }
+    return -1;
+}
+
+int fp_access_listening(const fp_access *a, const fp_access_rule *rule) {
+    return forward_index(a, rule) >= 0;
+}
+
+/* The control channel runs on the pump thread. An unavailable saved rule can
+ * be repaired or removed even if its listener could not open at startup. */
+int fp_access_change_forward(fp_access *a, const fp_access_rule *before, const fp_access_rule *after,
+                             int (*persist)(void *), void *context) {
+    int old = forward_index(a, before);
+    op_socket fd = -1;
+    bool reuse = false;
+    if (after) {
+        if (!a || (after->kind != FP_ACCESS_TCP && after->kind != FP_ACCESS_UDP) ||
+            !after->host[0] || !after->target || after->port < 1024 ||
+            (old < 0 && a->config.count >= FP_ACCESS_LISTENERS) ||
+            inbound_port(&a->config, after->kind == FP_ACCESS_UDP, after->port))
+            return -1;
+        for (unsigned i = 0; i < a->config.count; ++i) {
+            const fp_access_rule *r = &a->config.rules[i];
+            if (r->port == after->port && (r->kind == FP_ACCESS_UDP) == (after->kind == FP_ACCESS_UDP)) {
+                if ((int)i != old)
+                    return -1;
+                reuse = true;
+            }
+        }
+        fd = reuse ? a->sockets[old] : fp_access_listener(after->kind == FP_ACCESS_UDP, after->port);
+        if (fd < 0)
+            return -1;
+    }
+    if (persist && persist(context)) {
+        if (fd >= 0 && !reuse)
+            op_close(fd);
+        return -2;
+    }
+    if (old >= 0) {
+        if (reuse && forward_index(a, after) == old)
+            return 0;
+        for (unsigned i = 0; i < FP_ACCESS_FLOWS; ++i)
+            if (a->flows[i].phase && a->flows[i].forward_fd == a->sockets[old])
+                release(a, &a->flows[i]);
+        if (!reuse)
+            op_close(a->sockets[old]);
+        if (!after) {
+            unsigned last = --a->config.count;
+            a->config.rules[old] = a->config.rules[last];
+            a->sockets[old] = a->sockets[last];
+            a->cursor = 0; /* read_packet rotates over flows + current listeners. */
+        }
+    }
+    if (after) {
+        unsigned at = old < 0 ? a->config.count++ : (unsigned)old;
+        a->config.rules[at] = *after;
+        a->sockets[at] = fd;
+    }
+    return 0;
+}
+
 void fp_access_pump(fp_access *a) {
     if (!a)
         return;
@@ -388,8 +457,10 @@ void fp_access_pump(fp_access *a) {
             }
             if (r->kind == FP_ACCESS_SOCKS)
                 f->socks.state = SOCKS_GREETING;
-            else
+            else {
+                f->forward_fd = a->sockets[i];
                 connect_peer(a, f, r->host, r->target, now);
+            }
         }
     }
     for (unsigned i = 0; i < FP_ACCESS_FLOWS; ++i)
@@ -819,6 +890,8 @@ static int udp_out(fp_access *a, op_socket fd, const fp_access_rule *rule, flow 
         f->port = port;
         f->origin = addr;
         f->udp_fd = fd;
+        if (!parent)
+            f->forward_fd = fd;
         f->socks.command = parent ? 3 : 0;
     }
     f->deadline = now + 60 * SECOND;

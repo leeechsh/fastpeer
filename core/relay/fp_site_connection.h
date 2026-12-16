@@ -34,6 +34,8 @@ fp_site_connection *fp_site_create_auto(CURLM *multi, const fp_site_config *cfg,
                                         const uint8_t *ticket, size_t size);
 bool fp_site_renew(fp_site_connection *s, EVP_PKEY *key, const uint8_t *ticket, size_t size);
 fp_site_connection *fp_site_create(CURLM *multi, const fp_site_config *cfg);
+/* Only expose the authority, never the full URL or authentication data. */
+bool fp_site_authority(const fp_site_connection *site, char *out, size_t capacity);
 bool fp_site_matches_url(const fp_site_connection *site, const uint8_t *url, size_t len);
 bool fp_site_client_cert(const fp_site_connection *site, CURL *control);
 void fp_site_suspend(fp_site_connection *s);

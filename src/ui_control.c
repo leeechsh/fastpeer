@@ -108,13 +108,23 @@ static void metadata(json_object *root) {
     configured = host[0] && t && json_object_get_uint64(t) != 0;
 }
 /* Local preferences live beside connection intent, outside gateway sync. */
-static int save_intent(int enabled, int app, int proxy_port) {
+static json_object *mesh_apps;
+static fp_access *managed_access;
+
+static int write_intent(int enabled, int app, int proxy_port, json_object *rules) {
     json_object *o = json_object_new_object();
     json_object_object_add(o, "connect", json_object_new_boolean(enabled));
     json_object_object_add(o, "mode", json_object_new_string(app ? "no-tun" : "tun"));
     json_object_object_add(o, "socksPort", json_object_new_int(proxy_port));
+    if (rules && json_object_array_length(rules))
+        json_object_object_add(o, "meshForwards", json_object_get(rules));
     int rc = persist(intent_path, o);
     json_object_put(o);
+    return rc;
+}
+
+static int save_intent(int enabled, int app, int proxy_port) {
+    int rc = write_intent(enabled, app, proxy_port, mesh_apps);
     if (!rc) {
         no_tun = app;
         socks_port = proxy_port;
@@ -207,13 +217,17 @@ static int app_enabled(json_object *a) {
     return !get(a, "Enabled") || json_object_get_boolean(get(a, "Enabled"));
 }
 
-static int forward_uses_port(int local) {
-    for (size_t i = 0; i < app_count(saved_apps); ++i) {
-        json_object *a = json_object_array_get_idx(saved_apps, i);
+static int apps_use_port(json_object *apps, int local) {
+    for (size_t i = 0; i < app_count(apps); ++i) {
+        json_object *a = json_object_array_get_idx(apps, i);
         if (app_enabled(a) && json_object_get_int(get(a, "SrcPort")) == local)
             return 1;
     }
     return 0;
+}
+
+static int forward_uses_port(int local) {
+    return apps_use_port(saved_apps, local) || apps_use_port(mesh_apps, local);
 }
 
 static const char *app_bind(json_object *a) {
@@ -221,13 +235,77 @@ static const char *app_bind(json_object *a) {
     return *addr ? addr : "127.0.0.1";
 }
 
+/* Only local loopback -> mesh /32. Never pass these records to config_sync
+ * or create a legacy app tunnel. The IP adapter resolves peers on demand. */
+static int mesh_rule(json_object *a, fp_access_rule *rule) {
+    const char *peer = str(a, "PeerNode"), *proto = str(a, "Protocol");
+    json_object *dst = get(a, "DstPort");
+    if (!valid_port(get(a, "SrcPort")) || !json_object_is_type(dst, json_type_int) ||
+        json_object_get_int64(dst) < 1 || json_object_get_int64(dst) > 65535 ||
+        (strcmp(proto, "tcp") && strcmp(proto, "udp")) || strcmp(app_bind(a), "127.0.0.1") ||
+        strcmp(str(a, "UnderlayProtocol"), "mesh") || *str(a, "DstHost") ||
+        !*peer || strlen(peer) >= sizeof(rule->host) || strchr(peer, ':'))
+        return -1;
+    *rule = (fp_access_rule){.kind = !strcmp(proto, "udp") ? FP_ACCESS_UDP : FP_ACCESS_TCP,
+                             .port = (uint16_t)json_object_get_int(get(a, "SrcPort")),
+                             .target = (uint16_t)json_object_get_int(dst)};
+    strcpy(rule->host, peer);
+    return 0;
+}
+
+void fp_ui_set_access(fp_access *access) {
+    managed_access = access;
+    if (!access)
+        return;
+    for (size_t i = 0; i < app_count(mesh_apps); ++i) {
+        json_object *a = json_object_array_get_idx(mesh_apps, i);
+        fp_access_rule r;
+        /* Isolate a single occupied port. The snapshot reports it individually. */
+        if (app_enabled(a) && !mesh_rule(a, &r))
+            fp_access_change_forward(access, NULL, &r, NULL, NULL);
+    }
+}
+
+static int persist_mesh(void *rules) {
+    return write_intent(wanted, no_tun, socks_port, rules);
+}
+
+static const char *apply_mesh(json_object *apps, json_object *before, json_object *after) {
+    fp_access_rule from, to;
+    unsigned active = 0;
+    for (size_t i = 0; i < app_count(apps); ++i)
+        if (app_enabled(json_object_array_get_idx(apps, i)))
+            ++active;
+    if (active >= FP_ACCESS_LISTENERS)
+        return "Mesh 规则已达监听上限，请先停用其他规则";
+    if (after && mesh_rule(after, &to))
+        return "Mesh 规则无效，请检查节点名、组网 IPv4 和端口";
+    if (managed_access) {
+        int remove = before && app_enabled(before) && !mesh_rule(before, &from);
+        int rc = fp_access_change_forward(managed_access, remove ? &from : NULL,
+                                          after && app_enabled(after) ? &to : NULL, persist_mesh, apps);
+        if (rc)
+            return rc == -2 ? "无法保存 Mesh 规则" : "无法监听本机端口，请检查端口占用或权限";
+    } else if (persist_mesh(apps)) {
+        return "无法保存 Mesh 规则";
+    }
+    json_object_put(mesh_apps);
+    mesh_apps = json_object_get(apps);
+    return NULL;
+}
+
 /* Use a digest of the rules only. A topology refresh must not invalidate an
  * editor, but a concurrent delete must never retarget an array index. */
 static void apps_revision(json_object *apps, char out[65]) {
-    const char *text = apps ? json_object_to_json_string_ext(apps, JSON_C_TO_STRING_PLAIN) : "[]";
+    json_object *both = json_object_new_array();
+    json_object_array_add(both, apps ? json_object_get(apps) : json_object_new_array());
+    json_object_array_add(both, json_object_get(mesh_apps));
+    const char *text = json_object_to_json_string_ext(both, JSON_C_TO_STRING_PLAIN);
     unsigned char hash[32];
     out[0] = 0;
-    if (!text || !SHA256((const unsigned char *)text, strlen(text), hash))
+    int ok = text && SHA256((const unsigned char *)text, strlen(text), hash);
+    json_object_put(both);
+    if (!ok)
         return;
     for (int i = 0; i < 32; ++i)
         snprintf(out + 2 * i, 3, "%02x", hash[i]);
@@ -241,13 +319,24 @@ static void forward_status(fastp2p_client *c, json_object *status) {
     json_object_object_add(status, "forwardRevision", json_object_new_string(revision));
     json_object *list = json_object_new_array();
     json_object_object_add(status, "forwards", list);
-    for (size_t i = 0; i < app_count(saved_apps); ++i) {
-        json_object *a = json_object_array_get_idx(saved_apps, i), *v = json_object_new_object();
+    json_object_object_add(status, "meshForward", json_object_new_boolean(1));
+    size_t legacy = app_count(saved_apps);
+    for (size_t i = 0; i < legacy + app_count(mesh_apps); ++i) {
+        json_object *a = i < legacy ? json_object_array_get_idx(saved_apps, i)
+                                   : json_object_array_get_idx(mesh_apps, i - legacy);
+        json_object *v = json_object_new_object();
         int local = json_object_get_int(get(a, "SrcPort")), enabled = app_enabled(a);
         const char *proto = str(a, "Protocol"), *via = str(a, "UnderlayProtocol");
         if (!*via)
             via = (json_object_get_int(get(a, "PunchPriority")) & 2) ? "tcp" : "quic";
-        const char *state = enabled ? fp_ui_forward_state(c, !strcmp(proto, "udp"), local) : "disabled";
+        const char *state = "disabled";
+        if (enabled && i >= legacy) {
+            fp_access_rule r;
+            state = !no_tun ? "paused" : !c ? "stopped" :
+                    !mesh_rule(a, &r) && fp_access_listening(managed_access, &r) ? "listening" : "unavailable";
+        } else if (enabled) {
+            state = fp_ui_forward_state(c, !strcmp(proto, "udp"), local);
+        }
         json_object_object_add(v, "name", json_object_new_string(str(a, "AppName")));
         json_object_object_add(v, "bind", json_object_new_string(app_bind(a)));
         json_object_object_add(v, "listen", json_object_new_int(local));
@@ -261,17 +350,13 @@ static void forward_status(fastp2p_client *c, json_object *status) {
     }
 }
 
-static const char *edit_forward(json_object *apps, json_object *q, fastp2p_client *c) {
+static const char *edit_forward(json_object *apps, json_object *q, fastp2p_client *c,
+                                size_t at, int mesh, json_object *others) {
     const char *action = str(q, "action");
     int add = !strcmp(action, "add"), edit = !strcmp(action, "edit");
     size_t count = app_count(apps);
-    json_object *index = get(q, "index");
-    int id = json_object_get_int(index);
-    if (add && count >= 64)
+    if (add && count + app_count(others) >= 64)
         return "最多保存 64 条端口转发规则";
-    if (!add && (!json_object_is_type(index, json_type_int) || id <= 0 || (size_t)id > count))
-        return "找不到这条转发规则";
-    size_t at = add ? count : (size_t)(id - 1);
     if (!strcmp(action, "delete"))
         return json_object_array_del_idx(apps, at, 1) ? "删除规则失败" : NULL;
     if (!add && !edit && strcmp(action, "enable") && strcmp(action, "disable"))
@@ -298,15 +383,24 @@ static const char *edit_forward(json_object *apps, json_object *q, fastp2p_clien
         if (!valid_port(local) || !json_object_is_type(remote, json_type_int) ||
             json_object_get_int64(remote) < 1 || json_object_get_int64(remote) > 65535)
             return "本机端口应为 1024–65535，目标端口应为 1–65535";
-        if (strlen(peer) < 8 || strlen(peer) > 31 ||
-            strspn(peer, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-") != strlen(peer) ||
+        if ((strcmp(via, "mesh") == 0) != mesh)
+            return "请新建规则以变更 Mesh 或传统转发类型";
+        struct in_addr literal;
+        int numeric = mesh && inet_pton(AF_INET, peer, &literal) == 1;
+        if ((!numeric && (strlen(peer) < (mesh ? 1u : 8u) || strlen(peer) > 31 ||
+             strspn(peer, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-") != strlen(peer))) ||
             (c && !strcmp(peer, fastp2p_client_node(c))))
-            return "请填写其他设备的节点名（8–31 位字母、数字、横线或下划线）";
-        if (!valid_host(dst))
+            return mesh ? "请填写其他设备的节点名或组网 IPv4" : "请填写其他设备的节点名（8–31 位字母、数字、横线或下划线）";
+        if (mesh && (*dst || (*bind && strcmp(bind, "127.0.0.1"))))
+            return "Mesh 仅监听 127.0.0.1，目标为组网节点，无需指定目标主机";
+        if (!mesh && !valid_host(dst))
             return "目标主机地址无效";
         if ((strcmp(proto, "tcp") && strcmp(proto, "udp")) ||
-            (strcmp(via, "tcp") && strcmp(via, "quic") && (add || strcmp(via, str(a, "UnderlayProtocol")))))
-            return "业务协议应为 TCP 或 UDP，隧道协议应为 TCP 或 QUIC";
+            (!mesh && strcmp(via, "tcp") && strcmp(via, "quic") && (add || strcmp(via, str(a, "UnderlayProtocol")))))
+            return "业务协议应为 TCP 或 UDP，传统隧道协议应为 TCP 或 QUIC";
+        for (size_t i = 0; i < app_count(others); ++i)
+            if (!strcmp(name, str(json_object_array_get_idx(others, i), "AppName")))
+                return "规则名已存在";
         for (size_t i = 0; i < count; ++i)
             if (i != at && !strcmp(name, str(json_object_array_get_idx(apps, i), "AppName")))
                 return "规则名已存在";
@@ -327,11 +421,12 @@ static const char *edit_forward(json_object *apps, json_object *q, fastp2p_clien
     if (local < 1024 || local > 65535)
         return "本机端口应为 1024–65535";
     if (app_enabled(a)) {
-        if (no_tun && local == socks_port)
+        if ((no_tun || mesh) && local == socks_port)
             return "本机端口已用于无 TUN 模式的 SOCKS5";
-        for (size_t i = 0; i < count; ++i) {
-            json_object *other = json_object_array_get_idx(apps, i);
-            if (i != at && app_enabled(other) && local == json_object_get_int(get(other, "SrcPort")) &&
+        for (size_t i = 0; i < count + app_count(others); ++i) {
+            json_object *other = i < count ? json_object_array_get_idx(apps, i)
+                                           : json_object_array_get_idx(others, i - count);
+            if ((add || i != at) && app_enabled(other) && local == json_object_get_int(get(other, "SrcPort")) &&
                 !strcmp(str(a, "Protocol"), str(other, "Protocol")))
                 return "相同协议的本机端口已被其他转发规则使用";
         }
@@ -361,13 +456,32 @@ static const char *change_forward(fastp2p_client *c, json_object *q) {
         err = "转发规则已变化，请刷新后重试";
     } else if (json_object_get_boolean(get(get(root, "_fastp2pManaged"), "pending"))) {
         err = "正在应用网关配置，请稍后重试";
-    } else if (old && json_object_deep_copy(old, &apps, NULL)) {
-        err = "无法复制转发规则";
     } else {
-        if (!old)
+        const char *action = str(q, "action");
+        int add = !strcmp(action, "add");
+        json_object *index = get(q, "index");
+        int64_t id = json_object_get_int64(index);
+        size_t legacy = app_count(old);
+        if (!add && (!json_object_is_type(index, json_type_int) || id < 1 ||
+                     (uint64_t)id > legacy + app_count(mesh_apps))) {
+            err = "找不到这条转发规则";
+            goto done;
+        }
+        int mesh = add ? !strcmp(str(get(q, "rule"), "via"), "mesh") : (size_t)id > legacy;
+        json_object *source = mesh ? mesh_apps : old;
+        size_t at = add ? app_count(source) : (size_t)id - 1 - (mesh ? legacy : 0);
+        if (source && json_object_deep_copy(source, &apps, NULL)) {
+            err = "无法复制转发规则";
+            goto done;
+        }
+        if (!source)
             apps = json_object_new_array();
-        err = apps ? edit_forward(apps, q, c) : "无法创建规则";
-        if (!err && c) {
+        err = apps ? edit_forward(apps, q, c, at, mesh, mesh ? old : mesh_apps) : "无法创建规则";
+        if (!err && mesh) {
+            json_object *before = add ? NULL : json_object_array_get_idx(source, at);
+            json_object *after = !strcmp(action, "delete") ? NULL : json_object_array_get_idx(apps, at);
+            err = apply_mesh(apps, before, after);
+        } else if (!err && c) {
             err = fp_config_sync_apply_apps(c, root, apps);
         } else if (!err) {
             json_object_object_add(root, "apps", json_object_get(apps));
@@ -376,9 +490,10 @@ static const char *change_forward(fastp2p_client *c, json_object *q) {
             else if (persist(profile_path, root))
                 err = "无法保存配置";
         }
-        if (!err)
+        if (!err && !mesh)
             remember_apps(apps);
     }
+done:
     json_object_put(apps);
     json_object_put(root);
     next_sample = 0;
@@ -487,6 +602,7 @@ static void sample(fastp2p_client *c) {
             rejected ? "网关拒绝登录，请联系管理员" : "客户端无法启动，请联系管理员"));
     char *view = strdup(json_object_to_json_string_ext(o, JSON_C_TO_STRING_PLAIN));
     json_object_object_add(v, "readOnly", json_object_new_boolean(0));
+    fp_ui_add_site_details(c, v);
     json_object_object_add(v, "socksPort", json_object_new_int(socks_port));
     json_object_object_add(v, "host", json_object_new_string(host));
     json_object_object_add(v, "port", json_object_new_int(port));
@@ -928,6 +1044,9 @@ int fp_ui_begin(const char *profile, const char *path, int system) {
     wanted = configured && (r ? json_object_get_boolean(get(r, "connect")) : !exists(intent_path));
     /* Older state only contained "connect". Never silently open a proxy. */
     no_tun = !strcmp(str(r, "mode"), "no-tun");
+    json_object *rules = get(r, "meshForwards");
+    mesh_apps = json_object_is_type(rules, json_type_array) && app_count(rules) <= 64
+                ? json_object_get(rules) : json_object_new_array();
     json_object *saved = get(r, "socksPort");
     socks_port = valid_port(saved) ? json_object_get_int(saved) : 1080;
     switching = access_failed = failed = 0;
@@ -1139,4 +1258,7 @@ void fp_ui_close(void) {
     free(snapshot[1]);
     snapshot[0] = snapshot[1] = NULL;
     remember_apps(NULL);
+    json_object_put(mesh_apps);
+    mesh_apps = NULL;
+    managed_access = NULL;
 }

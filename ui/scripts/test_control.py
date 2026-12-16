@@ -144,6 +144,68 @@ def main():
             forward('delete',2)
             forward('delete',1)
             assert closed(live['listen']) and greeting(proxy) and service.poll() is None
+            # Mesh listeners share the original IP adapter. No legacy profile
+            # mutation, restart or SOCKS5 disruption on edits or failed binds.
+            assert status()['meshForward']
+            initial=profile.read_bytes()
+            mesh=dict(sample,name='mesh',via='mesh',peer='10.0.0.2',host='',listen=free_port())
+            mp=mesh['listen']
+            for invalid in [dict(host='127.0.0.1'),dict(bind='::1'),dict(peer='bad:22'),dict(listen=proxy)]:
+                forward('add',rule=dict(mesh,**invalid),ok=False)
+            forward('add',rule=mesh)
+            assert status()['forwards']==[dict(mesh,state='listening')] and not closed(mp)
+            assert not req('setMode',mode='no-tun',socksPort=mp,reconnect=True)['ok']
+            revision=status()['forwardRevision']
+            forward('edit',1,dict(mesh,listen=busy),ok=False)
+            forward('edit',1,sample,ok=False)
+            forward('add',rule=dict(sample,listen=mp),ok=False)
+            forward('add',rule=dict(sample,name='mesh'),ok=False)
+            assert revision==status()['forwardRevision'] and not closed(mp) and greeting(proxy)
+            udp=dict(mesh,name='udp-mesh',protocol='udp',port=53,peer='uiTestBravo')
+            forward('add',rule=udp)
+            assert status()['forwards'][1]==dict(udp,state='listening')
+            forward('delete',1,revision=revision,ok=False)
+            assert profile.read_bytes()==initial
+            forward('add',rule=live)
+            assert status()['forwards'][1]['name']=='mesh'
+            forward('disable',2)
+            assert closed(mp) and not closed(live['listen']) and greeting(proxy)
+            forward('enable',2)
+            assert not closed(mp)
+            forward('delete',1)
+            forward('delete',2)
+            assert not closed(mp)
+            assert req('disconnect')['ok']
+            wait(lambda:closed(mp) and status()['forwards'][0]['state']=='stopped','mesh disconnect')
+            stop(service);service=start(args)
+            wait(lambda:status()['forwards']==[dict(mesh,state='stopped')],'mesh persistence')
+            assert req('setMode',mode='tun')['ok']
+            assert status()['forwards'][0]['state']=='paused' and closed(mp)
+            assert req('setMode',mode='no-tun')['ok']
+            with socket.create_server(('127.0.0.1',mp)):
+                assert req('connect')['ok']
+                wait(lambda:greeting(proxy) and status()['forwards'][0]['state']=='unavailable','isolated bind failure')
+            forward('enable',1)
+            assert not closed(mp)
+            stop(service);service=start(args)
+            wait(lambda:greeting(proxy) and not closed(mp) and status()['forwards']==[dict(mesh,state='listening')],'restored mesh')
+            forward('delete',1)
+            assert closed(mp) and greeting(proxy)
+            # One of 16 listener slots is reserved for SOCKS. Releasing one
+            # slot must not require a reconnect or a change to legacy apps.
+            for i in range(15):
+                forward('add',rule=dict(mesh,name='managed-'+str(i),listen=free_port()))
+            extra=dict(mesh,name='extra',listen=free_port())
+            forward('add',rule=extra,ok=False)
+            assert closed(extra['listen']) and greeting(proxy)
+            forward('disable',1)
+            forward('add',rule=extra)
+            forward('enable',1,ok=False)
+            assert not closed(extra['listen']) and greeting(proxy)
+            for i in range(16,0,-1):
+                forward('delete',i)
+            assert not status()['forwards'] and greeting(proxy)
+            print('PASS mesh control, live TCP/UDP, conflicts, stale edits, isolation, restart and pause',flush=True)
             if a.cli:
                 p=free_port()
                 cli('add','shell','--peer','uiTestBravo','--listen',str(p),'--port','22')
@@ -156,6 +218,12 @@ def main():
                 assert not closed(p)
                 cli('delete','renamed')
                 assert closed(p) and not status()['forwards']
+                cli('add','mesh-cli','--via','mesh','--peer','uiTestBravo','--listen',str(p),'--port','22')
+                assert 'Mesh 自动选路' in cli('list') and not closed(p)
+                cli('edit','mesh-cli','--port','2222')
+                assert 'uiTestBravo:2222' in cli('list')
+                cli('delete','mesh-cli')
+                assert closed(p)
             print('PASS live forwards, conflicts, revision, saved rules and no-TUN proxy',flush=True)
             assert not req('setMode',mode='tun')['ok']
             assert not req('setMode',mode='tun',reconnect='true')['ok']
