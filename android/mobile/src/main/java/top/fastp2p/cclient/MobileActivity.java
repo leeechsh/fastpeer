@@ -9,50 +9,55 @@ import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
 import android.view.WindowManager;
-import android.widget.Button;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.widget.FrameLayout;
 import android.widget.EditText;
-import android.widget.LinearLayout;
-import android.widget.TextView;
+import java.util.Map;
+import dev.oneo.nsgo.NsgoView;
 import android.widget.Toast;
-import org.json.JSONObject;
+
 
 public final class MobileActivity extends Activity {
     private final Handler main = new Handler(Looper.getMainLooper());
     private String pending;
     private boolean authorizing;
-    private TextView state;
+    private NsgoView screen;
     private static final int VPN = 2048;
     private final Runnable tick = new Runnable() {
         public void run() {
-            try { render(new JSONObject(MobileService.snapshot())); }
-            catch (Exception ignored) { toast("读取连接状态失败"); }
+            screen.send("status", MobileService.snapshot());
             main.postDelayed(this, 2000);
         }
     };
 
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved);
-        LinearLayout layout = new LinearLayout(this);
-        layout.setOrientation(LinearLayout.VERTICAL);
-        state = new TextView(this);
-        layout.addView(state);
-        String[] names = {"连接", "输入接入码", "断开"};
-        for (int i = 0; i < names.length; i++) {
-            Button b = new Button(this);
-            b.setText(names[i]);
-            final int action = i;
-            b.setOnClickListener(v -> {
-                if (action == 2) MobileService.disconnect();
-                else if (action == 1) askCode();
-                else connect();
-            });
-            layout.addView(b);
-        }
-        setContentView(layout);
-    }
-
-    private void render(JSONObject value) {
-        state.setText(value.optString("message", "未连接") + " " + value.optString("localIP", ""));
+        FrameLayout root = new FrameLayout(this);
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            v.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
+                    insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
+            return insets;
+        });
+        screen = new NsgoView(this);
+        screen.handle("status", (value, reply) -> reply.resolve(MobileService.snapshot()));
+        screen.handle("connect", (value, reply) -> connect());
+        screen.handle("enroll", (value, reply) -> askCode());
+        screen.handle("disconnect", (value, reply) -> MobileService.disconnect());
+        screen.handle("copy", (value, reply) -> {
+            if (!(value instanceof String) || !android.util.Patterns.IP_ADDRESS.matcher((String)value).matches()) return;
+            getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("FastPeer", (String)value));
+            if (android.os.Build.VERSION.SDK_INT < 33) toast("已复制地址");
+        });
+        screen.handle("probe", (value, reply) -> {
+            if (!(value instanceof Map)) return;
+            Map<?, ?> request = (Map<?, ?>)value;
+            Object name = request.get("peer"), epoch = request.get("session");
+            if (name instanceof String && epoch instanceof Number)
+                MobileService.probe(((Number)epoch).longValue(), (String)name);
+        });
+        root.addView(screen);
+        setContentView(root);
     }
 
     private void connect() {
@@ -99,10 +104,12 @@ public final class MobileActivity extends Activity {
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
-        if (request != VPN || !authorizing) return;
+        if (request != VPN) { screen.activityResult(request, result, data); return; }
+        if (!authorizing) return;
         if (result == RESULT_OK) startVpn();
         else { pending = null; authorizing = false; toast("未授权 VPN"); }
     }
+    @Override protected void onDestroy() { screen.stop(); super.onDestroy(); }
     @Override protected void onResume() { super.onResume(); main.post(tick); }
     @Override protected void onPause() { main.removeCallbacks(tick); super.onPause(); }
 }

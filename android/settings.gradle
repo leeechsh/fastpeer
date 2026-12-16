@@ -3,7 +3,7 @@ pluginManagement {
 }
 dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
-    repositories { google(); mavenCentral() }
+    repositories { google(); mavenCentral(); flatDir { dirs '../build/mobile-ui' } }
 }
 rootProject.name = 'FastP2P-C'
 include ':app'
