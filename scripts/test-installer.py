@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
 """Run the released installers with stand-in programs: no network, root or real service."""
+import errno
 import hashlib
 import io
 import os
 from pathlib import Path
+import pty
 import secrets
+import select
 import subprocess
 import sys
 import tarfile
 import tempfile
+import termios
+import time
 import unittest
 import zipfile
 
@@ -144,15 +149,61 @@ class Installer(unittest.TestCase):
         path.write_text('#!/bin/sh\nset -eu\n' + body + '\n')
         path.chmod(0o755)
 
-    def run_script(self, *args, **env):
+    def environment(self, **env):
         e = dict(os.environ, HOME=str(self.dir), FIXTURE=str(self.dir), FASTP2P_TEST_ROOT=str(self.root),
                  PATH=f'{self.bin}{os.pathsep}{os.environ["PATH"]}', **env)
         e.pop('FASTP2P_UI_SOCKET', None)
+        return e
+
+    def run_script(self, *args, **env):
+        e = self.environment(**env)
         # start_new_session: no controlling terminal, as under curl | bash in CI.
         p = subprocess.run(['/bin/bash', '-s', '--', *args], input=self.script, env=e, text=True,
                            capture_output=True, timeout=60, start_new_session=True)
         self.assertNotIn(self.token, p.stdout + p.stderr)
         return p
+
+    def interactive(self, replies, *args, **env):
+        # As in curl | bash, stdin carries the installer while /dev/tty carries replies.
+        script = self.dir / 'install.sh'
+        script.write_text(self.script)
+        e = self.environment(**env)
+        pid, terminal = pty.fork()
+        if not pid:
+            try:
+                os.execve('/bin/bash', ['bash', '-c', 'cat "$FIXTURE/install.sh" | /bin/bash -s -- "$@"',
+                                        'installer', *args], e)
+            finally:
+                os._exit(127)
+        output = bytearray()
+        prompt = '接入码（Token）> '.encode()
+        deadline = time.monotonic() + 20
+        answered = 0
+        try:
+            while time.monotonic() < deadline:
+                if select.select([terminal], [], [], 0.1)[0]:
+                    try:
+                        data = os.read(terminal, 4096)
+                    except OSError as exc:
+                        if exc.errno != errno.EIO:
+                            raise
+                        data = b''
+                    if not data:
+                        break
+                    output.extend(data)
+                if output.count(prompt) > answered and not termios.tcgetattr(terminal)[3] & termios.ECHO:
+                    self.assertLess(answered, len(replies))
+                    os.write(terminal, (replies[answered] + '\n').encode())
+                    answered += 1
+            else:
+                self.fail('interactive installer timed out')
+        finally:
+            os.close(terminal)
+            _, status = os.waitpid(pid, 0)
+        self.assertEqual(status, 0, output.decode(errors='replace').replace(self.token, '<hidden>'))
+        self.assertEqual(answered, len(replies))
+        self.assertFalse(self.token.encode() in output)
+        return output.decode()
 
     def read(self, name):
         path = self.dir / name
@@ -177,6 +228,45 @@ class Installer(unittest.TestCase):
             if corrupt:
                 self.assertEqual(urls[1], urls[0].replace('gh.cslee.cc','github.com'))
             (self.dir/'downloads').unlink()
+
+    def test_container_prompt(self):
+        out = self.interactive(['example.invalid', '123', '0' * 16, ' ' + self.token + ' '],
+                               '--user', '--no-tun')
+        for label in ('fastpeer.cslee.cc:27183', '不显示字符', '只能输入数字', '已输入 3 位',
+                      '首位不能为 0', 'fastpeer status', 'fastpeer logs -f'):
+            self.assertIn(label, out)
+        self.assertNotIn('管理服务器 [', out)
+        self.assertNotIn('configure --server', out)
+        self.assertIn('ui configure --server fastpeer.cslee.cc:27183 --token-stdin', self.read('log'))
+        self.assertNotIn(self.token, self.read('log'))
+
+    def test_container_skip_and_custom_gateway(self):
+        out = self.interactive([''], '--user', '--no-tun', '--server', 'other.example.test', '--no-connect')
+        self.assertNotIn('ui configure', self.read('log'))
+        self.assertNotIn('ui start', self.read('log'))
+        self.assertLess(out.index('fastpeer start'), out.index('fastpeer configure --server other.example.test'))
+        self.assertLess(out.index('fastpeer configure'), out.index('fastpeer connect'))
+
+    def test_macos_prompt(self):
+        out = self.interactive([self.token], '--server', 'vpn.example.test', OS='Darwin', CPU='arm64')
+        self.assertIn('vpn.example.test', out)
+        self.assertIn('ui configure --server vpn.example.test --token-stdin', self.read('log'))
+
+    def test_blank_prompt_preserves_user_profile(self):
+        self.interactive([self.token], '--user', '--no-tun', '--server', 'vpn.example.test')
+        config = self.dir / '.local/share/fastpeer/standalone/user.json'
+        config.write_text('preserve me')
+        (self.dir / 'log').write_text('')
+        out = self.interactive([''], '--user', '--no-tun')
+        self.assertEqual(config.read_text(), 'preserve me')
+        self.assertNotIn('ui configure', self.read('log'))
+        self.assertNotIn('尚未配置接入码', out)
+
+    def test_reject_token_as_server(self):
+        p = self.run_script('--server', self.token)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn('--server 只接受网关地址', p.stderr)
+        self.assertFalse(self.read('log'))
 
     def test_linux_install_with_token(self):
         p = self.run_script('--token', self.token)
