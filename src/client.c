@@ -682,6 +682,12 @@ typedef struct {
     char lan_local_ip[OP_ADDR_TEXT];
     fp_crypto crypto;
     uint64_t site_test_next, site_verified_until, site_last_proof, site_active_until;
+    /* Outbound preference only. Never use this to authorize a path or a relay. */
+    struct direct_health {
+        uint64_t since, last_expiry, rtt, variation;
+        unsigned sequence, consecutive, penalty;
+        bool recovering;
+    } direct;
     unsigned site_quick, site_low;
     /* A node candidate owns its own QUIC socket and sequence space. */
     uint64_t node_grant, node_until, node_pair;
@@ -690,6 +696,7 @@ typedef struct {
     uint8_t node_ticket[16], node_retries;
     struct {
         uint64_t sent;
+        unsigned sequence;
         uint8_t nonce[32];
     } site_checks[10];
     unsigned site_cursor;
@@ -17670,9 +17677,15 @@ static fp_node_dial *node_dial(fastp2p_client *c, uint64_t grant) {
     return NULL;
 }
 
+/* A probationary direct path may still rescue a failed relay. Only delay
+ * preference over a usable alternative, never basic tunnel readiness. */
+static bool preferred_proof(const tunnel *t, uint64_t now) {
+    return t->site_verified_until > now && !t->direct.recovering;
+}
+
 static int node_selected(const fastp2p_client *c, int owner, const tunnel *direct, uint64_t now) {
     if (!c->node_use || !relay_control_live(c, now) ||
-        (direct && !direct->relay_wait && tunnel_ready(direct) && direct->site_verified_until > now))
+        (direct && !direct->relay_wait && tunnel_ready(direct) && preferred_proof(direct, now)))
         return -1;
     uint64_t grant = fp_site_mesh_grant(c->site_mesh, c->sdwan, owner, now);
     int i = grant ? node_index(c, grant) : -1;
@@ -18139,7 +18152,7 @@ static bool node_alternative(const fastp2p_client *c, unsigned i, uint64_t now) 
         int ti = c->apps[ai].tunnel_index;
         if (ti >= 0 && ti < NT) {
             const tunnel *t = &c->tunnels[ti];
-            if (!t->relay_wait && tunnel_ready(t) && t->site_verified_until > now)
+            if (!t->relay_wait && tunnel_ready(t) && preferred_proof(t, now))
                 return true;
         }
     }
@@ -18270,7 +18283,7 @@ static void node_tick(fastp2p_client *c, uint64_t now) {
 }
 
 static int site_preferred(const fastp2p_client *c, int owner, const tunnel *t, uint64_t now) {
-    return c->site_mesh && (!t || !tunnel_ready(t) || t->site_verified_until <= now) &&
+    return c->site_mesh && (!t || !tunnel_ready(t) || !preferred_proof(t, now)) &&
            fp_site_mesh_ready(c->site_mesh, c->sdwan, owner, now);
 }
 
@@ -20035,6 +20048,53 @@ static void native_traffic(tunnel *t, uint64_t now) {
     native_accelerate(t, now);
 }
 
+/* Called only for authenticated, in-order direct proofs. Count consecutive
+ * transmissions, not arrivals: a burst of delayed replies cannot buy time.
+ * No clock tick, status request or inbound data can promote a path. */
+static uint64_t direct_lease(tunnel *t, unsigned sequence, uint64_t sent,
+                             uint64_t now, uint64_t base) {
+    struct direct_health *d = &t->direct;
+    uint64_t sample = now - sent;
+    if (t->site_verified_until <= now) {
+        uint64_t expired = t->site_verified_until;
+        if (expired && sent - expired < 30 * NS) {
+            if (!d->last_expiry || expired - d->last_expiry >= 30 * NS)
+                d->penalty = 0;
+            else if (d->penalty < 2)
+                ++d->penalty;
+            d->last_expiry = expired;
+        } else {
+            d->last_expiry = d->penalty = 0;
+        }
+        d->recovering = true;
+        d->consecutive = 0;
+        d->rtt = sample;
+        d->variation = 0;
+    } else {
+        uint64_t delta = sample > d->rtt ? sample - d->rtt : d->rtt - sample;
+        d->variation = (3 * d->variation + delta) / 4;
+        d->rtt = (7 * d->rtt + sample) / 8;
+    }
+    if (d->recovering) {
+        if (!d->consecutive || sequence != d->sequence + 1u) {
+            d->since = sent;
+            d->consecutive = 0;
+        }
+        d->sequence = sequence;
+        ++d->consecutive;
+        uint64_t hold = d->penalty == 2 ? 2 * NS : d->penalty ? NS : 400 * MS;
+        if (d->consecutive >= 3 && sent - d->since >= hold)
+            d->recovering = false;
+    }
+    /* Budget three active probe intervals plus measured delay and jitter.
+     * Keep the existing minimums and the idle upper bound. Expiry and hard
+     * failures bypass recovery immediately, even during repeated flaps. */
+    uint64_t budget = 3 * SITE_BUSY_PROBE + d->rtt + 4 * d->variation;
+    if (budget > SITE_NATIVE_LEASE)
+        budget = SITE_NATIVE_LEASE;
+    return budget > base ? budget : base;
+}
+
 /* Allow more than one probe in flight. Only a fresh reply on the expected
  * transport counts. Anchor the lease to transmission, not to delayed receipt. */
 static void native_proof(fastp2p_client *c, int ti, const uint8_t *nonce, uint64_t now,
@@ -20054,6 +20114,7 @@ static void native_proof(fastp2p_client *c, int ti, const uint8_t *nonce, uint64
             /* Both sides support compact probes. First prove DATAGRAM itself. */
             memset(t->site_checks, 0, sizeof(t->site_checks));
             t->site_datagram = true;
+            t->direct = (struct direct_health){0};
             t->site_last_proof = 0;
             t->site_quick = t->site_low = 0;
             t->site_test_next = t->site_verified_until = 0;
@@ -20094,6 +20155,8 @@ static void native_proof(fastp2p_client *c, int ti, const uint8_t *nonce, uint64
         uint64_t lease = SITE_NATIVE_LEASE;
         if (t->site_active_until > now && t->site_quick >= 4)
             lease = t->site_low >= 4 ? SITE_BUSY_LEASE : SITE_WAN_LEASE;
+        if (!t->relay_wait && !t->node_grant)
+            lease = direct_lease(t, t->site_checks[k].sequence, sent, now, lease);
         t->site_verified_until = sent + lease;
         native_accelerate(t, now);
         return;
@@ -20156,6 +20219,7 @@ static void check_native_paths(fastp2p_client *c, uint64_t now) {
                 continue;
         }
         unsigned k = t->site_cursor++ % (sizeof(t->site_checks) / sizeof(t->site_checks[0]));
+        t->site_checks[k].sequence = t->site_cursor;
         uint8_t *nonce = t->site_checks[k].nonce;
         fp_random(nonce, 32);
         t->site_test_next = now + (native_busy(t, now) ? SITE_BUSY_PROBE : SITE_NATIVE_PROBE);
@@ -20195,7 +20259,7 @@ static mesh_choice mesh_choose(const fastp2p_client *c, int owner, const app *a,
     const tunnel *t = a->synced && a->tunnel_index >= 0 ? &c->tunnels[a->tunnel_index] : NULL;
     bool ready = t && tunnel_ready(t);
     fp_route_kind native = ready && mesh_native_allowed(c, t) ? native_kind(t) : FP_ROUTE_NONE;
-    bool direct = ready && !t->relay_wait && t->site_verified_until > now;
+    bool direct = ready && !t->relay_wait && preferred_proof(t, now);
     /* Keep grant and site lookups off the verified direct fast path. */
     int node = c->site_mesh && !direct ? node_selected(c, owner, NULL, now) : -1;
     bool site = c->site_mesh && !direct && node < 0 && site_preferred(c, owner, t, now);
