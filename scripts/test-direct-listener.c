@@ -387,6 +387,17 @@ static void test_mixed_tcp_connect(void) {
         from.len = sizeof(from.u.storage);
         op_socket accepted = op_accept(listeners[i], &from.u.sa, &from.len);
         assert(accepted >= 0 && op_addr_port(&from) == t->local_port);
+        tunnel connected = {.fd = accepted, .transport = FASTP2P_TRANSPORT_TCP};
+        connected.peer_addr = endpoint("192.0.2.9", 9); /* must ignore the signalled candidate */
+        json_object *o = json_object_new_object();
+        report_direct(&connected, mono(), o);
+        char expected[48];
+        snprintf(expected, sizeof(expected), "127.0.0.1:%u", (unsigned)t->local_port);
+        assert(!strcmp(op_string(o, "remote"), expected));
+        assert(!strcmp(op_string(o, "protocol"), "tcp"));
+        assert(!strcmp(op_string(o, "interfaceSource"), "source"));
+        assert(op_string(o, "interface")[0]);
+        json_object_put(o);
         op_close(accepted);
         op_close(listeners[i]);
     }
@@ -959,6 +970,85 @@ static void test_direct_recovery(void) {
     free(c);
 }
 
+static int diagnostic_input(void *arg, uint8_t *packet, size_t cap) {
+    (void)arg; (void)packet; (void)cap;
+    return 0;
+}
+
+/* Use an actual shared QUIC socket, a synthetic proof clock and the normal
+ * overlay frame encoder. No gateway, login credentials or public traffic. */
+static void test_diagnostic_frame(opq *dial, uint16_t remote) {
+    fastp2p_client *c = calloc(1, sizeof(*c));
+    fp_sdwan state = {.address = 1, .peer_count = 1};
+    assert(c);
+    c->running = 1;
+    c->state = FASTP2P_ONLINE;
+    c->sdwan = &state;
+    c->ip_port.read = diagnostic_input;
+    c->ws = (CURL *)c; /* ws_frame only checks for non-NULL */
+    app *a = &c->apps[0];
+    a->used = a->synced = a->sdwan = 1;
+    strcpy(a->peer, "test-peer");
+    strcpy(state.peers[0].node, a->peer);
+    tunnel *t = &c->tunnels[0];
+    strcpy(t->peer, a->peer);
+    t->relay_link = t->fd = -1;
+    t->keyed = t->key_acked = t->cert_checked = 1;
+    t->transport = FASTP2P_TRANSPORT_QUIC;
+    t->state = T_ACTIVE;
+    t->quic = dial;
+    t->peer_addr = endpoint("192.0.2.9", 9);
+    t->created_at = NS;
+    t->active_since = NS + 147 * MS;
+    for (unsigned i = 1; i <= 3; ++i) {
+        t->site_cursor = i;
+        t->probe_sent = 2*NS + i*SITE_NATIVE_PROBE;
+        direct_reply(c, 0, i, t->probe_sent, 25);
+    }
+    uint64_t expiry = t->site_verified_until;
+    t->site_cursor += 2;
+    t->site_checks[1].sent = expiry - 600 * MS;
+    t->site_checks[2].sent = t->probe_sent = expiry - 80 * MS;
+    sdwan_queued(&state, 0, t, FP_ROUTE_DIRECT, 88, expiry - MS);
+    sdwan_queued(&state, 0, t, FP_ROUTE_SITE, 88, expiry + MS);
+    sdwan_queued(&state, 0, t, FP_ROUTE_SITE, 88, expiry + 2*MS);
+    report_sdwan(c, expiry + 3*MS);
+    uint16_t main, sub;
+    uint8_t *body;
+    size_t len;
+    assert(op_frame_take(&c->ws_tx, &main, &sub, &body, &len) == 1 && main == 6 && sub == 11);
+    json_object *root = op_json(body, len);
+    assert(root);
+    json_object *link = json_object_array_get_idx(op_get(root, "links"), 0);
+    json_object *d = op_get(link, "diagnostics"), *traffic = op_get(link, "traffic");
+    char address[48];
+    snprintf(address, sizeof(address), "127.0.0.1:%u", (unsigned)remote);
+    assert(d && !strcmp(op_string(d, "remote"), address));
+    assert(!strcmp(op_string(d, "protocol"), "quic") && op_integer(d, "setupMs") == 147);
+    assert(!strcmp(op_string(d, "proofState"), "expired") && op_integer(d, "probeUs") == 25000);
+    assert(!strcmp(op_string(traffic, "lastTx"), "site") && op_integer(traffic, "switches") == 1);
+    assert(!strcmp(op_string(traffic, "preferred"), "direct")); /* no active fallback */
+    json_object *e = json_object_array_get_idx(op_get(d, "history"), 0);
+    assert(e && op_integer(e, "seq") == 1 && op_integer(e, "ageMs") == 2);
+    assert(!strcmp(op_string(e, "reason"), "direct_expired"));
+    assert(op_integer(e, "proofMs") == 851 && op_integer(e, "leaseMs") == 850);
+    assert(op_integer(e, "replies") == 3 && op_integer(e, "attempts") == 5);
+    assert(op_integer(e, "pending") == 1 && op_integer(e, "overdue") == 1);
+    assert(op_integer(e, "probeMs") == 81);
+    if (getenv("FASTPEER_TEST_PRINT_DIAGNOSTICS"))
+        printf("%s\n", (char *)body);
+    json_object_put(root);
+    free(body);
+    op_buffer_clear(&c->ws_tx);
+    t->node_grant = 42;
+    json_object *without = json_object_new_object();
+    report_diagnostics(&state.peers[0], t, expiry + NS, without);
+    assert(!op_get(op_get(without, "diagnostics"), "remote"));
+    assert(op_get(op_get(without, "diagnostics"), "history"));
+    json_object_put(without);
+    free(c);
+}
+
 int main(void) {
     test_direct_recovery();
     test_filtered_egress_and_path_preference();
@@ -1076,6 +1166,7 @@ int main(void) {
     op_put64(id, t->id);
     opq *dial = opq_dial_listener(tx, &dst.u.sa, dst.len, id, NULL);
     assert(dial && !opq_step(dial));
+    test_diagnostic_frame(dial, t->udp_direct_port);
     test_node_mux(dial);
     test_paired_move(dial);
     op_addr observed = {0};

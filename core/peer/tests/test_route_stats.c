@@ -32,5 +32,18 @@ int main(void) {
     fp_route_sent(&s, FP_ROUTE_DIRECT, UINT64_C(4294967296), 1400*MS, 0, 0);
     REQUIRE(s.returned && s.return_ns == 0 && s.bytes[FP_ROUTE_DIRECT].tx == UINT64_C(4294967363));
     REQUIRE(!strcmp(s.reason, "native_ready"));
+    for (unsigned i = 0; i < 23; ++i) {
+        fp_route_kind next = i % 2 ? FP_ROUTE_DIRECT : FP_ROUTE_SITE;
+        uint64_t time = (1500 + i) * MS;
+        fp_route_sent(&s, next, 1, time, 1, 1);
+        fp_route_sent(&s, next, 1, time + 1, 1, 1);
+        fp_route_received(&s, FP_ROUTE_NODE, 12);
+        REQUIRE(s.switches == i + 8);
+    }
+    for (unsigned i = 0; i < FP_ROUTE_HISTORY; ++i) {
+        fp_route_event *e = &s.history[(s.switches - 1 - i) % FP_ROUTE_HISTORY];
+        REQUIRE(e->at == (1522-i)*MS && e->to != e->from);
+        REQUIRE(!strcmp(e->reason, i % 2 ? "direct_verified" : "direct_expired"));
+    }
     return 0;
 }

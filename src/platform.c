@@ -1,11 +1,13 @@
 #include "platform.h"
 #include <limits.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #ifdef _WIN32
 #include <mstcpip.h>
 #include <mswsock.h>
+#include <iphlpapi.h>
 #endif
 #ifndef _WIN32
 #include <fcntl.h>
@@ -862,4 +864,72 @@ op_ssize op_recvfrom(op_socket fd, void *data, size_t length, int flags, struct 
 #else
     return recvfrom((int)fd, data, length, flags, peer, peer_length);
 #endif
+}
+
+/* A packet's explicit selector wins over the socket binding. An address
+ * match is a weaker observation; never represent it as a bound interface. */
+const char *op_socket_interface(op_socket fd, const op_addr *local, unsigned packet_index,
+                                char name[OP_IFNAME_MAX]) {
+    unsigned index = packet_index;
+    int v6 = op_addr_family(local) == AF_INET6;
+    name[0] = 0;
+    if (!index) {
+#if defined(__linux__) && defined(SO_BINDTODEVICE)
+        op_socklen len = OP_IFNAME_MAX;
+        if (!op_getsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, name, &len) && len && name[0]) {
+            name[OP_IFNAME_MAX-1] = 0;
+            return "bound";
+        }
+#elif defined(__APPLE__) || defined(_WIN32)
+        op_socklen len = sizeof(index);
+#ifdef _WIN32
+        int option = v6 ? IPV6_UNICAST_IF : IP_UNICAST_IF;
+#else
+        int option = v6 ? IPV6_BOUND_IF : IP_BOUND_IF;
+#endif
+        if (op_getsockopt(fd, v6 ? IPPROTO_IPV6 : IPPROTO_IP, option, &index, &len))
+            index = 0;
+        /* Winsock returns the index in host order for both families. */
+#else
+        (void)fd;
+#endif
+    }
+#ifdef _WIN32
+    if (index) {
+        MIB_IF_ROW2 row = {0};
+        row.InterfaceIndex = index;
+        if (GetIfEntry2(&row) == NO_ERROR &&
+            WideCharToMultiByte(CP_UTF8, 0, row.Alias, -1, name, OP_IFNAME_MAX, NULL, NULL) > 1)
+            return packet_index ? "packet" : "bound";
+        snprintf(name, OP_IFNAME_MAX, "if#%u", index);
+        return packet_index ? "packet" : "bound";
+    }
+#else
+    if (index && if_indextoname(index, name))
+        return packet_index ? "packet" : "bound";
+#if !defined(__ANDROID__) || __ANDROID_API__ >= 24
+    if (!index && (v6 ? !IN6_IS_ADDR_UNSPECIFIED(&local->u.in6.sin6_addr)
+                      : local->u.in.sin_addr.s_addr != INADDR_ANY)) {
+        struct ifaddrs *all = NULL;
+        if (getifaddrs(&all)) return NULL;
+        name[0] = 0;
+        for (struct ifaddrs *it = all; it; it = it->ifa_next) {
+            if (!it->ifa_addr || !it->ifa_name || it->ifa_addr->sa_family != op_addr_family(local))
+                continue;
+            if (v6 ? memcmp(&local->u.in6.sin6_addr,
+                            &((struct sockaddr_in6 *)it->ifa_addr)->sin6_addr, 16)
+                   : local->u.in.sin_addr.s_addr != ((struct sockaddr_in *)it->ifa_addr)->sin_addr.s_addr)
+                continue;
+            if (strlen(it->ifa_name) >= OP_IFNAME_MAX || (name[0] && strcmp(name, it->ifa_name))) {
+                name[0] = 0;
+                break;
+            }
+            strcpy(name, it->ifa_name);
+        }
+        freeifaddrs(all);
+        if (name[0]) return "source";
+    }
+#endif
+#endif
+    return NULL;
 }

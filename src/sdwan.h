@@ -40,6 +40,8 @@ typedef struct {
     unsigned char reprobe_requested;
     uint64_t lookup_at;
     fp_route_stats traffic;
+    uint64_t failure_at;
+    const char *last_failure; /* allowlisted category, never a raw error */
     fp_node_demand demand;
     uint64_t retry_after, last_timeout;
     unsigned timeout_streak;

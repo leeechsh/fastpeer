@@ -19,6 +19,7 @@ int opq_receive(opq *q, const uint8_t *packet, size_t length);
 int opq_receive_from(opq *q, const uint8_t *packet, size_t length, const struct sockaddr *peer,
                      op_socklen peer_len);
 int opq_peer_endpoint(const opq *q, struct sockaddr_storage *out, op_socklen *out_len);
+int opq_observe(const opq *q, op_socket *fd, op_addr *peer, unsigned *index, uint64_t *rtt_ns);
 int opq_step(opq *q);
 int opq_flush_tx(opq *q);
 int opq_write(opq *q, const void *data, size_t length);

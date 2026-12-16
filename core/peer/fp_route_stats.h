@@ -12,7 +12,18 @@ typedef struct {
     uint64_t tx, rx; /* Inner IP bytes accepted by the sender / validated at ingress. */
 } fp_route_bytes;
 
+/* Newest successful enqueue transitions, not changes in the predicted route.
+ * No pointers into tunnels: history survives socket replacement. */
+#define FP_ROUTE_HISTORY 8
 typedef struct {
+    uint64_t at, proof, lease, probe, rtt, late;
+    fp_route_kind from, to;
+    const char *reason;
+    unsigned attempts, replies, rejected, pending, overdue;
+} fp_route_event;
+
+typedef struct {
+    fp_route_event history[FP_ROUTE_HISTORY];
     fp_route_bytes bytes[FP_ROUTE_COUNT];
     fp_route_kind last, previous;
     const char *reason;

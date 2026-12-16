@@ -42,6 +42,8 @@ struct qdgram {
 struct opq {
     ngtcp2_crypto_conn_ref ref;
     ngtcp2_conn *conn;
+    unsigned tx_ifindex;
+    op_addr tx_endpoint;
     SSL_CTX *tls_context;
     SSL *tls;
     ngtcp2_crypto_ossl_ctx *native_tls;
@@ -675,12 +677,13 @@ static int is_transient_icmp_err(int err) {
 static int send_packet_to(opq *q, const struct sockaddr *peer, op_socklen peer_len,
                           const uint8_t *data, size_t len) {
     op_ssize n;
+    unsigned index;
     do {
-        n = op_underlay_sendto(q->fd, data, len, MSG_DONTWAIT, peer, peer_len);
+        n = op_underlay_send_index(q->fd, data, len, MSG_DONTWAIT, peer, peer_len, &index);
     } while (n < 0 && errno == EINTR);
     if (n < 0 && is_transient_icmp_err(errno)) {
         do {
-            n = op_underlay_sendto(q->fd, data, len, MSG_DONTWAIT, peer, peer_len);
+            n = op_underlay_send_index(q->fd, data, len, MSG_DONTWAIT, peer, peer_len, &index);
         } while (n < 0 && errno == EINTR);
         if (n < 0 && is_transient_icmp_err(errno))
             return 0;
@@ -693,6 +696,13 @@ static int send_packet_to(opq *q, const struct sockaddr *peer, op_socklen peer_l
     }
     if (n != (op_ssize)len)
         return fail(q, "QUIC send", 0);
+    q->tx_ifindex = index;
+    if (index && (size_t)peer_len <= sizeof(q->tx_endpoint.u)) {
+        memcpy(&q->tx_endpoint.u, peer, (size_t)peer_len);
+        q->tx_endpoint.len = peer_len;
+    } else {
+        q->tx_endpoint.len = 0;
+    }
     return 0;
 }
 int opq_matches_dcid(const opq *q, const uint8_t *packet, size_t length) {
@@ -740,6 +750,18 @@ int opq_peer_endpoint(const opq *q, struct sockaddr_storage *out, op_socklen *ou
         return -1;
     *out = q->peer;
     *out_len = q->peer_len;
+    return 0;
+}
+/* q owns the actual descriptor even on a shared listener. A rebinding
+ * invalidates the old packet selector until we send to the new peer. */
+int opq_observe(const opq *q, op_socket *fd, op_addr *peer, unsigned *index, uint64_t *rtt_ns) {
+    if (!q || !q->conn || opq_peer_endpoint(q, &peer->u.storage, &peer->len))
+        return -1;
+    *fd = q->fd;
+    *index = q->tx_endpoint.len && op_addr_equal(peer, &q->tx_endpoint) ? q->tx_ifindex : 0;
+    ngtcp2_conn_info info = {0};
+    ngtcp2_conn_get_conn_info(q->conn, &info);
+    *rtt_ns = info.latest_rtt && info.latest_rtt != UINT64_MAX ? info.smoothed_rtt : 0;
     return 0;
 }
 static int is_fatal_quic_read_err(int rv) {

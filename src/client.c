@@ -649,6 +649,9 @@ typedef struct {
     uint64_t udp_next_subburst_ns;
     uint16_t udp_birthday_seed, udp_birthday_step;
     uint64_t active_at;
+    uint64_t created_at, probe_sent, probe_late;
+    unsigned probe_ok, probe_rejected;
+    bool probe_paused;
     uint64_t tcp_unsent_at;
     uint64_t tcp_sndbuf_tuned_at;
     uint64_t tcp_pacing_bps;
@@ -3513,6 +3516,22 @@ static void close_tunnel(fastp2p_client *c, int index, const char *reason) {
     for (int i = 0; i < NA; ++i)
         if (c->apps[i].used && c->apps[i].tunnel_index == index) {
             int was_synced = c->apps[i].synced;
+            if (reason && c->sdwan && !c->sdwan->central && c->apps[i].sdwan &&
+                !t->relay_wait && !t->node_grant && !t->node_pending &&
+                t->relay_link < 0 && !t->mux.carrier) {
+                for (unsigned j = 0; j < c->sdwan->peer_count; ++j) {
+                    fp_sdwan_peer *p = &c->sdwan->peers[j];
+                    if (p->app_index != i || strcmp(p->node, t->peer))
+                        continue;
+                    p->failure_at = mono();
+                    p->last_failure = peer_absent ? "offline" :
+                        !strcmp(reason, "peer heartbeat timed out") ? "heartbeat" :
+                        !strcmp(reason, "TCP tunnel closed") ? "tcp_closed" :
+                        strstr(reason, "establishment timed out") ? "setup_timeout" :
+                        t->state != T_ACTIVE ? "setup_closed" :
+                        t->transport == FASTP2P_TRANSPORT_QUIC ? "quic_closed" : "closed";
+                }
+            }
             if (reason && c->apps[i].local && t->initiator && !t->lan && !t->relay_wait && !was_synced) {
                 app *a = &c->apps[i];
                 if (peer_absent) {
@@ -3882,6 +3901,7 @@ static int new_tunnel(fastp2p_client *c, const char *peer, uint64_t id, int tran
     }
     tunnel *t = &c->tunnels[i];
     tunnel_reset_empty(t);
+    t->created_at = mono();
     t->state = T_REPLY;
     t->id = id;
     t->peer_id = op_node_id(peer);
@@ -18299,6 +18319,7 @@ static mesh_choice mesh_choose(const fastp2p_client *, int, const app *, uint64_
 static void ui_mesh_traffic(const fastp2p_client *, unsigned, json_object *, uint64_t);
 static void ui_node_provider(const fastp2p_client *, json_object *, uint64_t);
 
+static void report_diagnostics(const fp_sdwan_peer *, const tunnel *, uint64_t, json_object *);
 static void report_sdwan(fastp2p_client *c, uint64_t now) {
     fp_sdwan *state = c->sdwan;
     if (!state || c->state != FASTP2P_ONLINE || now < c->sdwan_report_at)
@@ -18381,8 +18402,10 @@ static void report_sdwan(fastp2p_client *c, uint64_t now) {
             }
         } else
             op_js(link, "state", "connecting");
-        if (active && !state->central)
+        if (active && !state->central) {
             ui_mesh_traffic(c, i, link, now);
+            report_diagnostics(&state->peers[i], t, now, link);
+        }
         json_object_array_add(links, link);
     }
     ws_json(c, 6, 11, root);
@@ -20143,6 +20166,7 @@ static void native_proof(fastp2p_client *c, int ti, const uint8_t *nonce, uint64
                 }
             }
         }
+        ++t->probe_ok;
         t->site_last_proof = sent;
         if (now - sent > 120 * MS)
             t->site_quick = 0;
@@ -20215,13 +20239,18 @@ static void check_native_paths(fastp2p_client *c, uint64_t now) {
                     break;
                 }
             }
-            if (!verify)
+            if (!verify) {
+                t->probe_paused = true;
                 continue;
+            }
         }
         unsigned k = t->site_cursor++ % (sizeof(t->site_checks) / sizeof(t->site_checks[0]));
         t->site_checks[k].sequence = t->site_cursor;
         uint8_t *nonce = t->site_checks[k].nonce;
         fp_random(nonce, 32);
+        t->probe_late = !t->probe_paused && t->site_test_next && now > t->site_test_next ?
+                        now - t->site_test_next : 0;
+        t->probe_paused = false;
         t->site_test_next = now + (native_busy(t, now) ? SITE_BUSY_PROBE : SITE_NATIVE_PROBE);
         int rc;
         if (t->site_datagram) {
@@ -20241,6 +20270,10 @@ static void check_native_paths(fastp2p_client *c, uint64_t now) {
             }
         }
         t->site_checks[k].sent = rc ? 0 : now;
+        if (rc)
+            ++t->probe_rejected;
+        else
+            t->probe_sent = now;
         if (!rc)
             c->tunnel_dirty_tx = 1;
     }
@@ -20267,15 +20300,182 @@ static mesh_choice mesh_choose(const fastp2p_client *c, int owner, const app *a,
     return pick;
 }
 
+/* Diagnostics use the same monotonic clock as mesh_choose. A proof's
+ * deadline starts at probe transmission, not reply receipt. */
+static void probe_snapshot(const tunnel *t, fp_route_event *e) {
+    e->attempts = t->site_cursor;
+    e->replies = t->probe_ok;
+    e->rejected = t->probe_rejected;
+    e->proof = t->site_last_proof;
+    if (e->proof && t->site_verified_until > e->proof)
+        e->lease = t->site_verified_until - e->proof;
+    e->probe = t->probe_sent;
+    e->rtt = t->direct.rtt;
+    e->late = t->probe_late;
+    /* Inspect only the existing ten slots, only at a switch or report.
+     * Missing confirmation is not evidence of packet loss. */
+    for (unsigned i = 0; i < sizeof(t->site_checks) / sizeof(t->site_checks[0]); ++i) {
+        uint64_t sent = t->site_checks[i].sent;
+        if (!sent || sent > e->at)
+            continue;
+        if (e->at - sent >= SITE_REPLY_WINDOW)
+            ++e->overdue;
+        else
+            ++e->pending;
+    }
+}
+
+static void report_probe(json_object *o, const fp_route_event *e, uint64_t at) {
+    if (!e->attempts && !e->proof)
+        return;
+    op_ju(o, "attempts", e->attempts);
+    op_ju(o, "replies", e->replies);
+    op_ju(o, "rejected", e->rejected);
+    if (e->pending)
+        op_ju(o, "pending", e->pending);
+    if (e->overdue)
+        op_ju(o, "overdue", e->overdue);
+    if (e->proof && at >= e->proof) {
+        op_ju(o, "proofMs", (at - e->proof) / MS);
+        op_ju(o, "leaseMs", e->lease / MS);
+    }
+    if (e->probe && at >= e->probe)
+        op_ju(o, "probeMs", (at - e->probe) / MS);
+    if (e->rtt)
+        op_ju(o, "probeUs", (e->rtt + 999) / 1000);
+    if (e->late >= MS)
+        op_ju(o, "lateMs", e->late / MS);
+}
+
+static void report_endpoint(json_object *o, const char *key, op_addr *a) {
+    char text[OP_ADDR_TEXT], pair[OP_ADDR_TEXT + 10];
+    op_addr_normalize(a);
+    if (!op_addr_port(a) || op_addr_text(a, text, sizeof(text)))
+        return;
+    snprintf(pair, sizeof(pair), op_addr_family(a) == AF_INET6 ? "[%s]:%u" : "%s:%u",
+             text, (unsigned)op_addr_port(a));
+    op_js(o, key, pair);
+}
+
+/* Never substitute a discovery candidate, control socket or relay leg for
+ * a live direct endpoint. Wildcard listeners expose only their local port. */
+static void report_direct(const tunnel *t, uint64_t now, json_object *o) {
+    op_addr peer = {0}, local = {0};
+    op_socket fd = t->fd;
+    unsigned index = 0;
+    uint64_t rtt = 0;
+    const char *source = NULL;
+    if (t->transport == FASTP2P_TRANSPORT_QUIC) {
+        op_js(o, "protocol", "quic");
+        if (!opq_observe(t->quic, &fd, &peer, &index, &rtt))
+            source = "quic";
+        else
+            fd = OP_INVALID_SOCKET;
+    } else if (t->transport == FASTP2P_TRANSPORT_TCP) {
+        op_js(o, "protocol", "tcp");
+        if (fd >= 0) {
+            uint32_t us = 0;
+            size_t unsent = 0;
+            if (op_addr_peername(fd, &peer))
+                peer.len = 0;
+            op_tcp_tx_metrics(fd, &unsent, NULL, NULL, &us);
+            rtt = (uint64_t)us * 1000;
+            source = "tcp";
+        }
+    } else {
+        return;
+    }
+    if (peer.len && !addr_is_unspecified(&peer))
+        report_endpoint(o, "remote", &peer);
+    if (fd >= 0 && !op_addr_socketname(fd, &local)) {
+        char name[OP_IFNAME_MAX];
+        const char *kind = op_socket_interface(fd, &local, index, name);
+        if (kind) {
+            op_js(o, "interface", name);
+            op_js(o, "interfaceSource", kind);
+        }
+        if (!addr_is_unspecified(&local))
+            report_endpoint(o, "local", &local);
+        else if (op_addr_port(&local))
+            op_ju(o, "localPort", op_addr_port(&local));
+    }
+    if (!rtt && t->direct.rtt && t->site_verified_until > now) {
+        rtt = t->direct.rtt;
+        source = "probe";
+    }
+    if (!rtt && t->rtt_ns) {
+        rtt = t->rtt_ns;
+        source = "heartbeat";
+    }
+    if (rtt && rtt < 60 * NS && source) {
+        op_ju(o, "rttUs", (rtt + 999) / 1000);
+        op_js(o, "rttSource", source);
+    }
+    if (t->created_at && t->active_since >= t->created_at)
+        op_ju(o, "setupMs", (t->active_since - t->created_at) / MS);
+    op_js(o, "proofState", !t->site_verified_until ? "unverified" :
+          t->site_verified_until <= now ? "expired" :
+          t->direct.recovering ? "recovering" : "verified");
+    fp_route_event sample = {.at = now};
+    probe_snapshot(t, &sample);
+    report_probe(o, &sample, now);
+}
+
+static void report_diagnostics(const fp_sdwan_peer *p, const tunnel *t,
+                               uint64_t now, json_object *link) {
+    json_object *o = json_object_new_object();
+    json_object_object_add(link, "diagnostics", o);
+    op_ju(o, "version", 1);
+    if (t && tunnel_ready(t) && !t->node_grant && !t->node_pending && !t->relay_wait &&
+        !t->mux.carrier && !strcmp(p->node, t->peer))
+        report_direct(t, now, o);
+    if (p->last_failure && now >= p->failure_at) {
+        op_js(o, "failure", p->last_failure);
+        op_ju(o, "failureMs", (now - p->failure_at) / MS);
+    }
+    if (p->timeout_streak)
+        op_ju(o, "timeouts", p->timeout_streak);
+    if (p->retry_after > now)
+        op_ju(o, "retryMs", (p->retry_after - now) / MS);
+    const fp_route_stats *s = &p->traffic;
+    if (!s->switches)
+        return;
+    json_object *events = json_object_new_array();
+    json_object_object_add(o, "history", events);
+    for (unsigned i = 0; i < FP_ROUTE_HISTORY && i < s->switches; ++i) {
+        uint64_t seq = s->switches - i;
+        const fp_route_event *e = &s->history[(seq - 1) % FP_ROUTE_HISTORY];
+        if (!e->reason || now < e->at)
+            continue;
+        json_object *item = json_object_new_object();
+        op_ju(item, "seq", seq);
+        op_ju(item, "ageMs", (now - e->at) / MS);
+        op_js(item, "from", fp_route_name(e->from));
+        op_js(item, "to", fp_route_name(e->to));
+        op_js(item, "reason", e->reason);
+        report_probe(item, e, e->at);
+        json_object_array_add(events, item);
+    }
+}
+
 static void sdwan_queued(fp_sdwan *state, int owner, const tunnel *native,
                          fp_route_kind kind, size_t length, uint64_t now) {
     ++state->tx_packets;
     if (state->central)
         return;
     int direct = native && !native->relay_wait && tunnel_ready(native);
-    fp_route_sent(&state->peers[owner].traffic, kind, length, now,
+    fp_route_stats *stats = &state->peers[owner].traffic;
+    uint64_t before = stats->switches;
+    fp_route_sent(stats, kind, length, now,
                   direct && native->site_verified_until > now,
                   direct && native->site_verified_until && native->site_verified_until <= now);
+    if (stats->switches != before && direct && !native->node_grant) {
+        fp_route_event *event = &stats->history[before % FP_ROUTE_HISTORY];
+        probe_snapshot(native, event);
+        if (event->from == FP_ROUTE_DIRECT && native->site_verified_until > now &&
+            native->direct.recovering)
+            event->reason = stats->reason = "direct_recovering";
+    }
 }
 
 static void sdwan_send(fastp2p_client *c, int owner, uint8_t *frame_headroom, uint8_t *packet,

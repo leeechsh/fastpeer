@@ -102,6 +102,13 @@ typedef struct {
 unsigned op_local_private_ipv4s(op_ipv4_if *out, unsigned max);
 int op_addr_socketname(op_socket fd, op_addr *out);
 int op_addr_peername(op_socket fd, op_addr *out);
+/* Observations only. Never consult the default route for a live flow. */
+#define OP_IFNAME_MAX 64
+const char *op_socket_interface(op_socket fd, const op_addr *local, unsigned packet_index,
+                                char name[OP_IFNAME_MAX]);
+op_ssize op_underlay_send_index(op_socket, const void *, size_t, int, const struct sockaddr *,
+                                op_socklen, unsigned *);
+
 int op_platform_init(void);
 int op_hostname(char *out, size_t capacity);
 void op_once_run(op_once *once, void (*function)(void));

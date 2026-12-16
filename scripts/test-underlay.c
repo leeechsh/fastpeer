@@ -52,6 +52,9 @@ static void loopback_datagram(int v6) {
         assert(!op_setsockopt(tx, IPPROTO_IP, IP_UNICAST_IF, &net, sizeof(net)));
         assert(fp_windows_send_from(tx, "y", 1, 0, &dst.u.sa, dst.len, index) == 1);
         assert(bound_interface(tx, 0) == index);
+        char name[OP_IFNAME_MAX];
+        const char *kind = op_socket_interface(tx, &dst, 0, name);
+        assert(kind && !strcmp(kind, "bound") && name[0]);
         assert(op_poll(&in, 1, 1500) == 1 && op_recv(rx, &byte, 1, 0) == 1 && byte == 'y');
     }
     op_close(tx);

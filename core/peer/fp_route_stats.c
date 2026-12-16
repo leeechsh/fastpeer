@@ -38,6 +38,9 @@ void fp_route_sent(fp_route_stats *s, fp_route_kind kind, uint64_t bytes,
     } else {
         s->reason = kind == FP_ROUTE_SITE ? "site_selected" : "relay_selected";
     }
+    s->history[(s->switches - 1) % FP_ROUTE_HISTORY] = (fp_route_event){
+        .from = s->previous, .to = kind, .reason = s->reason, .at = now
+    };
 }
 
 void fp_route_received(fp_route_stats *s, fp_route_kind kind, uint64_t bytes) {

@@ -285,10 +285,17 @@ static op_ssize send_from_port(op_socket fd, const void *data, size_t size, int 
  * sessions. Select the egress of this datagram without narrowing reception. */
 op_ssize op_underlay_sendto(op_socket fd, const void *data, size_t size, int flags,
                             const struct sockaddr *peer, op_socklen len) {
+    return op_underlay_send_index(fd, data, size, flags, peer, len, NULL);
+}
+
+op_ssize op_underlay_send_index(op_socket fd, const void *data, size_t size, int flags,
+                                const struct sockaddr *peer, op_socklen len, unsigned *egress) {
+    if (egress) *egress = 0;
 #ifdef FP_SCOPED_UNDERLAY
     if (op_underlay_physical_enabled() && public_peer(peer, len)) {
         unsigned index = physical_default(peer->sa_family);
         if (!index) { errno = ENETUNREACH; return -1; }
+        if (egress) *egress = index;
 #ifdef _WIN32
         return fp_windows_send_from(fd, data, size, flags, peer, len, index);
 #else
