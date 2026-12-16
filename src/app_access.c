@@ -1,4 +1,4 @@
-/* Foreground CLI packet endpoint. Only active opens to current overlay hosts.
+/* Foreground CLI packet endpoint. Active opens and explicitly allowed mesh TCP.
  * Neither a path change nor a tunnel index owns a local connection. */
 #include "app_access.h"
 #include "app_packet.h"
@@ -22,7 +22,8 @@ typedef struct {
     bool fin;
 } reorder;
 
-enum phase { UNUSED, GREETING, OPENING, STREAM, DRAIN, ASSOC, DATAGRAM };
+enum phase { UNUSED, GREETING, OPENING, STREAM, DRAIN, ASSOC, DATAGRAM,
+             SYN_RECEIVED, LOCAL_CONNECT, SEND_RESET, UDP_SERVICE };
 typedef struct {
     enum phase phase;
     op_socket fd, udp_fd;
@@ -41,10 +42,21 @@ typedef struct {
     /* flight is the ACK high-water mark relative to base. During recovery
      * cursor can move back without invalidating a delayed cumulative ACK. */
     unsigned flight, cursor, mss, cwnd, window, advertised;
-    bool syn_sent, ack, eof, fin_sent, fin_acked, peer_fin, shutdown_sent;
+    bool inbound, syn_sent, ack, eof, fin_sent, fin_acked, peer_fin, shutdown_sent;
 } flow;
 
+enum { ECHO_SLOTS = 8 };
+typedef struct {
+    fp_access_target target;
+    size_t length;
+    uint8_t data[FP_SDWAN_MTU];
+} echo_reply;
+
 struct fp_access {
+    echo_reply replies[ECHO_SLOTS];
+    unsigned head, queued;
+    uint64_t echo_reset;
+    unsigned echo_budget;
     fastp2p_client *client;
     fp_access_config config;
     op_socket sockets[FP_ACCESS_LISTENERS];
@@ -63,6 +75,37 @@ static int port_number(const char *p, uint16_t *port) {
     }
     *port = (uint16_t)v;
     return v ? 0 : -1;
+}
+
+static bool inbound_port(const fp_access_config *cfg, bool udp, uint16_t port) {
+    for (unsigned i = 0; i < cfg->inbound_count; ++i)
+        if (cfg->inbound[i].udp == udp && cfg->inbound[i].port == port)
+            return true;
+    return false;
+}
+
+int fp_access_allow(fp_access_config *cfg, bool udp, const char *spec) {
+    const char *sep = spec ? strchr(spec, ':') : NULL;
+    uint16_t port;
+    if (!cfg || !sep || sep - spec < 8 || sep - spec > 31 ||
+        cfg->inbound_count >= FP_ACCESS_LISTENERS || port_number(sep + 1, &port))
+        return -1;
+    size_t n = (size_t)(sep - spec);
+    if (strspn(spec, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != n)
+        return -1;
+    for (unsigned i = 0; i < cfg->count; ++i)
+        if ((cfg->rules[i].kind == FP_ACCESS_UDP) == udp && cfg->rules[i].port == port)
+            return -1;
+    for (unsigned i = 0; i < cfg->inbound_count; ++i)
+        if (cfg->inbound[i].udp == udp && cfg->inbound[i].port == port && strlen(cfg->inbound[i].peer) == n &&
+            !memcmp(cfg->inbound[i].peer, spec, n))
+            return -1;
+    unsigned i = cfg->inbound_count++;
+    memcpy(cfg->inbound[i].peer, spec, n);
+    cfg->inbound[i].peer[n] = 0;
+    cfg->inbound[i].port = port;
+    cfg->inbound[i].udp = udp;
+    return 0;
 }
 
 int fp_access_add(fp_access_config *cfg, fp_access_kind kind, const char *spec) {
@@ -84,7 +127,8 @@ int fp_access_add(fp_access_config *cfg, fp_access_kind kind, const char *spec) 
             return -1;
         strcpy(r.host, host);
     }
-    if (port_number(text, &r.port) || r.port < 1024)
+    if (port_number(text, &r.port) || r.port < 1024 ||
+        inbound_port(cfg, kind == FP_ACCESS_UDP, r.port))
         return -1;
     for (unsigned i = 0; i < cfg->count; ++i)
         if (cfg->rules[i].port == r.port && (cfg->rules[i].kind == FP_ACCESS_UDP) == (kind == FP_ACCESS_UDP))
@@ -117,8 +161,12 @@ static flow *allocate_flow(fp_access *a, enum phase phase, op_socket fd, uint64_
             continue;
         *f = (flow){.phase = phase, .fd = fd, .udp_fd = -1, .deadline = now + 15 * SECOND,
                     .rto = RETRY, .mss = FP_APP_MSS, .cwnd = 4 * FP_APP_MSS};
+        if (phase == SYN_RECEIVED || phase == UDP_SERVICE)
+            return f;
         for (;;) {
             uint16_t port = 49152u + (++a->port & 16383u);
+            if (inbound_port(&a->config, phase == DATAGRAM, port))
+                continue;
             unsigned j = 0;
             for (; j < FP_ACCESS_FLOWS; ++j)
                 if (a->flows[j].local_port == port)
@@ -132,8 +180,33 @@ static flow *allocate_flow(fp_access *a, enum phase phase, op_socket fd, uint64_
     return NULL;
 }
 
+/* An explicit local allow list replaces managed grants. Never expose our
+ * own SOCKS and forward listeners via a wildcard grant. */
+static bool permitted(fp_access *a, uint32_t src, uint32_t dst, bool udp, uint16_t port,
+                      fp_access_target *target) {
+    bool granted;
+    if (fp_access_source(a->client, src, dst, target, udp, port, &granted))
+        return false;
+    if (!port) /* Mesh ICMP Echo has no service socket. */
+        return true;
+    const fp_access_config *cfg = &a->config;
+    for (unsigned i = 0; i < cfg->count; ++i)
+        if (cfg->rules[i].port == port && (cfg->rules[i].kind == FP_ACCESS_UDP) == udp)
+            return false;
+    if (!cfg->inbound_count)
+        return granted;
+    for (unsigned i = 0; i < cfg->inbound_count; ++i)
+        if (cfg->inbound[i].udp == udp && cfg->inbound[i].port == port &&
+            !strcmp(cfg->inbound[i].peer, target->peer))
+            return true;
+    return false;
+}
+
 static bool current(fp_access *a, flow *f) {
     fp_access_target t;
+    if (f->inbound)
+        return permitted(a, f->target.remote, f->target.local, f->phase == UDP_SERVICE,
+                         f->local_port, &t) && !strcmp(t.peer, f->target.peer);
     return !fp_access_lookup(a->client, f->target.peer, &t) &&
            t.local == f->target.local && t.remote == f->target.remote &&
            !strcmp(t.peer, f->target.peer);
@@ -208,21 +281,49 @@ static void handshake(fp_access *a, flow *f, uint64_t now) {
     }
 }
 
+/* The local service is contacted only after the remote TCP handshake. Never
+ * open a socket to a destination IP supplied by an incoming packet. */
+static void reset_or_release(fp_access *a, flow *f, uint64_t now) {
+    if (!f->inbound || f->phase == UDP_SERVICE || f->phase == SYN_RECEIVED || f->phase == SEND_RESET ||
+        (f->fin_acked && f->peer_fin)) {
+        release(a, f);
+        return;
+    }
+    if (f->fd >= 0) {
+        op_close(f->fd);
+        f->fd = -1;
+    }
+    f->phase = SEND_RESET;
+    f->deadline = now + SECOND;
+}
+
 static void pump_flow(fp_access *a, flow *f, uint64_t now) {
     if (!f->phase)
         return;
     if (now >= f->deadline) {
-        fail(a, f, 4, now);
+        if (f->inbound)
+            reset_or_release(a, f, now);
+        else
+            fail(a, f, 4, now);
         return;
     }
-    if ((f->phase == OPENING || f->phase == STREAM || f->phase == DATAGRAM) && !current(a, f)) {
+    if ((f->inbound || f->phase == OPENING || f->phase == STREAM || f->phase == DATAGRAM) && !current(a, f)) {
         fail(a, f, 2, now);
         return;
     }
-    if (f->phase == DATAGRAM)
+    if (f->phase == DATAGRAM || f->phase == UDP_SERVICE || f->phase == SYN_RECEIVED || f->phase == SEND_RESET)
         return;
+    if (f->phase == LOCAL_CONNECT) {
+        int ready = fp_access_connected(f->fd);
+        if (ready < 0)
+            reset_or_release(a, f, now);
+        if (ready <= 0)
+            return;
+        f->phase = STREAM;
+        f->deadline = now + 600 * SECOND;
+    }
     if (fp_forward_flush(f->fd, &f->down)) {
-        release(a, f);
+        reset_or_release(a, f, now);
         return;
     }
     if (f->phase == DRAIN) {
@@ -253,7 +354,7 @@ static void pump_flow(fp_access *a, flow *f, uint64_t now) {
         return;
     if (n < 0 || f->phase == ASSOC || (!n && f->phase == GREETING) ||
         (n > 0 && op_buffer_add(&f->up, buf, (size_t)n, WINDOW))) {
-        release(a, f);
+        reset_or_release(a, f, now);
         return;
     }
     if (!n)
@@ -321,17 +422,26 @@ static void sample_ack(flow *f, uint32_t ack, uint64_t now) {
     }
 }
 
-/* Active-open TCP only. Keep unacknowledged bytes across route changes.
+/* Keep unacknowledged bytes across route changes.
  * Go back to the first unacknowledged segment on timeout. No SACK or scaling. */
 static int tcp_out(flow *f, uint8_t *packet, size_t cap, uint64_t now) {
     fp_segment s = {.src = f->target.local, .dst = f->target.remote,
                     .sport = f->local_port, .dport = f->port,
                     .window = (uint16_t)(WINDOW - op_buffer_size(&f->down)), .seq = f->base};
     bool timeout = f->retry && now >= f->retry;
-    if (f->phase == OPENING) {
+    if (f->phase == SEND_RESET) {
+        s.flags = FP_RST | FP_ACK;
+        s.ack = f->next_rx;
+        s.seq += f->flight + (f->fin_sent && !f->fin_acked);
+        s.window = 0;
+    } else if (f->phase == OPENING || f->phase == SYN_RECEIVED) {
         if (f->syn_sent && !timeout)
             return 0;
         s.flags = FP_SYN;
+        if (f->phase == SYN_RECEIVED) {
+            s.flags |= FP_ACK;
+            s.ack = f->next_rx;
+        }
         f->syn_sent = true;
     } else {
         size_t size = op_buffer_size(&f->up);
@@ -461,7 +571,122 @@ static int receive_data(flow *f, const fp_segment *s) {
     return 0;
 }
 
+static bool initial_syn(const fp_segment *s) {
+    /* ECN negotiation is optional. Reply without ECN or TCP Fast Open. */
+    return !s->udp && (s->flags & 0x3f) == FP_SYN && !s->length;
+}
+
+static void accept_syn(flow *f, const fp_segment *s) {
+    f->next_rx = s->seq + 1;
+    f->mss = s->mss ? (s->mss > FP_APP_MSS ? FP_APP_MSS : s->mss) : 536;
+    f->cwnd = 4 * f->mss;
+}
+
+static int udp_deliver(fp_access *a, flow *f, const fp_segment *s, uint64_t now) {
+    if (op_send(f->fd, s->data, s->length, MSG_DONTWAIT) != (op_ssize)s->length) {
+        release(a, f);
+        return -1;
+    }
+    f->deadline = now + 60 * SECOND;
+    return 0;
+}
+
+/* Each remote tuple gets a distinct connected datagram socket. Kernel filtering
+ * limits replies to the chosen local service, including for zero-length UDP. */
+static int udp_response(fp_access *a, flow *f, uint8_t *packet, size_t cap, uint64_t now) {
+    uint8_t buf[FP_APP_UDP + 1];
+    op_ssize n = op_recv(f->fd, buf, sizeof(buf), MSG_DONTWAIT);
+    if (n < 0) {
+        if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+            release(a, f);
+        return 0;
+    }
+    if (n > FP_APP_UDP)
+        return 0;
+    f->deadline = now + 60 * SECOND;
+    fp_segment out = {.udp = true, .src = f->target.local, .dst = f->target.remote,
+                      .sport = f->local_port, .dport = f->port, .data = buf, .length = (size_t)n};
+    return fp_segment_encode(&out, packet, cap);
+}
+
+static int passive_open(fp_access *a, const fp_segment *s, uint64_t now) {
+    fp_access_target t;
+    if ((!s->udp && !initial_syn(s)) || !permitted(a, s->src, s->dst, s->udp, s->dport, &t))
+        return -1;
+    unsigned pending = 0, inbound = 0;
+    for (unsigned j = 0; j < FP_ACCESS_FLOWS; ++j) {
+        flow *other = &a->flows[j];
+        inbound += other->inbound;
+        pending += other->phase == SYN_RECEIVED;
+        if (s->udp && (other->phase == ASSOC || other->phase == UDP_SERVICE)) {
+            op_addr bound;
+            op_socket fd = other->phase == ASSOC ? other->udp_fd : other->fd;
+            if (op_addr_socketname(fd, &bound) || op_addr_port(&bound) == s->dport)
+                return -1;
+        }
+    }
+    if ((!s->udp && pending >= 16) || inbound >= FP_ACCESS_FLOWS / 2)
+        return -1;
+    flow *f = allocate_flow(a, s->udp ? UDP_SERVICE : SYN_RECEIVED, -1, now);
+    if (!f)
+        return -1;
+    f->target = t;
+    f->inbound = true;
+    f->local_port = s->dport;
+    f->port = s->sport;
+    if (s->udp) {
+        op_addr addr, bound;
+        if (op_addr_from_text(&addr, "127.0.0.1", f->local_port) ||
+            (f->fd = op_socket_open(AF_INET, SOCK_DGRAM, 0)) < 0 ||
+            op_connect(f->fd, &addr.u.sa, addr.len) ||
+            op_addr_socketname(f->fd, &bound) || op_addr_port(&bound) == f->local_port) {
+            release(a, f);
+            return -1;
+        }
+        return udp_deliver(a, f, s, now);
+    }
+    accept_syn(f, s);
+    fp_random(&f->base, sizeof(f->base));
+    return 0;
+}
+
+static int finish_passive_open(fp_access *a, flow *f, const fp_segment *s, uint64_t now) {
+    if (initial_syn(s) && s->seq + 1 == f->next_rx) {
+        /* The ACK for the previous SYN-ACK is still valid. */
+        if (f->syn_sent)
+            f->retry = now;
+        return 0;
+    }
+    if (s->seq != f->next_rx)
+        return -1;
+    if (s->flags & FP_RST) {
+        release(a, f);
+        return 0;
+    }
+    if (!f->syn_sent || (s->flags & FP_SYN) || !(s->flags & FP_ACK) || s->ack != f->base + 1)
+        return -1;
+    f->base = s->ack;
+    f->window = s->window;
+    f->retry = 0;
+    f->rto = RETRY;
+    f->phase = LOCAL_CONNECT;
+    f->deadline = now + 5 * SECOND;
+    op_addr addr;
+    if (op_addr_from_text(&addr, "127.0.0.1", f->local_port) ||
+        (f->fd = op_socket_open(AF_INET, SOCK_STREAM, 0)) < 0 ||
+        (op_connect(f->fd, &addr.u.sa, addr.len) && errno != EINPROGRESS)) {
+        reset_or_release(a, f, now);
+        return 0;
+    }
+    /* The final ACK can carry the SSH client identification string. */
+    return s->length || (s->flags & FP_FIN) ? receive_data(f, s) : 0;
+}
+
 static int tcp_in(fp_access *a, flow *f, const fp_segment *s, uint64_t now) {
+    if (f->phase == SYN_RECEIVED)
+        return finish_passive_open(a, f, s, now);
+    if (f->phase == SEND_RESET)
+        return -1;
     if (f->phase == OPENING) {
         if (!f->syn_sent || !(s->flags & FP_ACK) || s->ack != f->base + 1)
             return -1;
@@ -477,10 +702,8 @@ static int tcp_in(fp_access *a, flow *f, const fp_segment *s, uint64_t now) {
         }
         f->phase = STREAM;
         f->base = s->ack;
-        f->next_rx = s->seq + 1;
+        accept_syn(f, s);
         f->window = s->window;
-        f->mss = s->mss ? (s->mss > FP_APP_MSS ? FP_APP_MSS : s->mss) : 536;
-        f->cwnd = 4 * f->mss;
         f->retry = 0;
         f->rto = RETRY;
         f->ack = true;
@@ -535,7 +758,8 @@ static int tcp_in(fp_access *a, flow *f, const fp_segment *s, uint64_t now) {
             f->retry = f->flight ? now + f->rto : 0;
         }
     }
-    f->deadline = now + 600 * SECOND;
+    if (f->phase == STREAM)
+        f->deadline = now + 600 * SECOND;
     if (s->length || (s->flags & FP_FIN))
         return receive_data(f, s);
     return 0;
@@ -605,24 +829,42 @@ static int udp_out(fp_access *a, op_socket fd, const fp_access_rule *rule, flow 
 
 static int read_packet(void *user, uint8_t *packet, size_t cap) {
     fp_access *a = user;
-    unsigned slots = FP_ACCESS_FLOWS + a->config.count;
+    unsigned slots = FP_ACCESS_FLOWS + a->config.count + 1;
     uint64_t now = op_monotonic_ns();
     for (unsigned k = 0; k < slots; ++k) {
         unsigned i = a->cursor++;
         if (a->cursor == slots)
             a->cursor = 0;
         int n = 0;
-        if (i >= FP_ACCESS_FLOWS) {
+        if (i == slots - 1) {
+            if (!a->queued)
+                continue;
+            echo_reply *r = &a->replies[a->head];
+            a->head = (a->head + 1) % ECHO_SLOTS;
+            --a->queued;
+            fp_access_target t;
+            if (r->length <= cap && permitted(a, r->target.remote, r->target.local, false, 0, &t)
+                && !strcmp(t.peer, r->target.peer)) {
+                memcpy(packet, r->data, r->length);
+                return (int)r->length;
+            }
+        } else if (i >= FP_ACCESS_FLOWS) {
             unsigned j = i - FP_ACCESS_FLOWS;
             const fp_access_rule *r = &a->config.rules[j];
             if (r->kind == FP_ACCESS_UDP)
                 n = udp_out(a, a->sockets[j], r, NULL, packet, cap, now);
         } else {
             flow *f = &a->flows[i];
+            if (f->phase == UDP_SERVICE && current(a, f))
+                n = udp_response(a, f, packet, cap, now);
             if (f->phase == ASSOC)
                 n = udp_out(a, f->udp_fd, NULL, f, packet, cap, now);
-            if ((f->phase == OPENING || f->phase == STREAM) && current(a, f))
+            if ((f->phase == OPENING || f->phase == STREAM || f->phase == SYN_RECEIVED ||
+                 f->phase == SEND_RESET) && current(a, f)) {
                 n = tcp_out(f, packet, cap, now);
+                if (n > 0 && f->phase == SEND_RESET)
+                    release(a, f);
+            }
         }
         if (n > 0)
             return n;
@@ -632,16 +874,36 @@ static int read_packet(void *user, uint8_t *packet, size_t cap) {
 
 static int write_packet(void *user, const uint8_t *packet, size_t length) {
     fp_access *a = user;
+    uint64_t now = op_monotonic_ns();
+    if (length >= 20 && packet[9] == 1) {
+        if (now >= a->echo_reset) {
+            a->echo_reset = now + SECOND;
+            a->echo_budget = 32;
+        }
+        if (a->queued == ECHO_SLOTS || !a->echo_budget)
+            return -1;
+        echo_reply *r = &a->replies[(a->head + a->queued) % ECHO_SLOTS];
+        uint32_t src, dst;
+        if (fp_echo_reply(packet, length, r->data, &src, &dst) ||
+            !permitted(a, src, dst, false, 0, &r->target))
+            return -1;
+        r->length = length;
+        ++a->queued;
+        --a->echo_budget;
+        return 0;
+    }
     fp_segment s;
     if (fp_segment_decode(&s, packet, length))
         return -1;
-    uint64_t now = op_monotonic_ns();
     for (unsigned i = 0; i < FP_ACCESS_FLOWS; ++i) {
         flow *f = &a->flows[i];
-        if ((s.udp ? f->phase != DATAGRAM : (f->phase != STREAM && f->phase != OPENING)) ||
+        bool udp = f->phase == DATAGRAM || f->phase == UDP_SERVICE;
+        if (s.udp != udp || (!udp && !f->inbound && f->phase != STREAM && f->phase != OPENING) ||
             f->local_port != s.dport || f->port != s.sport || f->target.local != s.dst ||
             f->target.remote != s.src || !current(a, f))
             continue;
+        if (f->phase == UDP_SERVICE)
+            return udp_deliver(a, f, &s, now);
         if (!s.udp)
             return tcp_in(a, f, &s, now);
         uint8_t buf[FP_APP_UDP + OP_SOCKS_MAX_REPLY];
@@ -660,7 +922,7 @@ static int write_packet(void *user, const uint8_t *packet, size_t length) {
         return op_sendto(f->udp_fd, s.data, s.length, MSG_DONTWAIT, &f->origin.u.sa,
                          f->origin.len) == (op_ssize)s.length ? 0 : -1;
     }
-    return -1;
+    return passive_open(a, &s, now);
 }
 
 /* The SDK core borrows this callback only for the CLI IP adapter. Include
@@ -677,8 +939,8 @@ static unsigned access_wait(void *user, struct curl_waitfd *out, unsigned cap) {
         const flow *f = &a->flows[i];
         if (!f->phase || f->fd < 0)
             continue;
-        short events = op_buffer_size(&f->down) ? CURL_WAIT_POLLOUT : 0;
-        if (f->phase != DRAIN && !f->eof && op_buffer_size(&f->up) < WINDOW)
+        short events = (f->phase == LOCAL_CONNECT || op_buffer_size(&f->down)) ? CURL_WAIT_POLLOUT : 0;
+        if (f->phase != DRAIN && f->phase != LOCAL_CONNECT && !f->eof && op_buffer_size(&f->up) < WINDOW)
             events |= CURL_WAIT_POLLIN;
         if (events)
             out[n++] = (struct curl_waitfd){.fd = (curl_socket_t)f->fd, .events = events};
@@ -687,13 +949,16 @@ static unsigned access_wait(void *user, struct curl_waitfd *out, unsigned cap) {
 }
 
 fp_access *fp_access_open(fastp2p_client *client, const fp_access_config *cfg) {
-    if (!cfg || !cfg->count || cfg->count > FP_ACCESS_LISTENERS)
+    if (!cfg || (!cfg->count && !cfg->inbound_count) || cfg->count > FP_ACCESS_LISTENERS ||
+        cfg->inbound_count > FP_ACCESS_LISTENERS)
         return NULL;
     fp_access *a = calloc(1, sizeof(*a));
     if (!a)
         return NULL;
     fp_random(&a->port, sizeof(a->port));
     a->client = client;
+    a->config.inbound_count = cfg->inbound_count;
+    memcpy(a->config.inbound, cfg->inbound, sizeof(cfg->inbound));
     for (unsigned i = 0; i < cfg->count; ++i) {
         const fp_access_rule *r = &cfg->rules[i];
         a->sockets[i] = fp_access_listener(r->kind == FP_ACCESS_UDP, r->port);

@@ -131,7 +131,9 @@ static void usage(void) {
          "\n"
          "fastp2p run --config PATH --no-tun [--socks5 PORT]\n"
          "    [--forward-tcp PORT:PEER:PORT] [--forward-udp PORT:PEER:PORT]\n"
-         "Foreground access listens on 127.0.0.1 only. With no rules it uses SOCKS5 port 1080.\n"
+         "    [--allow-tcp NODE:PORT]   allow a named mesh peer to reach the same local TCP port\n"
+         "    [--allow-udp NODE:PORT]   allow a named mesh peer to reach the same local UDP port\n"
+         "Local permissions replace gateway service grants. Default SOCKS5 is 127.0.0.1:1080.\n"
          "PEER is an overlay IPv4 address or exact node name. --licenses prints notices.");
 }
 static int client_main(int argc, char **argv) {
@@ -260,6 +262,8 @@ static int client_main(int argc, char **argv) {
                                             {"socks5", required_argument, 0, 'S'},
                                             {"forward-tcp", required_argument, 0, 'F'},
                                             {"forward-udp", required_argument, 0, 'U'},
+                                            {"allow-tcp", required_argument, 0, 'I'},
+                                            {"allow-udp", required_argument, 0, 'J'},
                                             {"verify-start", no_argument, 0, 'V'},
                                             {"version", no_argument, 0, 'v'},
                                             {"help", no_argument, 0, 'h'},
@@ -268,6 +272,12 @@ static int client_main(int argc, char **argv) {
     while ((opt = getopt_long_only(argc, argv, "", options, NULL)) != -1) {
         switch (opt) {
         case 'T': no_tun = 1; break;
+        case 'I': case 'J':
+            if (fp_access_allow(&access_config, opt == 'J', optarg)) {
+                fputs("Invalid or duplicate permission. Use --allow-tcp or --allow-udp NODE:PORT.\n", stderr);
+                return 2;
+            }
+            break;
         case 'S': case 'F': case 'U':
             if (fp_access_add(&access_config, opt == 'S' ? FP_ACCESS_SOCKS :
                               opt == 'F' ? FP_ACCESS_TCP : FP_ACCESS_UDP, optarg)) {
@@ -316,7 +326,7 @@ static int client_main(int argc, char **argv) {
             return 2;
         }
     }
-    if ((!no_tun && access_config.count) ||
+    if ((!no_tun && (access_config.count || access_config.inbound_count)) ||
         (no_tun && (background || verify_start || managed_ui || !config_file))) {
         fputs("Use foreground run --config PATH --no-tun for local access rules.\n", stderr);
         return 2;
@@ -329,7 +339,8 @@ static int client_main(int argc, char **argv) {
             return 2;
         no_tun = 1;
     }
-    if (no_tun && !access_config.count && fp_access_add(&access_config, FP_ACCESS_SOCKS, "1080"))
+    if (no_tun && !access_config.count && !access_config.inbound_count &&
+        fp_access_add(&access_config, FP_ACCESS_SOCKS, "1080"))
         return 2;
     if (optind != argc) {
         usage();
@@ -436,6 +447,10 @@ static int client_main(int argc, char **argv) {
             rv = FASTP2P_EIO;
             goto done;
         }
+        for (unsigned i = 0; i < access_config.inbound_count; ++i)
+            fprintf(stderr, "no-TUN inbound %s %u allowed from mesh node %s\n",
+                    access_config.inbound[i].udp ? "UDP" : "TCP",
+                    (unsigned)access_config.inbound[i].port, access_config.inbound[i].peer);
         for (unsigned i = 0; i < access_config.count; ++i) {
             const fp_access_rule *rule = &access_config.rules[i];
             fprintf(stderr, "no-TUN %s listening on 127.0.0.1:%u\n",

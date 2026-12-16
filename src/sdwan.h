@@ -13,6 +13,7 @@
 #define FP_SDWAN_SHARED_METRIC_WIN 500u
 #define FP_SDWAN_SHARED_METRIC_LINUX 2048u
 #define FP_SDWAN_PEER_LAN_MAX 8
+#define FP_USERSPACE_SERVICES 16
 
 enum {
     FP_SDWAN_ROUTE_TUNNEL = 0,
@@ -23,6 +24,11 @@ enum {
 
 typedef struct {
     char node[32];
+    struct {
+        uint16_t port; /* zero only for an explicit "*" */
+        unsigned char udp;
+    } services[FP_USERSPACE_SERVICES];
+    unsigned service_count;
     int app_index;
     uint32_t observed_pub_v4;
     uint32_t lan_ips[FP_SDWAN_PEER_LAN_MAX];

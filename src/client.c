@@ -32506,6 +32506,36 @@ int fp_access_lookup(const fastp2p_client *c, const char *host, fp_access_target
     return -1;
 }
 
+/* Inbound policy names a mesh identity. A hub forwarding arbitrary source
+ * addresses cannot stand in for the named endpoint. */
+int fp_access_source(const fastp2p_client *c, uint32_t src, uint32_t dst, fp_access_target *out,
+                     bool udp, uint16_t port, bool *granted) {
+    if (!network_ready(c) || c->sdwan->central || c->sdwan->address != dst)
+        return -1;
+    const fp_sdwan *s = c->sdwan;
+    for (unsigned i = 0; i < s->table.count; ++i) {
+        const fp_sdwan_route *r = &s->table.routes[i];
+        if (r->network != src || r->bits != 32 || r->shared || s->table.skipped[i] ||
+            (unsigned)r->owner >= s->peer_count)
+            continue;
+        const fp_sdwan_peer *peer = &s->peers[r->owner];
+        out->local = dst;
+        out->remote = src;
+        strcpy(out->peer, peer->node);
+        *granted = false;
+        for (unsigned j = 0; j < peer->service_count; ++j) {
+            if (peer->services[j].udp == udp && (!peer->services[j].port || peer->services[j].port == port))
+                *granted = true;
+        }
+        return 0;
+    }
+    return -1;
+}
+
+int fp_access_connected(op_socket fd) {
+    return connect_ready(fd);
+}
+
 int fp_access_bind(fastp2p_client *c, fastp2p_ip_read_fn read_ip,
                    fastp2p_ip_write_fn write_ip, fp_access_wait_fn wait, void *user) {
     int rc = fastp2p_client_set_ip_io(c, read_ip, write_ip, user);

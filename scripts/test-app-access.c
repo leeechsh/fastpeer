@@ -321,6 +321,168 @@ static void datagrams(void) {
     close(udp);
 }
 
+static void inbound(op_socket listener) {
+    fp_segment peer = {.src=0x0a000002, .dst=0x0a000001, .sport=30001, .dport=socket_port(listener),
+                       .flags=FP_SYN, .seq=UINT32_MAX, .window=4096, .mss=536};
+    fp_segment bad = peer;
+    bad.src = 0xc0a80102;
+    assert(inject(bad)); /* shared subnet */
+    bad = peer;
+    bad.dport = 23;
+    assert(inject(bad));
+    bad = peer;
+    bad.dst++;
+    assert(inject(bad));
+    client->sdwan->central = true;
+    assert(inject(peer));
+    client->sdwan->central = false;
+    strcpy(client->sdwan->peers[0].node, "client-c");
+    assert(inject(peer));
+    strcpy(client->sdwan->peers[0].node, "client-b");
+    assert(!fp_ip_read(&client->ip_port, client->sdwan, packet));
+    assert(!inject(peer));
+    fp_segment syn = read_ip();
+    assert(syn.flags == (FP_SYN|FP_ACK) && syn.ack == 0 && syn.sport == peer.dport);
+    assert(read_ip().seq == syn.seq); /* lost first SYN-ACK */
+    assert(!inject(peer));
+    assert(read_ip().seq == syn.seq);
+    peer.seq++;
+    peer.flags = FP_ACK;
+    peer.ack = syn.seq + 2;
+    assert(inject(peer));
+    assert(op_accept(listener, NULL, NULL) < 0);
+    --peer.ack;
+    peer.data = (const uint8_t *)"SSH-2.0-test\r\n";
+    peer.length = strlen((const char *)peer.data);
+    assert(!inject(peer));
+    peer.seq += peer.length;
+    assert(read_ip().ack == peer.seq);
+    op_socket fd = op_accept(listener, NULL, NULL);
+    assert(fd >= 0);
+    take(fd, peer.data, peer.length);
+    assert(send(fd, "server", 6, 0) == 6);
+    fp_segment reply = read_ip();
+    assert(reply.length == 6 && reply.seq == peer.ack && !memcmp(reply.data, "server", 6));
+    peer.length = 0;
+    peer.ack += 6;
+    peer.flags |= FP_FIN;
+    assert(!inject(peer));
+    peer.seq++;
+    assert(read_ip().ack == peer.seq);
+    fp_access_pump(access_port);
+    op_pollfd closing = {.fd = fd, .events = POLLIN};
+    assert(op_poll(&closing, 1, 1000) > 0);
+    assert(!recv(fd, packet, 1, 0));
+    op_close(fd);
+    fp_segment fin = read_ip();
+    assert(fin.flags == (FP_FIN|FP_ACK));
+    peer.flags = FP_ACK;
+    peer.ack++;
+    assert(!inject(peer));
+
+    /* A different node taking the old address cannot inherit this connection. */
+    peer.sport++;
+    peer.flags = FP_SYN;
+    peer.ack = 0;
+    assert(!inject(peer));
+    peer.ack = read_ip().seq + 1;
+    peer.seq++;
+    peer.flags = FP_ACK;
+    assert(!inject(peer));
+    op_pollfd accepting = {.fd = listener, .events = POLLIN};
+    assert(op_poll(&accepting, 1, 1000) > 0);
+    fd = op_accept(listener, NULL, NULL);
+    assert(fd >= 0);
+    fp_access_pump(access_port);
+    strcpy(client->sdwan->peers[0].node, "client-c");
+    assert(inject(peer));
+    fp_access_pump(access_port);
+    closing = (op_pollfd){.fd = fd, .events = POLLIN};
+    assert(op_poll(&closing, 1, 1000) > 0 && recv(fd, packet, 1, 0) == 0);
+    strcpy(client->sdwan->peers[0].node, "client-b");
+    op_close(fd);
+    op_close(listener);
+
+    /* A refused loopback connect must not leave the peer hanging. */
+    peer.sport++;
+    peer.flags = FP_SYN;
+    peer.ack = 0;
+    assert(!inject(peer));
+    peer.ack = read_ip().seq + 1;
+    peer.seq++;
+    peer.flags = FP_ACK;
+    assert(!inject(peer));
+    fp_segment rst = read_ip();
+    assert(rst.flags == (FP_RST|FP_ACK) && rst.seq == peer.ack && rst.ack == peer.seq);
+}
+
+static void echo_request(void) {
+    /* Odd payload length checks the final checksum byte. */
+    uint8_t request[] = {69,0,0,31,0,1,64,0,64,1,38,219,10,0,0,2,10,0,0,1,
+                         8,0,231,243,1,2,3,4,5,6,7};
+    uint8_t response[] = {69,0,0,31,0,1,64,0,64,1,38,219,10,0,0,1,10,0,0,2,
+                          0,0,239,243,1,2,3,4,5,6,7};
+    request[30] ^= 1;
+    assert(fp_ip_write(&client->ip_port, client->sdwan, request, sizeof(request)));
+    request[30] ^= 1;
+    assert(!fp_ip_write(&client->ip_port, client->sdwan, request, sizeof(request)));
+    assert(fp_ip_read(&client->ip_port, client->sdwan, packet) == sizeof(response));
+    assert(!memcmp(response, packet, sizeof(response)));
+    assert(fp_ip_write(&client->ip_port, client->sdwan, response, sizeof(response)));
+    assert(!fp_ip_write(&client->ip_port, client->sdwan, request, sizeof(request)));
+    strcpy(client->sdwan->peers[0].node, "client-c");
+    assert(!fp_ip_read(&client->ip_port, client->sdwan, packet));
+    strcpy(client->sdwan->peers[0].node, "client-b");
+}
+
+static void managed_services(fastp2p_config *cfg, json_object *j) {
+    op_socket udp = fp_access_listener(1, 0);
+    assert(udp >= 0);
+    assert(!fastp2p_client_create(cfg, &client));
+    json_object *peer = json_object_array_get_idx(op_get(j, "Peers"), 0);
+    json_object_object_add(peer, "Userspace", json_tokener_parse("[\"udp:0\"]"));
+    assert(fp_client_sdwan_config(client, j));
+    json_object_object_add(peer, "Userspace", json_tokener_parse("[\"udp:*\",\"tcp:22\"]"));
+    assert(!fp_client_sdwan_config(client, j));
+    fp_access_config rules = {0};
+    assert(!fp_access_add(&rules, FP_ACCESS_SOCKS, "1080"));
+    rules.rules[0].port = 0;
+    access_port = fp_access_open(client, &rules);
+    assert(access_port);
+    client->running = 1;
+    echo_request();
+    fp_segment s = {.udp = true, .src = 0x0a000002, .dst = 0x0a000001, .sport = 35500,
+                    .dport = socket_port(udp), .data = (const uint8_t *)"udp", .length = 3};
+    op_addr from[2] = {0};
+    for (int i = 0; i < 2; ++i) {
+        s.sport = 35500 + i;
+        s.length = i ? 0 : 3;
+        assert(!inject(s));
+        op_pollfd poll = {.fd = udp, .events = POLLIN};
+        assert(op_poll(&poll, 1, 1000) > 0);
+        from[i].len = sizeof(from[i].u);
+        assert(op_recvfrom(udp, packet, sizeof(packet), 0, &from[i].u.sa, &from[i].len) == (op_ssize)s.length);
+        assert(!memcmp(packet, s.data, s.length));
+    }
+    assert(op_addr_port(&from[0]) != op_addr_port(&from[1]));
+    for (int i = 1; i >= 0; --i) {
+        int n = i ? 0 : 3;
+        assert(op_sendto(udp, "udp", n, 0, &from[i].u.sa, from[i].len) == n);
+        fp_segment reply = read_ip();
+        assert(reply.udp && reply.sport == s.dport && reply.dport == 35500 + i);
+        assert(reply.length == (size_t)n && !memcmp(reply.data, "udp", n));
+    }
+    json_object_object_del(peer, "Userspace");
+    char detail[128] = {0};
+    assert(!fp_client_sdwan_reconfigure(client, j, detail, sizeof(detail)));
+    assert(inject(s));
+    fp_access_pump(access_port);
+    assert(!fp_ip_read(&client->ip_port, client->sdwan, packet));
+    op_close(udp);
+    fastp2p_client_destroy(client);
+    fp_access_close(access_port);
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     fastp2p_config cfg = {.struct_size = sizeof(cfg), .abi_version = FASTP2P_ABI_VERSION,
@@ -338,6 +500,13 @@ int main(void) {
     assert(fp_access_add(&rules, FP_ACCESS_TCP, "1080:client-b:80"));
     assert(!fp_access_add(&rules, FP_ACCESS_TCP, "8080:10.0.0.2:80"));
     assert(!fp_access_add(&rules, FP_ACCESS_UDP, "8080:client-b:53"));
+    op_socket listener = fp_access_listener(0, 0);
+    assert(listener >= 0);
+    char spec[64];
+    snprintf(spec, sizeof(spec), "client-b:%u", socket_port(listener));
+    assert(fp_access_allow(&rules, false, "client-b:1080"));
+    assert(!fp_access_allow(&rules, false, spec));
+    assert(fp_access_allow(&rules, false, spec));
     for (unsigned i=0;i<rules.count;++i)
         rules.rules[i].port = 0;
     access_port = fp_access_open(client, &rules);
@@ -361,6 +530,7 @@ int main(void) {
     fast_retransmit();
     reverse_window();
     datagrams();
+    inbound(listener);
     fd = local_socket(fp_access_port(access_port, 1), 0);
     fp_segment s = read_ip();
     assert(s.flags == FP_SYN);
@@ -370,8 +540,9 @@ int main(void) {
     fp_access_pump(access_port);
     assert(recv(fd, packet, 1, 0) <= 0);
     close(fd);
-    json_object_put(j);
     fastp2p_client_destroy(client);
     fp_access_close(access_port);
+    managed_services(&cfg, j);
+    json_object_put(j);
     return 0;
 }
