@@ -21,7 +21,9 @@ parser = argparse.ArgumentParser()
 parser.add_argument("library", type=Path)
 parser.add_argument("gateway", type=Path, help="path to a local fastp2p-gateway binary")
 parser.add_argument("--idle", type=int, default=0, help="extra low-power idle seconds")
+parser.add_argument("--vpn", action="store_true", help="use fresh gateway-issued host routes")
 args = parser.parse_args()
+
 sdk = C.CDLL(str(args.library.resolve()))
 gateway = args.gateway.resolve()
 ptr = C.c_void_p
@@ -157,6 +159,21 @@ class PacketPort:
         return 0
 
 
+def install(c, peer):
+    deadline = time.monotonic() + 12
+    while not snapshot(c)["installPending"]:
+        if time.monotonic() > deadline:
+            raise TimeoutError("no mobile topology")
+        check(sdk.fastp2p_client_step(c, 30))
+    status = snapshot(c)
+    assert status["admitted"] and not status["ipReady"] and status["routes"] == [peer + "/32"]
+    epoch = status["routeEpoch"]
+    assert sdk.fastp2p_client_confirm_routes(c, C.c_uint64(epoch - 1), 1) == -3
+    check(sdk.fastp2p_client_confirm_routes(c, C.c_uint64(epoch), 1))
+    assert snapshot(c)["ipReady"] and not snapshot(c)["installPending"]
+    print("PASS fresh host routes and stale completion rejection", epoch, flush=True)
+
+
 def packet_test(config):
     ports = [PacketPort(), PacketPort()]
     clients = []
@@ -168,13 +185,20 @@ def packet_test(config):
             cfg["network"]["Node"] = names[i]
             cfg["sdwan"] = dict(Subnet="10.78.0.0/24", Address=ips[i],
                                 Peers=[dict(Node=names[1-i], Address=ips[1-i])])
+            if args.vpn:
+                del cfg["sdwan"]
             c = ptr()
             check(create(json.dumps(cfg).encode(), None, None, None, None, C.byref(c)))
             clients.append(c)
+            if args.vpn:
+                check(sdk.fastp2p_client_set_enrollment_seed(c, os.urandom(32), C.c_size_t(32)))
+                check(sdk.fastp2p_client_enable_mobile_vpn(c))
             check(sdk.fastp2p_client_set_ip_io(c, port.read, port.write, None))
             check(mobile(c, 1, 1))
             check(sdk.fastp2p_client_start(c))
             online(c)
+            if args.vpn:
+                install(c, ips[1-i])
             status = snapshot(c)
             assert status["ipReady"] and not status["tunActive"]
             assert status["localIP"] == ips[i] and ips[1-i] + "/32" in status["routes"]
@@ -184,6 +208,8 @@ def packet_test(config):
                 assert not snapshot(clients[0])["ipReady"]
                 check(mobile(clients[0], gen, 7))
                 online(clients[0])
+                if args.vpn:
+                    install(clients[0], ips[1])
             for i in (0, 1):
                 hdr = bytes.fromhex("450000300001000040110000")
                 hdr += socket.inet_aton(ips[i]) + socket.inet_aton(ips[1-i])
@@ -276,6 +302,11 @@ with tempfile.TemporaryDirectory(prefix="mobile-loopback-") as tmp:
     try:
         subprocess.run([gateway, "init", "-dir", "data", "-host", "127.0.0.1", "-listen", "127.0.0.1"],
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if args.vpn:
+            devices = [{"node": "mobilePhoneA", "address": "10.78.0.1"},
+                       {"node": "mobilePhoneB", "address": "10.78.0.2", "routes": ["10.55.0.0/24"]}]
+            plan = dict(revision=1, subnet="10.78.0.0/24", mode="mesh", devices=devices)
+            Path("data/overlay.json").write_text(json.dumps({"home": plan}))
         with subprocess.Popen([gateway, "serve", "-config", "data/gateway.json"],
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as server:
             try:

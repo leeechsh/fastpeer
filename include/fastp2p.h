@@ -190,6 +190,14 @@ enum {
     FASTP2P_MOBILE_SUSPENDED = 8u
 };
 FASTP2P_API int fastp2p_client_set_mobile_state(fastp2p_client *, uint64_t generation, unsigned flags);
+/* Opt into session-scoped gateway routes after setting the seed, before
+ * start. Only peer IPv4 /32s are accepted. Observe the epoch after step;
+ * install the corresponding snapshot routes, then confirm on the owner.
+ * A changed epoch invalidates any previous asynchronous completion. */
+FASTP2P_API int fastp2p_client_enable_mobile_vpn(fastp2p_client *);
+FASTP2P_API uint64_t fastp2p_client_route_epoch(const fastp2p_client *);
+FASTP2P_API int fastp2p_client_confirm_routes(fastp2p_client *, uint64_t epoch, int installed);
+
 /* The only cross-thread operation. Publish the client after mobile setup.
  * Stop and join all producers before destroy. Wakes may coalesce. */
 FASTP2P_API int fastp2p_client_wake(fastp2p_client *);

@@ -12,3 +12,4 @@ dist/
 
 /android/.gradle/
 /android/app/.cxx/
+/android/mobile/.cxx/

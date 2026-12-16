@@ -17,7 +17,7 @@ typedef struct {
     fp_rule_update *rule_update;
     int receiving_config;
     int callback_failed;
-    int restart_requested;
+    int restart_requested, mobile_vpn;
 } binding;
 
 enum { STEP_RESTART_REQUESTED = 1 };
@@ -297,7 +297,7 @@ JNIEXPORT jint JNICALL Java_top_fastp2p_cclient_NativeClient_start(JNIEnv *env, 
     binding *b = (binding *)(intptr_t)handle;
     if (!b)
         return FASTP2P_EINVAL;
-    (void)bind_config(env, b);
+    if (!b->mobile_vpn) (void)bind_config(env, b);
     return fastp2p_client_start(b->client);
 }
 
@@ -415,4 +415,28 @@ JNIEXPORT jstring JNICALL Java_top_fastp2p_cclient_NativeClient_version(JNIEnv *
 JNIEXPORT jstring JNICALL Java_top_fastp2p_cclient_NativeClient_bootstrap(JNIEnv *env, jclass cls) {
     (void)cls;
     return utf8_to_jstring(env, fastp2p_default_gateway());
+}
+
+JNIEXPORT jint JNICALL Java_top_fastp2p_cclient_NativeClient_enableMobileVpn(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls;
+    binding *b = (binding *)(intptr_t)handle;
+    if (!b) return FASTP2P_EINVAL;
+    int rc = fastp2p_client_enable_mobile_vpn(b->client);
+    b->mobile_vpn = !rc;
+    return rc;
+}
+
+JNIEXPORT jlong JNICALL Java_top_fastp2p_cclient_NativeClient_routeEpoch(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls;
+    binding *b = (binding *)(intptr_t)handle;
+    return b ? (jlong)fastp2p_client_route_epoch(b->client) : 0;
+}
+
+JNIEXPORT jint JNICALL Java_top_fastp2p_cclient_NativeClient_confirmRoutes(
+        JNIEnv *env, jclass cls, jlong handle, jlong epoch, jboolean installed) {
+    (void)env; (void)cls;
+    binding *b = (binding *)(intptr_t)handle;
+    return b ? fastp2p_client_confirm_routes(b->client, (uint64_t)epoch, installed) : FASTP2P_EINVAL;
 }

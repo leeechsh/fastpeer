@@ -11,6 +11,9 @@ final class NativeClient {
     static native int probePeer(long handle, String peer);
     static native int mobileState(long handle, long generation, int flags);
     static native int wake(long handle);
+    static native int enableMobileVpn(long handle);
+    static native long routeEpoch(long handle);
+    static native int confirmRoutes(long handle, long epoch, boolean installed);
     static native int start(long handle);
     static native int attachSdwanTun(long handle, int fd);
     static native int replaceSdwanTun(long handle, int fd);

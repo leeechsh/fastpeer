@@ -1,0 +1,59 @@
+plugins { id 'com.android.application' }
+
+def depsBase = providers.gradleProperty('fastp2pDepsBase').orElse(
+        System.getenv('FASTP2P_DEPS_BASE') ?: "${System.getProperty('user.home')}/fastp2p-dev/cross/prefix").get()
+
+
+android {
+    namespace 'top.fastp2p.cclient'
+    compileSdk 36
+    buildToolsVersion '36.0.0'
+    ndkVersion '30.0.16248370'
+    defaultConfig {
+        applicationId 'cc.cslee.fastpeer'
+        minSdk 28
+        targetSdk 36
+        versionName file("../../ui/VERSION").text.trim()
+        versionCode versionName.tokenize('.').collect { it as int }.inject(0) { acc, n -> acc * 100 + n }
+        testInstrumentationRunner 'top.fastp2p.cclient.MobileInstrumentation'
+        ndk { abiFilters 'arm64-v8a', 'x86_64' }
+        externalNativeBuild {
+            cmake {
+                cFlags '-Os', '-g0'
+                arguments '-DANDROID_STL=none', '-DFASTP2P_BUILD_SHARED=ON',
+                        '-DFASTP2P_BUILD_CLI=OFF', '-DBUILD_TESTING=OFF', "-DFASTP2P_DEPS_BASE=${depsBase}"
+                targets 'fastp2p_jni'
+            }
+        }
+    }
+    externalNativeBuild {
+        cmake { path '../../CMakeLists.txt'; version '3.31.6' }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_11
+        targetCompatibility JavaVersion.VERSION_11
+    }
+    sourceSets.main.java {
+        srcDirs 'src/main/java', '../app/src/main/java'
+        include '**/Mobile*.java', '**/NativeClient.java', '**/UnderlayNetwork.java',
+                '**/Bootstrap.java', '**/SecretStore.java', '**/TrustStore.java'
+    }
+    packaging { jniLibs { useLegacyPackaging true } }
+}
+
+def noticeOutput = layout.buildDirectory.dir('generated/native-notices')
+def nativeNotices = tasks.register('copyNativeNotices', Sync) {
+    outputs.upToDateWhen { false }
+    into noticeOutput
+    from('../../LICENSE') { into 'licenses'; rename { 'fastp2p-LICENSE' } }
+    from('../../THIRD_PARTY.md') { into 'licenses' }
+    def versions = new groovy.json.JsonSlurper().parse(file('../../deps.lock.json'))
+    versions.each { name, entry ->
+        def license = entry.license ?: (name == 'openssl' ? 'LICENSE.txt' : 'COPYING')
+        from(new File(new File(depsBase).parentFile, "sources/${name}-${entry.version}/${license}")) {
+            into 'licenses'; rename { "${name}-${new File(license).name}" }
+        }
+    }
+}
+android.sourceSets.main.assets.srcDir(noticeOutput)
+tasks.named('preBuild').configure { dependsOn nativeNotices }

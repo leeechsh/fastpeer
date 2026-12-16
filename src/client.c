@@ -815,6 +815,8 @@ struct fastp2p_client {
         unsigned flags;
         bool paused;
         bool wake_ready;
+        bool vpn, admitted, installed, pending;
+        uint64_t revision, epoch;
         int wake[2];
     } mobile;
     uint64_t token, node_id, reconnect_at, last_rx, heartbeat_at, heartbeat_sent;
@@ -1123,7 +1125,7 @@ static bool network_ready(const fastp2p_client *c) {
 /* Do not advertise or acknowledge a usable local data path during a TUN
  * outage. An explicit host port can deliver without any system interface. */
 static bool ip_ready(const fastp2p_client *c) {
-    return network_ready(c) && fp_ip_attached(&c->ip_port, c->sdwan);
+    return network_ready(c) && (!c->mobile.vpn || c->mobile.installed) && fp_ip_attached(&c->ip_port, c->sdwan);
 }
 
 static void connect_gateway(fastp2p_client *);
@@ -18457,6 +18459,8 @@ static int rule_json_matches_slot(const fastp2p_client *c, const app *a, json_ob
                                  user, password);
 }
 static void apply_rule(fastp2p_client *c, json_object *j) {
+    if (c->mobile.vpn)
+        return;
     uint64_t src = op_integer(j, "srcPort"), dst = op_integer(j, "dstPort");
     const char *raw_underlay = op_string(j, "UnderlayProtocol");
     int transport_tcp = (op_integer(j, "punchPriority") & 2) != 0 ||
@@ -19225,6 +19229,8 @@ static void control_message(fastp2p_client *c, uint16_t main, uint16_t sub, cons
         }
     } else if (main == 6 && sub == 7) {
         c->report_ok = 1;
+        if (c->mobile.vpn && op_integer(j, "member") == 1)
+            c->mobile.admitted = true;
         learn_cgn_hint(c, j);
         if (c->login_ok) {
             c->sdwan_report_at = 0;
@@ -28252,6 +28258,8 @@ static void report_client(fastp2p_client *c) {
     op_ju(j, "publicUDP", has_udp_listener(c));
     report_port_mapping(c, j);
     op_ju(j, "configPush", c->config_handler != NULL);
+    if (c->mobile.vpn)
+        op_ju(j, "volatileRoutes", 1);
 #if defined(__ANDROID__)
     int android_sdwan = c->config_handler &&
                         (fp_ip_external(&c->ip_port) || c->config_handler != client_config_apply);
@@ -28367,6 +28375,14 @@ static int tunnel_survives_gateway_reconnect(const fastp2p_client *c, int index)
     return 0;
 }
 static void close_gateway(fastp2p_client *c) {
+    if (c->mobile.vpn) {
+        /* No cached grant may outlive the gateway session that issued it. */
+        if (c->mobile.revision || c->sdwan)
+            ++c->mobile.epoch;
+        c->mobile.revision = 0;
+        c->mobile.installed = c->mobile.pending = c->mobile.admitted = false;
+        fp_client_sdwan_disable(c);
+    }
     if (c->sdwan) {
         unsigned dropped = fp_net_clear(&c->sdwan->backlog);
         c->discarded += dropped;
@@ -33616,6 +33632,87 @@ int fp_client_start(fastp2p_client *c, int retry_gateway_dns) {
     }
     return FASTP2P_OK;
 }
+/* Never install a default route, DNS, LAN routes or listeners from a mobile
+ * configuration push. Parse a private copy, preserving the transport choice. */
+static int mobile_config(const char *fields, uint64_t revision, void *user) {
+    fastp2p_client *c = user;
+    if (!revision || !fields || revision < c->mobile.revision)
+        return FASTP2P_EINVAL;
+    json_object *root = json_tokener_parse(fields), *net = NULL;
+    if (!root || !json_object_object_get_ex(root, "sdwan", &net)) {
+        json_object_put(root);
+        return FASTP2P_EINVAL;
+    }
+    if (revision == c->mobile.revision) {
+        json_object_put(root);
+        return c->mobile.pending ? 1 : 0;
+    }
+    ++c->mobile.epoch;
+    c->mobile.revision = revision;
+    c->mobile.installed = c->mobile.pending = false;
+    fp_client_sdwan_disable(c);
+    if (!net) {
+        json_object_put(root);
+        return FASTP2P_OK;
+    }
+    json_object *peers = op_get(net, "Peers");
+    int rc = FASTP2P_EINVAL;
+    if (json_object_is_type(net, json_type_object) &&
+        json_object_is_type(peers, json_type_array) &&
+        json_object_array_length(peers) <= FP_SDWAN_MAX_PEERS) {
+        json_object_object_del(net, "LocalRoutes");
+        json_object_object_del(net, "DNS");
+        for (size_t i = 0; i < json_object_array_length(peers); ++i) {
+            json_object *peer = json_object_array_get_idx(peers, i);
+            if (json_object_is_type(peer, json_type_object))
+                json_object_object_del(peer, "Routes");
+        }
+        rc = fp_client_sdwan_config(c, net);
+    }
+    json_object_put(root);
+    if (rc) {
+        c->mobile.revision = 0;
+        return rc;
+    }
+    c->mobile.admitted = c->mobile.pending = true;
+    c->sdwan_report_at = 0;
+    return 1; /* Only the OS adapter can acknowledge actual installation. */
+}
+
+int fastp2p_client_enable_mobile_vpn(fastp2p_client *c) {
+    if (!c || c->running || c->stepping || c->in_callback || c->sdwan ||
+        !c->host_enroll_key || c->mobile.paused)
+        return FASTP2P_ESTATE;
+    c->mobile.vpn = true;
+    c->auto_port_mapping = 0;
+    return fastp2p_client_set_config_handler(c, mobile_config, c);
+}
+
+uint64_t fastp2p_client_route_epoch(const fastp2p_client *c) {
+    return c ? c->mobile.epoch : 0;
+}
+
+int fastp2p_client_confirm_routes(fastp2p_client *c, uint64_t epoch, int installed) {
+    if (!c || !c->mobile.pending || c->mobile.epoch != epoch || !c->login_ok ||
+        c->stepping || c->in_callback || !c->sdwan ||
+        (installed && !fp_ip_attached(&c->ip_port, c->sdwan)))
+        return FASTP2P_ESTATE;
+    c->mobile.pending = false;
+    c->mobile.installed = installed != 0;
+    json_object *ack = json_object_new_object();
+    op_ju(ack, "revision", c->mobile.revision);
+    op_ju(ack, "error", !installed);
+    op_js(ack, "state", installed ? "applied" : "failed");
+    int rc = ws_json(c, 6, 8, ack);
+    json_object_put(ack);
+    if (!installed) {
+        fp_client_sdwan_disable(c);
+        c->mobile.revision = 0;
+        ++c->mobile.epoch;
+    }
+    return rc ? FASTP2P_EIO : FASTP2P_OK;
+}
+
 static int stop_transport(fastp2p_client *, bool);
 
 static bool mobile_offline(unsigned flags) {
@@ -34797,6 +34894,11 @@ int fastp2p_client_snapshot(const fastp2p_client *c, char *buf, size_t cap, size
     op_ju(root, "schema", 1);
     op_ju(root, "state", c->state);
     op_ju(root, "gatewayOnline", c->running && c->login_ok);
+    op_ju(root, "routeEpoch", c->mobile.epoch);
+    op_ju(root, "revision", c->mobile.revision);
+    op_ju(root, "admitted", c->mobile.admitted);
+    op_ju(root, "installPending", c->mobile.pending);
+    op_js(root, "node", c->login_ok ? c->node : "");
     op_ju(root, "pathGeneration", c->mobile.generation);
     op_ju(root, "mobileFlags", c->mobile.flags);
     op_ju(root, "paused", c->mobile.paused);
@@ -34806,6 +34908,11 @@ int fastp2p_client_snapshot(const fastp2p_client *c, char *buf, size_t cap, size
     op_js(root, "relayEnrollment", c->enroll_error ? "error" :
           c->auto_site && !c->refresh_ticket ? "ticket" : c->enroll_next ? "pending" : "unknown");
     fp_ui_add_network_status(c, root);
+    if (!c->sdwan) {
+        op_ju(root, "networkReady", 0);
+        op_ju(root, "ipReady", 0);
+        op_ju(root, "tunActive", 0);
+    }
     json_object_object_add(root, "routes", routes);
     uint32_t address = 0;
     if (fastp2p_client_ip_state(c, &address) & FASTP2P_NETWORK_READY) {

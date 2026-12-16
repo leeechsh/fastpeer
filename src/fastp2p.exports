@@ -29,3 +29,6 @@ _fastp2p_client_probe_peer
 _fastp2p_client_snapshot
 _fastp2p_client_set_mobile_state
 _fastp2p_client_wake
+_fastp2p_client_enable_mobile_vpn
+_fastp2p_client_route_epoch
+_fastp2p_client_confirm_routes
