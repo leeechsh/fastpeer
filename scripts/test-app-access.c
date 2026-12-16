@@ -66,14 +66,14 @@ static void take(int fd, const uint8_t *expect, size_t len) {
     assert(!memcmp(buf, expect, len));
 }
 
-static void stream(bool socks) {
+static void stream(bool socks, bool delayed) {
     int fd = local_socket(fp_access_port(access_port, socks ? 0 : 1), 0);
     uint8_t req[] = {5,1,0, 5,1,0,3,8,'c','l','i','e','n','t','-','b',0,80, 'a','b','c'};
     if (socks) {
         assert(send(fd, req, 1, 0) == 1);
         fp_access_pump(access_port);
         assert(send(fd, req + 1, sizeof(req)-1, 0) == sizeof(req)-1);
-    } else {
+    } else if (!delayed) {
         assert(send(fd, "abc", 3, 0) == 3);
     }
     fp_segment syn = read_ip();
@@ -86,6 +86,16 @@ static void stream(bool socks) {
     if (socks)
         take(fd, (uint8_t[]){5,0,5,0,0,1,0,0,0,0,0,0}, 12);
     fp_segment data = read_ip();
+    /* The handshake ACK may precede payload if the local socket is not
+     * readable when the SYN-ACK is processed. Validate both packets. */
+    if (delayed || data.length == 0) {
+        assert(data.flags == FP_ACK && data.length == 0 && data.seq == peer.ack &&
+               data.ack == peer.seq + 1 && data.sport == syn.sport && data.dport == syn.dport);
+        if (delayed)
+            assert(send(fd, "abc", 3, 0) == 3);
+        data = read_ip();
+    }
+    assert(data.sport == syn.sport && data.dport == syn.dport && data.flags == (FP_ACK | FP_PSH));
     assert(data.seq == peer.ack && data.ack == peer.seq + 1 && data.length == 3 &&
            !memcmp(data.data, "abc", 3));
     if (socks) {
@@ -523,8 +533,9 @@ int main(void) {
     assert(send(fd, unknown, sizeof(unknown), 0) == sizeof(unknown));
     take(fd, (uint8_t[]){5,0,5,2,0,1,0,0,0,0,0,0}, 12);
     close(fd);
-    stream(true);
-    stream(false);
+    stream(true, false);
+    stream(false, false);
+    stream(false, true);
     lost_burst();
     reordered();
     fast_retransmit();
