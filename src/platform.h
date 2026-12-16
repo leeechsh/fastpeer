@@ -145,6 +145,12 @@ int op_tcp_tx_metrics(op_socket fd, size_t *out_unsent, size_t *out_cwnd,
                       uint64_t *out_pacing_bps, uint32_t *out_rtt_us);
 int op_tcp_unsent_bytes(op_socket fd, size_t *out_unsent, size_t *out_cwnd);
 int op_tcp_tune_sdwan_sndbuf(op_socket fd, unsigned *cur_sndbuf);
+#ifdef _WIN32
+typedef struct {
+    uint32_t rtt_us, in_flight, send_window, retransmitted, timeouts;
+} op_tcp_progress;
+int op_tcp_read_progress(op_socket fd, op_tcp_progress *out);
+#endif
 int op_address_equal(const struct sockaddr *a, op_socklen alen, const struct sockaddr *b,
                      op_socklen blen);
 int op_poll(op_pollfd *fds, unsigned count, int timeout);

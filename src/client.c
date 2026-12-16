@@ -998,7 +998,12 @@ struct fastp2p_client {
     uint64_t tcp_handoff_at;
     int gateway_prefer_v6;
     int gateway_family_mode;
-    int gateway_fast_fallback;
+    unsigned gateway_retry_ms; /* one-shot override, consumed on close */
+    uint64_t gateway_early_retry_after; /* persists across replacement logins */
+#ifdef _WIN32
+    op_tcp_progress ws_tcp;
+    uint64_t ws_tcp_next, ws_tcp_at;
+#endif
     int families_wanted;
     CURLM *multi;
     fp_site_connection *site;
@@ -28763,6 +28768,28 @@ static int tunnel_survives_gateway_reconnect(const fastp2p_client *c, int index)
     }
     return 0;
 }
+/* A live control stream can fail even while the overlay is healthy. Give
+ * only a previously stable, authenticated stream one early redial. Spread
+ * simultaneous reconnects across devices, without overriding family fallback
+ * or shortening backoff for setup/login errors. Require a full heartbeat
+ * interval and allow at most one early stream retry per minute. */
+static unsigned gateway_stream_retry_ms(const fastp2p_client *c, CURLcode rv, uint64_t now) {
+    if ((rv != CURLE_SEND_ERROR && rv != CURLE_RECV_ERROR) || !c->ws_connected ||
+        !c->login_ok || !c->report_ok || c->stopping || !c->running || c->reconnect_attempt ||
+        !c->ws_connected_at || now < c->ws_connected_at || now - c->ws_connected_at < 15 * NS ||
+        now < c->gateway_early_retry_after)
+        return 0;
+    return 100u + (unsigned)(c->node_id % 251u);
+}
+static uint64_t gateway_retry_delay(fastp2p_client *c) {
+    if (c->gateway_retry_ms) {
+        unsigned ms = c->gateway_retry_ms;
+        c->gateway_retry_ms = 0;
+        return ms * MS;
+    }
+    unsigned shift = c->reconnect_attempt < 5 ? (unsigned)c->reconnect_attempt++ : 5;
+    return ((uint64_t)1 << shift) * NS;
+}
 static void close_gateway(fastp2p_client *c) {
     if (c->sdwan) {
         unsigned dropped = fp_net_clear(&c->sdwan->backlog);
@@ -28813,6 +28840,9 @@ static void close_gateway(fastp2p_client *c) {
     c->path_recheck_at = 0;
     c->ws_connected = 0;
     c->ws_connected_at = 0;
+#ifdef _WIN32
+    c->ws_tcp_at = c->ws_tcp_next = 0;
+#endif
     c->gateway_tcp_probe_v2 = 0;
     c->gateway_tcp_probe_v3 = 0;
     c->gateway_tcp_probe_v4 = 0;
@@ -28852,13 +28882,7 @@ static void close_gateway(fastp2p_client *c) {
                 c->apps[i].peer_lookup_state = 0;
         }
     if (c->running && !c->stopping) {
-        if (c->gateway_fast_fallback) {
-            c->gateway_fast_fallback = 0;
-            c->reconnect_at = mono() + 50 * MS;
-        } else {
-            unsigned shift = c->reconnect_attempt < 5 ? (unsigned)c->reconnect_attempt++ : 5;
-            c->reconnect_at = mono() + ((uint64_t)1 << shift) * NS;
-        }
+        c->reconnect_at = mono() + gateway_retry_delay(c);
         set_state(c, FASTP2P_RECONNECTING, "gateway disconnected; retry scheduled");
         emit_step_context(c);
     }
@@ -28879,7 +28903,7 @@ static void emit_step_context(fastp2p_client *c) {
     fp_tcp_nat_step_stats_reset(&c->tcp_nat);
 }
 static void gateway_retry_next_family(fastp2p_client *c, int allow_fast) {
-    c->gateway_fast_fallback = 0;
+    c->gateway_retry_ms = 0;
     if (!c->gateway_dual) {
         c->gateway_family_mode = 0;
         return;
@@ -28893,7 +28917,7 @@ static void gateway_retry_next_family(fastp2p_client *c, int allow_fast) {
     if (c->gateway_family_mode == 0) {
         c->gateway_family_mode = (failed_fam == OP_FAM_V4) ? 2 : 1;
         c->gateway_prefer_v6 = (c->gateway_family_mode == 2);
-        c->gateway_fast_fallback = allow_fast ? 1 : 0;
+        c->gateway_retry_ms = allow_fast ? 50 : 0;
     } else if (c->gateway_family_mode == 1) {
         c->gateway_family_mode = 2;
         c->gateway_prefer_v6 = 1;
@@ -28917,6 +28941,34 @@ static void gateway_failed(fastp2p_client *c) {
 }
 static void gateway_failed_curl(fastp2p_client *c, CURLcode rv) {
     gateway_retry_next_family(c, 1);
+    if (c->ws_connected && c->login_ok && (rv == CURLE_RECV_ERROR || rv == CURLE_SEND_ERROR)) {
+        const uint64_t now = mono();
+        long os_error = 0;
+        if (c->ws)
+            (void)curl_easy_getinfo(c->ws, CURLINFO_OS_ERRNO, &os_error);
+        c->gateway_retry_ms = gateway_stream_retry_ms(c, rv, now);
+        if (c->gateway_retry_ms)
+            c->gateway_early_retry_after = now + 60 * NS;
+        char note[192];
+        /* The libcurl error buffer may contain a login URL. Only record counters. */
+        snprintf(note, sizeof(note),
+                 "WSS stream failure curl=%d os=%ld age_ms=%" PRIu64 " rx_idle_ms=%" PRIu64
+                 " queued=%zu early_retry_ms=%u",
+                 (int)rv, os_error, now >= c->ws_connected_at ? (now - c->ws_connected_at) / MS : 0,
+                 now >= c->last_rx ? (now - c->last_rx) / MS : 0,
+                 op_buffer_size(&c->ws_tx), c->gateway_retry_ms);
+        fp_client_event(c, note);
+#ifdef _WIN32
+        if (c->ws_tcp_at && now >= c->ws_tcp_at) {
+            snprintf(note, sizeof(note),
+                     "WSS TCP snapshot age_ms=%" PRIu64 " rtt_us=%u flight=%u wnd=%u"
+                     " retrans_bytes=%u timeouts=%u",
+                     (now - c->ws_tcp_at) / MS, c->ws_tcp.rtt_us, c->ws_tcp.in_flight,
+                     c->ws_tcp.send_window, c->ws_tcp.retransmitted, c->ws_tcp.timeouts);
+            fp_client_event(c, note);
+        }
+#endif
+    }
     long http = 0;
     if (c->ws) (void)curl_easy_getinfo(c->ws, CURLINFO_RESPONSE_CODE, &http);
     char message[192];
@@ -31163,7 +31215,7 @@ static void reset_path_nat_caches(fastp2p_client *c, int clear_punch_ports) {
     c->tcp_dq_ip[0] = 0;
     c->gw_v6_probe_dead_until = 0;
     c->gateway_family_mode = 0;
-    c->gateway_fast_fallback = 0;
+    c->gateway_retry_ms = 0;
     c->udp_pool_witness_count = 0;
     memset(c->mapping_retry, 0, sizeof(c->mapping_retry));
     c->cgn_hop_calibrated = 0;
@@ -34216,6 +34268,15 @@ int fastp2p_client_step(fastp2p_client *c, unsigned wait_ms) {
         c->reconnect_at = 0;
         connect_gateway(c);
     }
+#ifdef _WIN32
+    /* Winsock may discard TCP_INFO before curl reports a stream failure.
+     * Keep just one sample, local to this WSS and never sent to the gateway. */
+    if (c->ws_connected && c->login_ok && now >= c->ws_tcp_next) {
+        c->ws_tcp_next = now + 2 * NS;
+        if (!op_tcp_read_progress((op_socket)c->ws_socket, &c->ws_tcp))
+            c->ws_tcp_at = now;
+    }
+#endif
     if (c->ws && c->ws_connected && c->login_ok && now - c->heartbeat_at >= 15 * NS)
         send_heartbeat(c);
     if (c->ws && c->ws_connected && c->login_ok && now - c->last_rx > 45 * NS)

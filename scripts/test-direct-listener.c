@@ -1177,7 +1177,75 @@ static void test_diagnostic_frame(opq *dial, uint16_t remote) {
     free(c);
 }
 
+static void test_gateway_stream_recovery(void) {
+    fastp2p_client *c = calloc(1, sizeof(*c));
+    assert(c);
+    c->ws_connected_at = 20 * NS;
+    c->ws_connected = c->login_ok = c->report_ok = c->running = 1;
+    c->node_id = 250;
+    assert(!gateway_stream_retry_ms(c, CURLE_RECV_ERROR, 35 * NS - 1));
+    assert(gateway_stream_retry_ms(c, CURLE_RECV_ERROR, 35 * NS) == 350);
+    assert(!gateway_stream_retry_ms(c, CURLE_RECV_ERROR, NS));
+    c->gateway_early_retry_after = 100 * NS;
+    assert(!gateway_stream_retry_ms(c, CURLE_RECV_ERROR, 100 * NS - 1));
+    assert(gateway_stream_retry_ms(c, CURLE_RECV_ERROR, 100 * NS) == 350);
+    c->gateway_early_retry_after = 0;
+    assert(!gateway_stream_retry_ms(c, CURLE_OPERATION_TIMEDOUT, 80 * NS));
+    assert(!gateway_stream_retry_ms(c, CURLE_SSL_CONNECT_ERROR, 80 * NS));
+    c->login_ok = 0;
+    assert(!gateway_stream_retry_ms(c, CURLE_RECV_ERROR, 80 * NS));
+    c->login_ok = 1;
+    c->report_ok = 0;
+    assert(!gateway_stream_retry_ms(c, CURLE_SEND_ERROR, 80 * NS));
+    c->report_ok = c->stopping = 1;
+    assert(!gateway_stream_retry_ms(c, CURLE_SEND_ERROR, 80 * NS));
+    c->stopping = 0;
+    assert(gateway_stream_retry_ms(c, CURLE_SEND_ERROR, 80 * NS) == 350);
+    c->node_id = 251;
+    c->gateway_retry_ms = gateway_stream_retry_ms(c, CURLE_RECV_ERROR, 80 * NS);
+    assert(gateway_retry_delay(c) == 100 * MS);
+    assert(!c->gateway_retry_ms && !c->reconnect_attempt);
+    for (unsigned i = 0; i < 8; ++i) {
+        assert(gateway_retry_delay(c) == (NS << (i > 5 ? 5 : i)));
+        assert(!gateway_stream_retry_ms(c, CURLE_SEND_ERROR, 80 * NS));
+    }
+    c->gateway_dual = 1;
+    c->login_ok = 0;
+    gateway_retry_next_family(c, 1);
+    assert(gateway_retry_delay(c) == 50 * MS);
+    assert(!c->gateway_retry_ms);
+
+    /* Replay both observed failures through cleanup without network I/O. */
+    c->gateway_dual = c->reconnect_attempt = 0;
+    c->node_id = 251;
+    c->tunnels[0].state = T_ACTIVE;
+    c->tunnels[0].relay_link = -1;
+    c->tunnels[0].transport = FASTP2P_TRANSPORT_QUIC;
+    c->tunnels[0].keyed = c->tunnels[0].key_acked = c->tunnels[0].cert_checked = 1;
+    for (unsigned i = 0; i < 2; ++i) {
+        uint64_t begin = mono();
+        if (begin <= 24 * NS)
+            break; /* machine just booted, synthetic boundary tests above still run */
+        c->ws_connected_at = begin - 24 * NS;
+        c->last_rx = begin - 21776 * MS;
+        c->login_ok = c->report_ok = c->ws_connected = 1;
+        c->reports.until = begin + NS;
+        gateway_failed_curl(c, i ? CURLE_SEND_ERROR : CURLE_RECV_ERROR);
+        assert(c->state == FASTP2P_RECONNECTING && !c->ws_connected && !c->reports.until);
+        assert(tunnel_ready(&c->tunnels[0]));
+        uint64_t delay = i ? NS : 100 * MS;
+        assert(c->reconnect_at >= begin + delay && c->reconnect_at <= mono() + delay);
+        assert(c->gateway_early_retry_after >= begin + 60 * NS || i == 1);
+    }
+    c->reconnect_attempt = 0;
+    uint64_t normal = mono();
+    gateway_failed_curl(c, CURLE_COULDNT_CONNECT);
+    assert(c->reconnect_at >= normal + NS && c->reconnect_attempt == 1);
+    free(c);
+}
+
 int main(void) {
+    test_gateway_stream_recovery();
     test_direct_recovery();
     test_filtered_egress_and_path_preference();
     test_provider_capacity();

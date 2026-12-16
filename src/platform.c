@@ -482,19 +482,38 @@ int op_tcp_tx_metrics(op_socket fd, size_t *out_unsent, size_t *out_cwnd,
 int op_tcp_unsent_bytes(op_socket fd, size_t *out_unsent, size_t *out_cwnd) {
     return op_tcp_tx_metrics(fd, out_unsent, out_cwnd, NULL, NULL);
 }
+#if defined(_WIN32) && defined(SIO_TCP_INFO)
+static int win_tcp_snapshot(op_socket fd, TCP_INFO_v0 *info) {
+    DWORD version = 0, bytes = 0;
+    memset(info, 0, sizeof(*info));
+    return WSAIoctl((SOCKET)fd, SIO_TCP_INFO, &version, sizeof(version), info, sizeof(*info),
+                    &bytes, NULL, NULL) == 0 && bytes >= sizeof(*info);
+}
+#endif
+#ifdef _WIN32
+int op_tcp_read_progress(op_socket fd, op_tcp_progress *out) {
+#if defined(SIO_TCP_INFO)
+    TCP_INFO_v0 info;
+    if (fd < 0 || !out || !win_tcp_snapshot(fd, &info))
+        return -1;
+    *out = (op_tcp_progress){info.RttUs, info.BytesInFlight, info.SndWnd,
+                             info.BytesRetrans, info.TimeoutEpisodes};
+    return 0;
+#else
+    (void)fd;
+    (void)out;
+    return -1;
+#endif
+}
+#endif
 int op_tcp_tune_sdwan_sndbuf(op_socket fd, unsigned *cur_sndbuf) {
     if (fd < 0 || !cur_sndbuf)
         return -1;
 #if defined(_WIN32)
     unsigned target = 65536u;
 #if defined(SIO_TCP_INFO)
-    DWORD version = 0;
     TCP_INFO_v0 info;
-    DWORD bytes = 0;
-    memset(&info, 0, sizeof(info));
-    if (WSAIoctl((SOCKET)fd, SIO_TCP_INFO, &version, sizeof(version), &info, sizeof(info), &bytes,
-                 NULL, NULL) == 0 &&
-        bytes >= sizeof(info) && info.Cwnd > 0) {
+    if (win_tcp_snapshot(fd, &info) && info.Cwnd > 0) {
         uint64_t calc = (uint64_t)info.Cwnd * 2u + 32768u;
         if (calc < 49152u)
             calc = 49152u;
