@@ -77,7 +77,7 @@ curl --proxy socks5h://127.0.0.1:1080 http://10.10.10.40:8080/
 | --- | --- |
 | 0.3.0 | 支持多站点切换、节点中继和共享 QUIC 通道。旧版提供者最多支持 4 组配对 |
 | [0.3.1](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.3.1/ui/releases/0.3.1.md) | 遇到 Fake-IP 或多个公网出口时，用打洞所用的 UDP 套接字复核映射。节点中继按需配对，有其他可用路径时可在空闲 45 秒后释放配对。配合网关 1.10.0 及以上版本可调至最多 64 组，实际负载取决于带宽和 CPU |
-| 0.4.0（主线） | 可切换 TUN 和无 TUN 模式，应用可通过 SOCKS5 或本地端口转发访问对端 |
+| [0.4.0](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.4.0/ui/releases/0.4.0.md) | 可切换 TUN 和无 TUN 模式，应用可通过 SOCKS5 或本地端口转发访问对端 |
 
 安装版本以[正式发布页](https://github.com/leeechsh/fastpeer/releases/latest)为准。测试版与正式版可能使用相同版本号，已安装同版本测试包的设备需手动安装正式包。自行编译时请检出相应标签，`main` 的代码可能与发布版本不同。
 

@@ -77,7 +77,7 @@ A private site may be ready first. Clients can switch between sites as availabil
 | --- | --- |
 | 0.3.0 | Multiple sites, relay nodes, and shared QUIC connections. Providers on this version support up to four pairs |
 | [0.3.1](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.3.1/ui/releases/0.3.1.md) | Rechecks mappings on the UDP punch socket when DNS returns a Fake-IP or the network has multiple public addresses. Pairs on demand and can release a pair after 45 idle seconds if another path is available. With gateway 1.10.0 or later, providers can accept up to 64 configured pairs, subject to CPU and bandwidth |
-| 0.4.0 (main) | Switch between TUN and no-TUN modes. Apps can reach peers through SOCKS5 or local TCP and UDP forwards |
+| [0.4.0](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.4.0/ui/releases/0.4.0.md) | Switch between TUN and no-TUN modes. Apps can reach peers through SOCKS5 or local TCP and UDP forwards |
 
 Check the [release page](https://github.com/leeechsh/fastpeer/releases/latest) for the version the installer serves. If a test build shares the same version number, install the official package manually. To build a release yourself, check out its tag. The source on `main` can differ from a release.
 
