@@ -1055,6 +1055,12 @@ struct fastp2p_client {
 #endif
     sdwan_lan_probe sdwan_probes[SDWAN_LAN_PROBE_SLOTS];
     uint64_t sdwan_report_at;
+    struct {
+        uint64_t request, seq, since, until, full_at, sent_at, checked_at, retry_at, revision;
+        uint64_t forwarded, probes;
+        unsigned peers;
+        int active, central;
+    } reports;
     uint64_t sdwan_retry_at, sdwan_retry_delay;
     uint64_t relay_neg_cache_until;
     uint8_t relay_neg_cache_streak;
@@ -3524,6 +3530,7 @@ static void close_tunnel(fastp2p_client *c, int index, const char *reason) {
                     if (p->app_index != i || strcmp(p->node, t->peer))
                         continue;
                     p->failure_at = mono();
+                    c->sdwan->report_event = 1;
                     p->last_failure = peer_absent ? "offline" :
                         !strcmp(reason, "peer heartbeat timed out") ? "heartbeat" :
                         !strcmp(reason, "TCP tunnel closed") ? "tcp_closed" :
@@ -18319,20 +18326,18 @@ static mesh_choice mesh_choose(const fastp2p_client *, int, const app *, uint64_
 static void ui_mesh_traffic(const fastp2p_client *, unsigned, json_object *, uint64_t);
 static void ui_node_provider(const fastp2p_client *, json_object *, uint64_t);
 
-static void report_diagnostics(const fp_sdwan_peer *, const tunnel *, uint64_t, json_object *);
-static void report_sdwan(fastp2p_client *c, uint64_t now) {
+static void report_diagnostics(const fp_sdwan_peer *, const tunnel *, uint64_t, json_object *,
+                               int, uint64_t, uint64_t);
+static void write_traffic(const fp_route_stats *, fp_route_kind, const char *, const char *,
+                          const char *, json_object *, uint64_t);
+static const char *ui_site_state(const fastp2p_client *, unsigned, fp_route_kind, uint64_t);
+static const char *ui_node_state(const fastp2p_client *, unsigned, fp_route_kind, uint64_t);
+static const char *ui_node_transport(const fastp2p_client *, unsigned, uint64_t);
+
+/* Old gateways replace the complete list on 6/11. Never send them patches. */
+static void legacy_overlay_fields(fastp2p_client *c, json_object *root, int active) {
     fp_sdwan *state = c->sdwan;
-    if (!state || c->state != FASTP2P_ONLINE || now < c->sdwan_report_at)
-        return;
-    int active = ip_ready(c);
-    c->sdwan_report_at = now + (active ? 5 : 60) * NS;
-    json_object *root = json_object_new_object(), *links = json_object_new_array();
-    op_ju(root, "active", (uint64_t)active);
     op_ju(root, "activeRelays", count_active_relays(c));
-    if (c->relay_revision)
-        op_ju(root, "relayRevision", c->relay_revision);
-    if (c->node_serve)
-        ui_node_provider(c, root, now);
     op_js(root, "mode", state->central ? "central" : "mesh");
     if (state->central)
         op_js(root, "center", state->center);
@@ -18375,14 +18380,86 @@ static void report_sdwan(fastp2p_client *c, uint64_t now) {
         op_ju(root, "siteDiscarded", q.discarded);
     }
     op_ju(root, "dropParse", state->drop_parse);
-    json_object_object_add(root, "links", links);
+}
+
+/* Compare stable observations, never an advancing age or serialized JSON.
+ * On enqueue failure the entire baseline is invalidated before any retry. */
+static int sample_changed(fastp2p_client *c, unsigned i, const char *name, mesh_choice choice,
+                          uint64_t now) {
+    fp_sdwan_peer *p = &c->sdwan->peers[i];
+    const tunnel *t = choice.native;
+    const char *site = ui_site_state(c, i, choice.kind, now);
+    const char *node = ui_node_state(c, i, choice.kind, now);
+    const char *transport = ui_node_transport(c, i, now);
+    uint64_t created = t ? t->created_at : 0;
+    int family = t ? tunnel_wire_family(t) : -1;
+    int changed = p->reported.kind != (int)choice.kind || p->reported.family != family ||
+        p->reported.created != created || p->reported.relay != choice.node ||
+        p->reported.node != node || p->reported.site != site || p->reported.transport != transport ||
+        p->reported.failure != p->failure_at || p->reported.switches != p->traffic.switches ||
+        memcmp(p->reported.bytes, p->traffic.bytes, sizeof(p->reported.bytes));
+    if (strcmp(p->reported.name, name))
+        snprintf(p->reported.name, sizeof(p->reported.name), "%s", name);
+    p->reported.kind = choice.kind;
+    p->reported.family = family;
+    p->reported.relay = choice.node;
+    p->reported.created = created;
+    p->reported.node = node;
+    p->reported.site = site;
+    p->reported.transport = transport;
+    p->reported.failure = p->failure_at;
+    p->reported.switches = p->traffic.switches;
+    memcpy(p->reported.bytes, p->traffic.bytes, sizeof(p->reported.bytes));
+    return changed;
+}
+
+static void report_sdwan(fastp2p_client *c, uint64_t now) {
+    fp_sdwan *state = c->sdwan;
+    if (!state || c->state != FASTP2P_ONLINE || now < c->reports.retry_at)
+        return;
+    int layered = c->reports.request != 0;
+    if (c->reports.until && now >= c->reports.until) {
+        c->reports.until = 0;
+        c->sdwan_report_at = 0;
+    }
+    int event = layered && state->report_event && now >= c->reports.sent_at + 250 * MS;
+    if (!event && now < c->sdwan_report_at && (!layered || now < c->reports.full_at))
+        return;
+    int active = ip_ready(c), detail = c->reports.until != 0;
+    int full = !layered || !c->sdwan_report_at || now >= c->reports.full_at ||
+        active != c->reports.active || state->central != c->reports.central ||
+        state->peer_count != c->reports.peers || c->relay_revision != c->reports.revision;
+    for (unsigned i = 0; !full && i < state->peer_count; ++i) {
+        fp_sdwan_peer *p = &state->peers[i];
+        const char *name = p->app_index < 0 ? "" : c->apps[p->app_index].peer;
+        if (strcmp(name, p->reported.name))
+            full = 1; /* removals, renames and reordered peers */
+    }
+    int periodic = full || now >= c->sdwan_report_at;
+    if (periodic)
+        c->sdwan_report_at = now + (active ? 5 : 60) * NS;
+    state->report_event = 0;
+    json_object *links = NULL;
     for (unsigned i = 0; i < state->peer_count; ++i) {
-        int index = state->peers[i].app_index;
-        if (index < 0)
+        fp_sdwan_peer *p = &state->peers[i];
+        int index = p->app_index;
+        if (index < 0 || (layered && !active)) {
+            p->reported.name[0] = 0;
+            continue;
+        }
+        /* Events must not pull unrelated busy links into the fast cadence. */
+        if (!periodic && p->reported.switches == p->traffic.switches &&
+            p->reported.failure == p->failure_at)
             continue;
         const app *a = &c->apps[index];
         mesh_choice choice = mesh_choose(c, (int)i, a, now);
         const tunnel *t = choice.native;
+        uint64_t after = full ? 0 : p->reported.switches;
+        if (layered && !sample_changed(c, i, a->peer, choice, now) &&
+            !full && !(detail && periodic))
+            continue;
+        if (!links)
+            links = json_object_new_array();
         json_object *link = json_object_new_object();
         op_js(link, "peer", a->peer);
         if (choice.node >= 0) {
@@ -18403,13 +18480,59 @@ static void report_sdwan(fastp2p_client *c, uint64_t now) {
         } else
             op_js(link, "state", "connecting");
         if (active && !state->central) {
-            ui_mesh_traffic(c, i, link, now);
-            report_diagnostics(&state->peers[i], t, now, link);
+            if (layered)
+                write_traffic(&p->traffic, choice.kind, p->reported.site, p->reported.node,
+                              p->reported.transport, link, now);
+            else
+                ui_mesh_traffic(c, i, link, now);
+            report_diagnostics(p, t, now, link, detail, after, c->reports.since);
         }
         json_object_array_add(links, link);
     }
-    ws_json(c, 6, 11, root);
+    if (!links && !periodic)
+        return;
+    if (!links && !full && now < c->reports.checked_at + 30 * NS &&
+        c->reports.forwarded == c->node_forwarded_packets &&
+        c->reports.probes == c->node_forwarded_probes)
+        return;
+    json_object *root = json_object_new_object();
+    json_object_object_add(root, "links", links ? links : json_object_new_array());
+    op_ju(root, "active", (uint64_t)active);
+    if (c->relay_revision)
+        op_ju(root, "relayRevision", c->relay_revision);
+    if (c->node_serve)
+        ui_node_provider(c, root, now);
+    if (layered) {
+        op_ju(root, "request", c->reports.request);
+        op_ju(root, "seq", c->reports.seq + 1);
+        op_js(root, "kind", full ? "full" : periodic ? "delta" : "event");
+        op_ju(root, "detail", detail);
+        if (state->nat_warning[0])
+            op_js(root, "natWarning", state->nat_warning);
+        if (!active && state->error[0])
+            op_js(root, "error", state->error);
+    } else
+        legacy_overlay_fields(c, root, active);
+    int failed = ws_json(c, 6, layered ? 13 : 11, root);
     json_object_put(root);
+    if (failed) {
+        c->sdwan_report_at = 0;
+        c->reports.retry_at = now + NS;
+        return;
+    }
+    ++c->reports.seq;
+    c->reports.sent_at = now;
+    if (periodic)
+        c->reports.checked_at = now;
+    c->reports.forwarded = c->node_forwarded_packets;
+    c->reports.probes = c->node_forwarded_probes;
+    if (full) {
+        c->reports.full_at = now + 60 * NS;
+        c->reports.peers = state->peer_count;
+        c->reports.active = active;
+        c->reports.central = state->central;
+        c->reports.revision = c->relay_revision;
+    }
 }
 
 static int rule_protocol(fastp2p_client *c, int index, const char *protocol) {
@@ -19244,6 +19367,20 @@ static void control_message(fastp2p_client *c, uint16_t main, uint16_t sub, cons
                 if (!*peer && reply_count == 1 && single_reply >= 0)
                     close_tunnel(c, single_reply, detail);
             }
+        }
+    } else if (main == 6 && sub == 12) {
+        /* Only the gateway can originate MainReport. A request is scoped
+         * to this connection and always starts with a fresh baseline. */
+        uint64_t request = op_integer(j, "request"), seconds = op_integer(j, "seconds");
+        if (c->login_ok && c->report_ok && !c->stopping && op_integer(j, "version") == 1 &&
+            request > c->reports.request && seconds <= 300 &&
+            json_object_is_type(op_get(j, "seconds"), json_type_int)) {
+            c->reports.request = request;
+            c->reports.seq = c->reports.retry_at = 0;
+            if (c->last_rx >= c->reports.until)
+                c->reports.since = c->last_rx;
+            c->reports.until = seconds ? c->last_rx + seconds * NS : 0;
+            c->sdwan_report_at = 0;
         }
     } else if (main == 6 && sub == 7) {
         c->report_ok = 1;
@@ -20421,29 +20558,33 @@ static void report_direct(const tunnel *t, uint64_t now, json_object *o) {
     report_probe(o, &sample, now);
 }
 
-static void report_diagnostics(const fp_sdwan_peer *p, const tunnel *t,
-                               uint64_t now, json_object *link) {
+static void report_diagnostics(const fp_sdwan_peer *p, const tunnel *t, uint64_t now,
+                               json_object *link, int detail, uint64_t after, uint64_t since) {
+    const fp_route_stats *s = &p->traffic;
+    if (!detail && !p->last_failure && s->switches <= after)
+        return;
     json_object *o = json_object_new_object();
     json_object_object_add(link, "diagnostics", o);
     op_ju(o, "version", 1);
-    if (t && tunnel_ready(t) && !t->node_grant && !t->node_pending && !t->relay_wait &&
+    if (detail && t && tunnel_ready(t) && !t->node_grant && !t->node_pending && !t->relay_wait &&
         !t->mux.carrier && !strcmp(p->node, t->peer))
         report_direct(t, now, o);
     if (p->last_failure && now >= p->failure_at) {
         op_js(o, "failure", p->last_failure);
         op_ju(o, "failureMs", (now - p->failure_at) / MS);
     }
-    if (p->timeout_streak)
+    if (detail && p->timeout_streak)
         op_ju(o, "timeouts", p->timeout_streak);
-    if (p->retry_after > now)
+    if (detail && p->retry_after > now)
         op_ju(o, "retryMs", (p->retry_after - now) / MS);
-    const fp_route_stats *s = &p->traffic;
-    if (!s->switches)
+    if (s->switches <= after)
         return;
     json_object *events = json_object_new_array();
     json_object_object_add(o, "history", events);
     for (unsigned i = 0; i < FP_ROUTE_HISTORY && i < s->switches; ++i) {
         uint64_t seq = s->switches - i;
+        if (seq <= after)
+            break;
         const fp_route_event *e = &s->history[(seq - 1) % FP_ROUTE_HISTORY];
         if (!e->reason || now < e->at)
             continue;
@@ -20453,7 +20594,8 @@ static void report_diagnostics(const fp_sdwan_peer *p, const tunnel *t,
         op_js(item, "from", fp_route_name(e->from));
         op_js(item, "to", fp_route_name(e->to));
         op_js(item, "reason", e->reason);
-        report_probe(item, e, e->at);
+        if (detail && e->at >= since)
+            report_probe(item, e, e->at);
         json_object_array_add(events, item);
     }
 }
@@ -20469,6 +20611,8 @@ static void sdwan_queued(fp_sdwan *state, int owner, const tunnel *native,
     fp_route_sent(stats, kind, length, now,
                   direct && native->site_verified_until > now,
                   direct && native->site_verified_until && native->site_verified_until <= now);
+    if (stats->switches != before)
+        state->report_event = 1;
     if (stats->switches != before && direct && !native->node_grant) {
         fp_route_event *event = &stats->history[before % FP_ROUTE_HISTORY];
         probe_snapshot(native, event);
@@ -28486,6 +28630,7 @@ static void report_client(fastp2p_client *c) {
     json_object *j = json_object_new_object();
     char lan_buf[OP_ADDR_TEXT] = "";
     const char *lan_v4 = primary_lan_ipv4(c, lan_buf);
+    op_ju(j, "reportVersion", 1);
     op_js(j, "os", FASTP2P_PLATFORM_OS);
     op_js(j, "hostname", c->hostname);
     op_js(j, "appType", c->display_app[0] ? c->display_app : "FastPeer");
@@ -28677,6 +28822,7 @@ static void close_gateway(fastp2p_client *c) {
     c->login_ok = c->report_ok = 0;
     c->last_tcp_telemetry_at = c->last_udp_telemetry_at = 0;
     c->sdwan_report_at = 0;
+    memset(&c->reports, 0, sizeof(c->reports));
     op_buffer_clear(&c->ws_rx);
     op_buffer_clear(&c->ws_tx);
     int keep_active = c->running && !c->stopping;
@@ -34715,18 +34861,8 @@ static void ui_node_provider(const fastp2p_client *c, json_object *status, uint6
     json_object_object_add(o, "probes", json_object_new_uint64(c->node_forwarded_probes));
 }
 
-/* Keep link for older clients and ping support. The preference is a read-only
- * snapshot. Reading status cannot advance counters or create transitions. */
-static void ui_mesh_traffic(const fastp2p_client *c, unsigned i, json_object *p, uint64_t now) {
-    const fp_sdwan_peer *peer = &c->sdwan->peers[i];
-    const fp_route_stats *s = &peer->traffic;
-    int ai = peer->app_index;
-    fp_route_kind next = FP_ROUTE_NONE;
-    if (ip_ready(c) && ai >= 0 && ai < NA && c->apps[ai].used)
-        next = mesh_choose(c, (int)i, &c->apps[ai], now).kind;
-    json_object *o = json_object_new_object();
-    json_object_object_add(p, "traffic", o);
-    json_object_object_add(o, "preferred", json_object_new_string(fp_route_name(next)));
+static const char *ui_site_state(const fastp2p_client *c, unsigned i, fp_route_kind next,
+                                 uint64_t now) {
     const char *site = NULL;
     if (!site_allowed(c))
         site = "policy";
@@ -34748,17 +34884,41 @@ static void ui_mesh_traffic(const fastp2p_client *c, unsigned i, json_object *p,
         site = "waiting";
     else
         site = "verifying";
-    json_object_object_add(o, "siteState", json_object_new_string(site));
-    const char *node = ui_node_state(c, i, next, now);
-    if (node)
-        json_object_object_add(o, "nodeState", json_object_new_string(node));
+    return site;
+}
+
+static const char *ui_node_transport(const fastp2p_client *c, unsigned i, uint64_t now) {
     uint64_t grant = fp_site_mesh_grant(c->site_mesh, c->sdwan, (int)i, now);
     int ri = grant ? node_index(c, grant) : -1;
-    if (ri >= 0) {
-        const fp_mux *m = &c->tunnels[ri].mux;
-        json_object_object_add(o, "nodeTransport", json_object_new_string(
-            m->carrier ? "shared" : m->waiting ? "selecting" : "dedicated"));
-    }
+    if (ri < 0)
+        return NULL;
+    const fp_mux *m = &c->tunnels[ri].mux;
+    return m->carrier ? "shared" : m->waiting ? "selecting" : "dedicated";
+}
+
+/* Keep link for older clients and ping support. The preference is a read-only
+ * snapshot. Reading status cannot advance counters or create transitions. */
+static void ui_mesh_traffic(const fastp2p_client *c, unsigned i, json_object *p, uint64_t now) {
+    const fp_sdwan_peer *peer = &c->sdwan->peers[i];
+    const fp_route_stats *s = &peer->traffic;
+    int ai = peer->app_index;
+    fp_route_kind next = FP_ROUTE_NONE;
+    if (ip_ready(c) && ai >= 0 && ai < NA && c->apps[ai].used)
+        next = mesh_choose(c, (int)i, &c->apps[ai], now).kind;
+    write_traffic(s, next, ui_site_state(c, i, next, now), ui_node_state(c, i, next, now),
+                  ui_node_transport(c, i, now), p, now);
+}
+
+static void write_traffic(const fp_route_stats *s, fp_route_kind next, const char *site,
+                          const char *node, const char *transport, json_object *p, uint64_t now) {
+    json_object *o = json_object_new_object();
+    json_object_object_add(p, "traffic", o);
+    op_js(o, "preferred", fp_route_name(next));
+    op_js(o, "siteState", site);
+    if (node)
+        op_js(o, "nodeState", node);
+    if (transport)
+        op_js(o, "nodeTransport", transport);
     for (int k = FP_ROUTE_SITE; k < FP_ROUTE_COUNT; ++k) {
         if (!s->bytes[k].tx && !s->bytes[k].rx)
             continue;

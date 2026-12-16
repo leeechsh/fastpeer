@@ -125,6 +125,10 @@ Manual updates can complete while the gateway is offline if the release source i
 
 ## Troubleshooting
 
+On a gateway that supports layered reporting, the client checks for changed peers every five seconds, confirms idle state every 30 seconds and sends a full snapshot every minute. Route changes and tunnel failures can be reported sooner. The 15-second gateway heartbeat is independent.
+
+For endpoint, interface, RTT and probe timing details, open the device editor on the gateway and enable path diagnostics. This includes all mesh peers of that device. Enable each end separately for a two-way comparison. Diagnostics end after five minutes, on manual cancellation or when the control connection is replaced. Older gateways receive full status reports without detailed endpoint samples.
+
 | Symptom | What to check |
 | --- | --- |
 | Signed in but missing a peer | Confirm both devices are admitted to the same network, have distinct overlay IPs, and can reach each other under the group policy |

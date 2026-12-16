@@ -3,6 +3,7 @@
 #include "client.c"
 #include <assert.h>
 #include <fcntl.h>
+#include <time.h>
 
 /* Populate the fixed TCP listener's pending queue with a framed handshake. */
 static int try_tcp(const char *ip) {
@@ -975,6 +976,125 @@ static int diagnostic_input(void *arg, uint8_t *packet, size_t cap) {
     return 0;
 }
 
+/* Exercise the actual encoder with a fake clock. The baseline enables the
+ * old full-field serializer for this benchmark only, never on a live WSS. */
+static void report_cost(fastp2p_client *c, uint64_t start, int active, int layered) {
+    unsigned rounds = getenv("FASTPEER_REPORT_BENCH") ? 500 : 1;
+    size_t bytes = 0, frames = 0;
+    clock_t begin = clock();
+    for (unsigned j = 0; j < rounds; ++j) {
+        memset(&c->reports, 0, sizeof(c->reports));
+        c->sdwan_report_at = 0;
+        c->reports.request = layered;
+        c->reports.until = layered ? 0 : UINT64_MAX;
+        for (unsigned i = 0; i < 12; ++i) {
+            if (active)
+                c->sdwan->peers[0].traffic.bytes[FP_ROUTE_DIRECT].rx += 64;
+            report_sdwan(c, start + i * 5 * NS);
+            size_t n = op_buffer_size(&c->ws_tx);
+            frames += n > 0;
+            bytes += n;
+            op_buffer_consume(&c->ws_tx, n);
+        }
+    }
+    assert(frames == rounds * (layered && !active ? 2u : 12u));
+    if (rounds > 1)
+        printf("reports active=%d layered=%d frames=%zu bytes=%zu cpu_us=%.2f\n",
+               active, layered, frames / rounds, bytes / rounds,
+               1e6 * (clock() - begin) / CLOCKS_PER_SEC / rounds);
+}
+
+static json_object *take_report(fastp2p_client *c, uint16_t expected, const char *kind) {
+    uint16_t main, sub;
+    uint8_t *body;
+    size_t len;
+    assert(op_frame_take(&c->ws_tx, &main, &sub, &body, &len) == 1);
+    assert(main == 6 && sub == expected && !op_buffer_size(&c->ws_tx));
+    json_object *j = op_json(body, len);
+    assert(j && (!kind || !strcmp(op_string(j, "kind"), kind)));
+    assert(!strstr((char *)body, "\"remote\"") && !strstr((char *)body, "\"probeUs\""));
+    if (getenv("FASTPEER_TEST_REPORTS"))
+        printf("%s\n", (char *)body);
+    free(body);
+    return j;
+}
+
+static void test_report_modes(fastp2p_client *c, uint64_t start) {
+    fp_sdwan *s = c->sdwan;
+    const char *off = "{\"version\":1,\"request\":2,\"seconds\":0}";
+    control_message(c, 6, 12, (const uint8_t *)off, strlen(off));
+    assert(!c->reports.until && c->reports.request == 2);
+    report_sdwan(c, start);
+    json_object *j = take_report(c, 13, "full");
+    assert(op_integer(j, "seq") == 1 && !op_integer(j, "detail"));
+    json_object_put(j);
+    report_sdwan(c, start + 5*NS);
+    assert(!op_buffer_size(&c->ws_tx));
+    sdwan_queued(s, 0, NULL, FP_ROUTE_DIRECT, 64, start + 6*NS);
+    report_sdwan(c, start + 6*NS);
+    j = take_report(c, 13, "event");
+    json_object *l = json_object_array_get_idx(op_get(j, "links"), 0);
+    json_object *h = op_get(op_get(l, "diagnostics"), "history");
+    assert(json_object_array_length(h) == 1 && op_integer(json_object_array_get_idx(h, 0), "seq") == 2);
+    json_object_put(j);
+    s->peers[0].traffic.bytes[FP_ROUTE_DIRECT].rx++;
+    report_sdwan(c, start + 10*NS);
+    j = take_report(c, 13, "delta");
+    assert(op_integer(j, "seq") == 3);
+    assert(!op_get(json_object_array_get_idx(op_get(j, "links"), 0), "diagnostics"));
+    json_object_put(j);
+    report_sdwan(c, start + 40*NS);
+    j = take_report(c, 13, "delta");
+    assert(!json_object_array_length(op_get(j, "links")));
+    json_object_put(j);
+    report_sdwan(c, start + 60*NS);
+    json_object_put(take_report(c, 13, "full"));
+    c->reports.until = start + 61*NS;
+    report_sdwan(c, start + 61*NS);
+    json_object_put(take_report(c, 13, "full"));
+    c->ws = NULL;
+    s->peers[0].traffic.bytes[FP_ROUTE_DIRECT].rx++;
+    report_sdwan(c, start + 66*NS);
+    assert(c->reports.seq == 6 && !c->sdwan_report_at);
+    c->ws = (CURL *)c;
+    report_sdwan(c, start + 67*NS);
+    json_object_put(take_report(c, 13, "full"));
+    s->peer_count = 0;
+    report_sdwan(c, start + 72*NS);
+    j = take_report(c, 13, "full");
+    assert(!json_object_array_length(op_get(j, "links")));
+    json_object_put(j);
+    s->peer_count = 1;
+    memset(&c->reports, 0, sizeof(c->reports));
+    c->sdwan_report_at = 0;
+    report_sdwan(c, start + 75*NS);
+    json_object_put(take_report(c, 11, NULL));
+    /* A burst from peer 0 must not accelerate peer 1 counter updates. */
+    c->reports.request = 3;
+    c->sdwan_report_at = 0;
+    s->peer_count = 2;
+    s->peers[1].app_index = 1;
+    strcpy(s->peers[1].node, "other-peer");
+    strcpy(c->apps[1].peer, "other-peer");
+    report_sdwan(c, start + 76*NS);
+    op_buffer_clear(&c->ws_tx);
+    ++s->peers[1].traffic.bytes[FP_ROUTE_SITE].rx;
+    sdwan_queued(s, 0, NULL, FP_ROUTE_SITE, 64, start + 76*NS + MS);
+    report_sdwan(c, start + 76*NS + MS);
+    assert(!op_buffer_size(&c->ws_tx));
+    report_sdwan(c, start + 76*NS + 250*MS);
+    assert(op_buffer_size(&c->ws_tx) && !s->peers[1].reported.bytes[FP_ROUTE_SITE].rx);
+    op_buffer_clear(&c->ws_tx);
+    report_sdwan(c, start + 81*NS);
+    assert(op_buffer_size(&c->ws_tx) && s->peers[1].reported.bytes[FP_ROUTE_SITE].rx == 1);
+    op_buffer_clear(&c->ws_tx);
+    s->peer_count = 1;
+    for (int active = 0; active <= 1; ++active)
+        for (int layered = 0; layered <= 1; ++layered)
+            report_cost(c, start + 85*NS, active, layered);
+    op_buffer_clear(&c->ws_tx);
+}
+
 /* Use an actual shared QUIC socket, a synthetic proof clock and the normal
  * overlay frame encoder. No gateway, login credentials or public traffic. */
 static void test_diagnostic_frame(opq *dial, uint16_t remote) {
@@ -1012,11 +1132,18 @@ static void test_diagnostic_frame(opq *dial, uint16_t remote) {
     sdwan_queued(&state, 0, t, FP_ROUTE_DIRECT, 88, expiry - MS);
     sdwan_queued(&state, 0, t, FP_ROUTE_SITE, 88, expiry + MS);
     sdwan_queued(&state, 0, t, FP_ROUTE_SITE, 88, expiry + 2*MS);
-    report_sdwan(c, expiry + 3*MS);
+    c->report_ok = c->login_ok = 1;
+    const char *on = "{\"version\":1,\"request\":1,\"seconds\":300}";
+    control_message(c, 6, 12, (const uint8_t *)on, strlen(on));
+    assert(c->reports.request == 1 && c->reports.until > c->last_rx);
+    uint64_t start = expiry + 3*MS;
+    c->reports.since = expiry;
+    c->reports.until = start + 300*NS; /* synthetic clock */
+    report_sdwan(c, start);
     uint16_t main, sub;
     uint8_t *body;
     size_t len;
-    assert(op_frame_take(&c->ws_tx, &main, &sub, &body, &len) == 1 && main == 6 && sub == 11);
+    assert(op_frame_take(&c->ws_tx, &main, &sub, &body, &len) == 1 && main == 6 && sub == 13);
     json_object *root = op_json(body, len);
     assert(root);
     json_object *link = json_object_array_get_idx(op_get(root, "links"), 0);
@@ -1040,9 +1167,10 @@ static void test_diagnostic_frame(opq *dial, uint16_t remote) {
     json_object_put(root);
     free(body);
     op_buffer_clear(&c->ws_tx);
+    test_report_modes(c, start + NS);
     t->node_grant = 42;
     json_object *without = json_object_new_object();
-    report_diagnostics(&state.peers[0], t, expiry + NS, without);
+    report_diagnostics(&state.peers[0], t, expiry + NS, without, 1, 0, 0);
     assert(!op_get(op_get(without, "diagnostics"), "remote"));
     assert(op_get(op_get(without, "diagnostics"), "history"));
     json_object_put(without);

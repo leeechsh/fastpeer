@@ -40,6 +40,14 @@ typedef struct {
     unsigned char reprobe_requested;
     uint64_t lookup_at;
     fp_route_stats traffic;
+    /* Last queued gateway sample. No tunnel handles or JSON retained. */
+    struct {
+        fp_route_bytes bytes[FP_ROUTE_COUNT];
+        uint64_t switches, failure, created;
+        const char *site, *node, *transport;
+        int kind, family, relay;
+        char name[32];
+    } reported;
     uint64_t failure_at;
     const char *last_failure; /* allowlisted category, never a raw error */
     fp_node_demand demand;
@@ -99,6 +107,7 @@ typedef struct {
     fp_net_table table;
     fp_sdwan_peer peers[FP_SDWAN_MAX_PEERS];
     unsigned peer_count;
+    int report_event;
 } fp_sdwan;
 
 int fp_sdwan_parse(fp_sdwan *state, json_object *config, char *why, size_t why_len);
