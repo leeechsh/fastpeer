@@ -107,7 +107,7 @@ func TestFormActions(t *testing.T) {
 		t.Fatal(err)
 	}
 	app.WaitUntil(time.Second, func() bool {
-		return app.Exists("text:sample-peer  ·  私有站点") && app.Exists("text:最近发送 · 节点中继") &&
+		return app.Exists("text:sample-peer  ·  站点中继") && app.Exists("text:最近发送 · 节点中继") &&
 			!app.Exists("text:sample-peer  ·  直连 · 4.25 ms")
 	})
 	app.Press("id:toggle")
@@ -179,6 +179,27 @@ func TestFormActions(t *testing.T) {
 	if r := take("forward"); r.Action != "delete" || r.Index != 1 {
 		t.Fatal("incorrect delete")
 	}
+	if app.Exists("id:forward-mesh") {
+		t.Fatal("mesh shown on old service")
+	}
+	s.Mode, s.MeshForward, s.Forwards, s.ForwardRevision = "no-tun", true, nil, "third"
+	publish(s)
+	app.WaitUntil(time.Second, func() bool { return app.Exists("id:forward-mesh") })
+	app.Press("id:forward-mesh")
+	for _, field := range []string{"host", "bind", "via"} {
+		if app.Exists("id:forward-" + field) {
+			t.Fatal("legacy field in mesh form", field)
+		}
+	}
+	app.Type("id:forward-name", "mesh")
+	app.Type("id:forward-listen", "2200")
+	app.Type("id:forward-peer", "10.0.0.2")
+	app.Type("id:forward-port", "22")
+	app.Press("id:forward-save")
+	if r := take("forward"); r.Rule == nil || r.Rule.Via != "mesh" || r.Rule.Host != "" || r.Rule.Peer != "10.0.0.2" || r.Revision != "third" {
+		t.Fatal("bad mesh rule")
+	}
+	app.WaitUntil(time.Second, func() bool { return app.Exists("id:forward-mesh") })
 	app.Press("id:forward-back")
 	// A reconnected daemon can grant less access. Never leave the old
 	// credential fields, service actions or connect button mounted.

@@ -15,7 +15,7 @@ func TestTrafficAndTunnelAreIndependent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if linkText(p) != "example  ·  私有站点" || !strings.Contains(tunnelText(p), "直连 · 4.60 ms") {
+	if linkText(p) != "example  ·  站点中继" || !strings.Contains(tunnelText(p), "直连 · 4.60 ms") {
 		t.Fatal(linkText(p), tunnelText(p))
 	}
 	var w bytes.Buffer
@@ -32,17 +32,17 @@ func TestTrafficAndTunnelAreIndependent(t *testing.T) {
 
 func TestTrafficCompatibility(t *testing.T) {
 	p := control.Peer{Name: "sample", Link: "direct", RTTUs: 2500}
-	if linkText(p) != "sample  ·  直连 · 2.50 ms" || trafficDetails(p.Traffic) != "" {
+	if linkText(p) != "sample  ·  直连 · 2.50 ms" || trafficDetails(p) != "" {
 		t.Fatal(linkText(p))
 	}
 	zero := uint64(0)
 	p.Traffic = &control.Traffic{Preferred: "node"}
-	if linkText(p) != "sample  ·  节点中继" || trafficDetails(p.Traffic) != "" {
+	if linkText(p) != "sample  ·  节点中继" || trafficDetails(p) != "" {
 		t.Fatal("fabricated traffic")
 	}
 	p.Traffic.LastTx = "direct"
 	p.Traffic.ReturnMs = &zero
-	if !strings.Contains(trafficDetails(p.Traffic), "0 ms") {
+	if !strings.Contains(trafficDetails(p), "0 ms") {
 		t.Fatal("lost zero-duration sample")
 	}
 }
@@ -65,28 +65,74 @@ func TestNodeStandbyAndForwarding(t *testing.T) {
 }
 
 func TestIdleNode(t *testing.T) {
-	if !strings.Contains(trafficDetails(&control.Traffic{Preferred: "direct", NodeState: "idle"}), "空闲，按需配对") {
+	if !strings.Contains(trafficDetails(control.Peer{Traffic: &control.Traffic{Preferred: "direct", NodeState: "idle"}}), "空闲，按需配对") {
 		t.Fatal("an idle candidate is not a failed connection")
 	}
 }
 
 func TestTrayRelayPhases(t *testing.T) {
-	for _, tc := range []struct{ route, link, site, node, want string }{
-		{"none", "none", "enrolling", "", "中继身份登记中"},
-		{"none", "none", "denied", "", "中继准入失败"},
-		{"none", "pending", "waiting", "", "等待对端中继授权"},
-		{"none", "none", "verifying", "", "站点中继验证中"},
-		{"site", "pending", "preferred", "", "私有站点中继 · 直连尝试中"},
-		{"site", "direct", "preferred", "pairing", "私有站点中继 · 直连验证中"},
-		{"node", "none", "standby", "preferred", "节点中继 · 站点待命"},
-		{"direct", "direct", "standby", "standby", "直连 · 3.00 ms · 节点中继待命 · 站点待命"},
+	online := true
+	for _, tc := range []struct{ route, link, site, node, want, detail string }{
+		{"none", "none", "enrolling", "", "连接中", "中继身份登记中"},
+		{"none", "none", "denied", "", "暂不可达", "中继准入失败"},
+		{"none", "pending", "waiting", "", "连接中", "等待对端中继授权"},
+		{"none", "none", "verifying", "", "连接中", "站点中继验证中"},
+		{"site", "pending", "preferred", "", "站点中继", "直连尝试中"},
+		{"site", "direct", "preferred", "pairing", "站点中继", "直连验证中"},
+		{"node", "none", "standby", "preferred", "节点中继", "私有站点 · 已验证待命"},
+		{"direct", "direct", "standby", "standby", "直连 · 3.00 ms", "节点中继 · 已验证待命"},
 	} {
-		p := control.Peer{Name: "peer", Link: tc.link, RTTUs: 3000, Traffic: &control.Traffic{Preferred: tc.route, SiteState: tc.site, NodeState: tc.node}}
+		p := control.Peer{Name: "peer", GatewayOnline: &online, Link: tc.link, RTTUs: 3000, Traffic: &control.Traffic{Preferred: tc.route, SiteState: tc.site, NodeState: tc.node}}
 		if got := linkText(p); got != "peer  ·  "+tc.want {
 			t.Errorf("got %q want %q", got, tc.want)
 		}
-		if strings.Contains(trafficDetails(p.Traffic), "最近发送") {
-			t.Error("invented traffic")
+		if detail := trafficDetails(p); !strings.Contains(detail, tc.detail) || strings.Contains(detail, "最近发送") {
+			t.Errorf("unexpected details %q for %+v", detail, tc)
+		}
+	}
+}
+
+func TestSelectedPathAndDetails(t *testing.T) {
+	var p control.Peer
+	if err := json.Unmarshal([]byte(`{"name":"NUC","ip":"10.10.10.3","link":"direct","directProtocol":"quic","rttUs":7450,"nodeName":"H200","siteHost":"relay.example:27443","siteRttMs":42,"traffic":{"preferred":"direct","nodeState":"standby","nodeTransport":"shared","siteState":"standby","direct":{"tx":500,"rx":100},"site":{"tx":524,"rx":10},"node":{"rx":20}}}`), &p); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"直连协议 · QUIC / UDP", "节点中继 · H200 · 已验证待命 · 复用 QUIC", "私有站点 · relay.example:27443 · 已验证待命 · 42 ms", "累计发送 1.0 KiB · 累计接收 130 B"} {
+		if got := trafficDetails(p); !strings.Contains(got, want) {
+			t.Errorf("missing %q in %q", want, got)
+		}
+	}
+	for route, want := range map[string]string{"direct": "直连 · 7.45 ms", "node": "节点中继 · H200", "site": "站点中继 · relay.example:27443"} {
+		p.Traffic.Preferred = route
+		if got := linkText(p); got != "NUC  10.10.10.3  ·  "+want {
+			t.Errorf("unexpected menu %q", got)
+		}
+	}
+}
+
+func TestPeerPresence(t *testing.T) {
+	for _, tc := range []struct{ online, link, preferred, want string }{
+		{"false", "none", "none", "离线"},
+		{"false", "pending", "none", "离线"},
+		{"true", "pending", "none", "连接中"},
+		{"null", "none", "none", "状态未知"},
+		{"false", "direct", "direct", "直连 · 7.45 ms"},
+		{"false", "pending", "site", "站点中继"},
+		{"false", "none", "node", "节点中继"},
+	} {
+		var p control.Peer
+		if err := json.Unmarshal([]byte(`{"name":"FastRemote","ip":"10.10.10.11","gatewayOnline":`+tc.online+`,"link":"`+tc.link+`","rttUs":7450,"traffic":{"preferred":"`+tc.preferred+`","siteState":"waiting","nodeState":"waiting","lastTx":"direct","direct":{"rx":80}}}`), &p); err != nil {
+			t.Fatal(err)
+		}
+		if got := linkText(p); got != "FastRemote  10.10.10.11  ·  "+tc.want {
+			t.Errorf("%+v: %q", tc, got)
+		}
+		if tc.want == "离线" {
+			var w bytes.Buffer
+			printStatus(&w, control.Status{State: "online", Peers: []control.Peer{p}})
+			if strings.Contains(w.String(), "等待") || !strings.Contains(w.String(), "离线") || !strings.Contains(w.String(), "收 80 B") {
+				t.Error(w.String())
+			}
 		}
 	}
 }

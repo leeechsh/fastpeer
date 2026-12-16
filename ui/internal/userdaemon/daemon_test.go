@@ -39,7 +39,7 @@ func TestLifecycleLocksAndSettings(t *testing.T) {
 		t.Fatal("lock left after exit")
 	}
 	file := path("user.json.ui-state")
-	if err := os.WriteFile(file, []byte(`{"mode":"no-tun","socksPort":1199,"connect":false}`), 0600); err != nil {
+	if err := os.WriteFile(file, []byte(`{"mode":"no-tun","socksPort":1199,"connect":false,"meshForwards":[{"AppName":"test"}]}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if err := Setup("keep", true); err != nil {
@@ -51,7 +51,7 @@ func TestLifecycleLocksAndSettings(t *testing.T) {
 		Mode      string
 		SocksPort int
 	}
-	if err != nil || json.Unmarshal(data, &got) != nil || got.Connect || got.Mode != "no-tun" || got.SocksPort != 1199 {
+	if err != nil || json.Unmarshal(data, &got) != nil || got.Connect || got.Mode != "no-tun" || got.SocksPort != 1199 || !bytes.Contains(data, []byte(`"meshForwards":[{"AppName":"test"}]`)) {
 		t.Fatal("lost preferences")
 	}
 }

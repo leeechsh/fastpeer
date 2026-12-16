@@ -236,3 +236,25 @@ func TestModeReadOnly(t *testing.T) {
 		t.Fatal("viewer tried to change mode")
 	}
 }
+
+func TestMeshForwardDisplay(t *testing.T) {
+	online := false
+	peers := []control.Peer{{Name: "remote", IP: "10.0.0.2", Link: "direct", GatewayOnline: &online, Traffic: &control.Traffic{Preferred: "node"}}}
+	f := control.Forward{Name: "db", Bind: "127.0.0.1", Listen: 15432, Port: 5432, Peer: "10.0.0.2", Protocol: "tcp", Via: "mesh", State: "listening"}
+	if forwardRoute(f) != "127.0.0.1:15432 → 10.0.0.2:5432" || !strings.Contains(forwardLabel(f, peers), "首选节点中继") {
+		t.Fatal("underlying direct tunnel must not override mesh selection")
+	}
+	f.Peer = "remote"
+	peers[0].Traffic.Preferred = "site"
+	if !strings.Contains(forwardLabel(f, peers), "首选私有站点") {
+		t.Fatal("missing site path")
+	}
+	peers[0].Traffic.Preferred = "none"
+	if !strings.Contains(forwardLabel(f, peers), "对端离线") {
+		t.Fatal("missing offline peer")
+	}
+	f.State = "paused"
+	if strings.Contains(forwardLabel(f, peers), "离线") || !strings.Contains(forwardLabel(f, peers), "已暂停") {
+		t.Fatal("paused rule reported as active")
+	}
+}

@@ -197,18 +197,21 @@ func localIPText(s control.Status) string {
 	return "本机组网 IP：" + s.LocalIP
 }
 func tunnelText(p control.Peer) string {
+	return strings.TrimSpace(p.Name+"  "+p.IP) + "  ·  " + withLabel(tunnelPathParts(p))
+}
+func tunnelPathParts(p control.Peer) (string, string) {
 	v := map[string]string{"direct": "直连", "relay": "中继", "pending": "建链中", "none": "未建链"}[p.Link]
 	if p.Link == "direct" {
 		switch {
 		case p.Testing:
-			v += " · 测试中…"
+			return v, "测试中…"
 		case p.TimedOut:
-			v += " · 超时"
+			return v, "超时"
 		case p.RTTUs > 0:
-			v += " · " + strconv.FormatFloat(float64(p.RTTUs)/1000, 'f', 2, 64) + " ms"
+			return v, strconv.FormatFloat(float64(p.RTTUs)/1000, 'f', 2, 64) + " ms"
 		}
 	}
-	return strings.TrimSpace(p.Name+"  "+p.IP) + "  ·  " + v
+	return v, ""
 }
 func action(s control.Status) (string, string) {
 	if s.Wanted {
@@ -316,37 +319,7 @@ func connectionScreen(cx *core.Scope, m *model, openForwards func()) core.Node {
 				return "更新至 " + service.ShortTag(m.updateTag.Get()) + " 并重启服务（隧道将断开）"
 			}, m.installUpdate)
 		}},
-		core.Show{When: func() bool { return m.state.Get().NodeProvider != nil }, Then: func(*core.Scope) core.Node {
-			return core.Text{ContentFunc: func() string { return providerText(m.state.Get().NodeProvider) }, Class: "text-sm"}
-		}},
-		core.Text{Content: "本机可见的对端", Class: "font-semibold"},
-		core.Show{When: func() bool { return canPingAll(m.state.Get()) }, Then: func(*core.Scope) core.Node {
-			return button("ping-all", func() string { return "测试全部直连节点延迟" }, func() { m.ping("") })
-		}},
-		core.Show{When: func() bool { return len(m.state.Get().Peers) == 0 }, Then: func(*core.Scope) core.Node {
-			return core.Text{Content: "暂无节点"}
-		}},
-		core.Each(func() []control.Peer { return m.state.Get().Peers }, func(p control.Peer) string { return p.Name },
-			func(_ *core.Scope, peer func() control.Peer, _ func() int) core.Node {
-				label := func() string { return linkText(peer()) }
-				details := func() string { return trafficDetails(peer().Traffic) }
-				return core.View{Class: "gap-1", Children: []core.Node{
-					core.View{Class: "flex-row gap-2", Children: []core.Node{
-						core.Text{ContentFunc: label},
-						core.Show{When: func() bool { return m.state.Get().CanPing && peer().Link == "direct" }, Then: func(*core.Scope) core.Node {
-							return button("ping-"+peer().Name, func() string {
-								if t := peer().Traffic; t != nil && t.Preferred != "direct" {
-									return "测直连延迟"
-								}
-								return "测延迟"
-							}, func() { m.ping(peer().Name) })
-						}},
-					}},
-					core.Show{When: func() bool { return details() != "" }, Then: func(*core.Scope) core.Node {
-						return core.Text{ContentFunc: details, Class: "text-sm"}
-					}},
-				}}
-			}),
+		peerList(m),
 		core.Text{ContentFunc: func() string {
 			if v := m.svc.Get().InstalledVersion; v != "" {
 				return "后台服务 · " + v
@@ -374,4 +347,40 @@ func connectionScreen(cx *core.Scope, m *model, openForwards func()) core.Node {
 				}}
 			}},
 		core.Text{Content: "退出界面不会断开连接。终端用 Tab 切换，Enter 确认，Ctrl+Q 退出。"}}}}}
+}
+
+func peerList(m *model) core.Node {
+	return core.View{Class: "gap-2", Children: []core.Node{
+		core.Show{When: func() bool { return m.state.Get().NodeProvider != nil }, Then: func(*core.Scope) core.Node {
+			return core.Text{ContentFunc: func() string { return providerText(m.state.Get().NodeProvider) }, Class: "text-sm"}
+		}},
+		core.Text{Content: "节点详情", Class: "font-semibold"},
+		core.Show{When: func() bool { return canPingAll(m.state.Get()) }, Then: func(*core.Scope) core.Node {
+			return button("ping-all", func() string { return "测试全部直连节点延迟" }, func() { m.ping("") })
+		}},
+		core.Show{When: func() bool { return len(m.state.Get().Peers) == 0 }, Then: func(*core.Scope) core.Node {
+			return core.Text{Content: "暂无节点"}
+		}},
+		core.Each(func() []control.Peer { return m.state.Get().Peers }, func(p control.Peer) string { return p.Name },
+			func(_ *core.Scope, peer func() control.Peer, _ func() int) core.Node {
+				label := func() string { return linkText(peer()) }
+				details := func() string { return trafficDetails(peer()) }
+				return core.View{Class: "p-2 gap-1 rounded border border-neutral-400", Children: []core.Node{
+					core.View{Class: "flex-row gap-2", Children: []core.Node{
+						core.Text{ContentFunc: label, Class: "flex-1 font-semibold"},
+						core.Show{When: func() bool { return m.state.Get().CanPing && peer().Link == "direct" && !peerOffline(peer()) }, Then: func(*core.Scope) core.Node {
+							return button("ping-"+peer().Name, func() string {
+								if t := peer().Traffic; t != nil && t.Preferred != "direct" {
+									return "测直连延迟"
+								}
+								return "测延迟"
+							}, func() { m.ping(peer().Name) })
+						}},
+					}},
+					core.Show{When: func() bool { return details() != "" }, Then: func(*core.Scope) core.Node {
+						return core.Text{ContentFunc: details, Class: "text-sm"}
+					}},
+				}}
+			}),
+	}}
 }

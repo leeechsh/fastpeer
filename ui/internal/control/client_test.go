@@ -66,8 +66,8 @@ func TestViewerFallback(t *testing.T) {
 					for _, state := range []string{"online", "stopped"} {
 						enc.Encode(map[string]any{"ok": true, "status": Status{
 							State: state, Host: "private.invalid", Port: 27183, Configured: true,
-							ForwardRevision: "private", Forwards: []Forward{{Name: "shell"}},
-							Peers: []Peer{{Name: "visible"}},
+							MeshForward: true, ForwardRevision: "private", Forwards: []Forward{{Name: "shell"}},
+							Peers: []Peer{{Name: "visible", SiteHost: "relay.example", SiteRTTMs: 8}},
 						}})
 						if req.Op != "watch" {
 							break
@@ -119,13 +119,18 @@ func TestViewerFallback(t *testing.T) {
 		t.Fatal("missing updates or disconnect")
 	}
 	for _, s := range seen {
-		if !s.ReadOnly || s.Host != "" || s.Port != 0 || s.Configured || s.ForwardRevision != "" || len(s.Forwards) != 0 {
+		for _, p := range s.Peers {
+			if p.SiteHost != "" || p.SiteRTTMs != 0 {
+				t.Fatal("site endpoint leaked to viewer")
+			}
+		}
+		if !s.ReadOnly || s.Host != "" || s.Port != 0 || s.Configured || s.MeshForward || s.ForwardRevision != "" || len(s.Forwards) != 0 {
 			t.Fatal("viewer gained access")
 		}
 	}
 	listen(c.Path)
 	s, err := c.Get(ctx)
-	if err != nil || s.ReadOnly || s.Host != "private.invalid" || !s.Configured {
+	if err != nil || s.ReadOnly || s.Host != "private.invalid" || !s.Configured || len(s.Peers) != 1 || s.Peers[0].SiteHost != "relay.example" {
 		t.Fatal("operator control not preferred", err)
 	}
 	expect(c.Path, Request{Op: "status"})

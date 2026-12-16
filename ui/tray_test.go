@@ -19,13 +19,15 @@ import (
 	"github.com/nsgo-dev/nsgo/nsgotest"
 )
 
+func TestMain(m *testing.M) { nsgotest.Main(m) }
+
 var desktopEnv = nsgotest.Environment(core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop})
 
 func TestTrayOffersInstallAndOpensSettings(t *testing.T) {
 	actions := fakeService(t, service.State{Checked: true}, nil)
 	app := nsgotest.StartApp(t, trayApp, desktopEnv)
-	app.WaitUntil(3*time.Second, func() bool { return len(app.Surfaces()) > 0 })
-	settings := app.Surface("index:0")
+	app.WaitUntil(3*time.Second, func() bool { return len(app.Surfaces()) > 1 })
+	settings := app.Surface("index:1")
 	if runtime.GOOS == "darwin" {
 		settings.Find("id:server")
 	}
@@ -86,7 +88,7 @@ func TestViewerMenu(t *testing.T) {
 		if !bufio.NewScanner(c).Scan() {
 			return
 		}
-		c.Write([]byte(`{"ok":true,"status":{"state":"online","node":"viewer","mode":"tun","localIP":"10.20.30.40","readOnly":true,"peers":[{"name":"peer","link":"direct"}]}}` + "\n"))
+		c.Write([]byte(`{"ok":true,"status":{"state":"online","node":"viewer","mode":"tun","localIP":"10.20.30.40","readOnly":true,"peers":[{"name":"peer","link":"direct","traffic":{"preferred":"direct","nodeState":"standby"}}]}}` + "\n"))
 		<-stop
 	}()
 	app := nsgotest.StartApp(t, trayApp, desktopEnv)
@@ -106,7 +108,7 @@ func TestViewerMenu(t *testing.T) {
 		case "本机组网 IP：10.20.30.40":
 			localIP = row.Disabled
 		case "节点":
-			found = len(row.Items) == 1 && row.Items[0].Label == "peer  ·  直连"
+			found = len(row.Items) == 3 && row.Items[0].Label == "peer  ·  直连" && row.Items[2].Label == "查看节点详情…"
 		case "查看状态…", "检查更新…", "登录时打开 FastPeer", "退出托盘":
 		default:
 			if !row.Disabled && !row.Separator {
@@ -117,9 +119,15 @@ func TestViewerMenu(t *testing.T) {
 	if !found || !localIP {
 		t.Fatal("missing peer or read-only local IP")
 	}
+	app.ChoosePopup("节点", "查看节点详情…")
+	app.WaitUntil(3*time.Second, func() bool { return len(app.Surfaces()) > 1 })
+	details := app.Surface("index:1")
+	details.Find("text:节点详情")
+	details.Find("text:节点中继 · 已验证待命")
+	app.ClickTray("index:0", core.MouseButtonRight)
 	app.ChoosePopup("查看状态…")
-	app.WaitUntil(3*time.Second, func() bool { return len(app.Surfaces()) > 0 })
-	view := app.Surface("index:0")
+	app.WaitUntil(3*time.Second, func() bool { return len(app.Surfaces()) > 2 })
+	view := app.Surface("index:2")
 	view.Find("text:" + readOnlyNotice)
 	view.Find("text:本机组网 IP：10.20.30.40")
 	view.Find("text:peer  ·  直连")
@@ -241,6 +249,7 @@ func TestModeTrayConfirmation(t *testing.T) {
 				if r.Op == "watch" {
 					json.NewEncoder(c).Encode(map[string]any{"ok": true, "status": control.Status{
 						Mode: "tun", SocksPort: 12080, State: "online", Configured: true, Wanted: true,
+						ForwardRevision: "v1", MeshForward: true,
 					}})
 					<-stop
 					return
@@ -262,6 +271,11 @@ func TestModeTrayConfirmation(t *testing.T) {
 			app.ClosePopup()
 			return false
 		})
+		for _, row := range app.PopupMenu {
+			if row.Label == "端口转发…" {
+				t.Fatal("forwarding should be inside settings")
+			}
+		}
 		app.ChoosePopup("切换到无 TUN…")
 		if len(app.Alerts()) != 1 {
 			t.Fatal("no confirmation")
@@ -281,5 +295,102 @@ func TestModeTrayConfirmation(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("missing mode command")
+	}
+}
+
+// Push several snapshots through a single real watch socket. Reopening a
+// native menu for each snapshot would mask the stale-on-screen regression.
+func TestTrayLivePanel(t *testing.T) {
+	fakeService(t, service.State{Checked: true, Installed: true}, nil)
+	ln, err := net.Listen("unix", filepath.Join(t.TempDir(), "s"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	t.Setenv("FASTP2P_UI_SOCKET", ln.Addr().String())
+	ready := make(chan net.Conn, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		c.SetDeadline(time.Now().Add(30 * time.Second))
+		var req control.Request
+		if json.NewDecoder(c).Decode(&req) != nil || req.Op != "watch" {
+			c.Close()
+			return
+		}
+		ready <- c
+	}()
+	app := nsgotest.StartApp(t, trayApp, desktopEnv)
+	var c net.Conn
+	select {
+	case c = <-ready:
+		defer c.Close()
+	case <-time.After(3 * time.Second):
+		t.Fatal("missing watch")
+	}
+	panel := app.Surface("index:0")
+	app.ClickTray("index:0", core.MouseButtonLeft)
+	publish := func(s control.Status, text string) {
+		t.Helper()
+		if err := json.NewEncoder(c).Encode(map[string]any{"ok": true, "status": s}); err != nil {
+			t.Fatal(err)
+		}
+		app.WaitUntil(2*time.Second, func() bool { return panel.Exists("text:" + text) })
+		if nsgotest.Target() != "" && !panel.WindowState().Visible {
+			t.Fatal("panel closed during watch update")
+		}
+	}
+	online := true
+	p := control.Peer{Name: "alpha", IP: "10.1.0.2", Link: "direct", RTTUs: 7250, GatewayOnline: &online, Traffic: &control.Traffic{Preferred: "direct"}}
+	s := control.Status{State: "online", Wanted: true, Node: "local", Configured: true, Mode: "tun", LocalIP: "10.1.0.1", CanPing: true, Peers: []control.Peer{p}}
+	publish(s, "7.25 ms")
+	panel.Find(`text:"直连"`)
+	panel.Find("id:tray-toggle")
+	panel.Find("text:本机组网 IP：10.1.0.1")
+	s.Peers[0].RTTUs = 11950
+	publish(s, "11.95 ms")
+	s.Peers[0].Traffic.Preferred = "node"
+	s.Peers[0].NodeName = "relay-b"
+	publish(s, "relay-b")
+	panel.Find("text:节点中继")
+	s.Peers[0].Traffic.Preferred = "site"
+	s.Peers[0].SiteHost = "site.example"
+	publish(s, "site.example")
+	panel.Find("text:站点中继")
+	online = false
+	s.Peers[0].Traffic.Preferred = "none"
+	s.Peers[0].Link = "none"
+	s.ReadOnly = true
+	s.Peers = append(s.Peers, control.Peer{Name: "bravo", Link: "pending"})
+	publish(s, "离线")
+	panel.Find(`text:"2"`)
+	panel.Find("text:只读模式")
+	panel.Find("id:tray-peer-bravo")
+	if panel.Exists("id:tray-toggle") || panel.Exists("id:tray-ping-all") || panel.Exists("text:11.95 ms") {
+		t.Fatal("stale action or previous route")
+	}
+	s.Peers = nil
+	s.State = "reconnecting"
+	s.LocalIP = ""
+	publish(s, "正在重新连接 · local")
+	panel.Find("text:暂无节点")
+	if panel.Exists("id:tray-peer-alpha") || panel.Exists("text:本机组网 IP：10.1.0.1") {
+		t.Fatal("stale node or address")
+	}
+	app.ClickTray("index:0", core.MouseButtonLeft)
+	if panel.Exists("text:暂无节点") {
+		t.Fatal("hidden list still mounted")
+	}
+	app.ClickTray("index:0", core.MouseButtonLeft)
+	s.State = "online"
+	s.Peers = []control.Peer{{Name: "bravo", Link: "pending"}}
+	publish(s, "连接中")
+	panel.Press("id:tray-details")
+	app.WaitUntil(time.Second, func() bool { return len(app.Surfaces()) == 2 })
+	app.Surface("index:1").Find("text:节点详情")
+	if panel.Exists("id:tray-peer-bravo") {
+		t.Fatal("opening details should hide panel")
 	}
 }

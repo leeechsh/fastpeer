@@ -39,6 +39,10 @@ func purge(cx *core.Scope, m *model) {
 	})
 }
 
+func trayPingable(s control.Status, p control.Peer) bool {
+	return s.CanPing && p.Link == "direct" && peerRoute(p) == "direct" && !peerOffline(p)
+}
+
 func trayApp(cx *core.Scope) {
 	desktop.SetShutdownMode(cx, desktop.ShutdownOnExplicit)
 	restartWhenReplaced(cx)
@@ -49,6 +53,11 @@ func trayApp(cx *core.Scope) {
 			title = "FastPeer · 连接状态"
 		}
 		desktop.OpenWindow(cx, desktop.WindowOptions{Title: title, Key: "settings", Width: 430, Height: 640}, func(s *core.Scope) core.Node { return screen(s, m) })
+	}
+	details := func() {
+		desktop.OpenWindow(cx, desktop.WindowOptions{Title: "FastPeer · 节点详情", Key: "peers", Width: 520, Height: 650}, func(*core.Scope) core.Node {
+			return core.Scroll{Class: "flex-1", Children: []core.Node{core.View{Class: "p-4", Children: []core.Node{peerList(m)}}}}
+		})
 	}
 	login := core.NewSignal(cx, false)
 	desktop.LaunchAtLogin(cx, func(on bool) { cx.Post(func() { login.Set(on) }) })
@@ -62,7 +71,9 @@ func trayApp(cx *core.Scope) {
 			}
 		}
 	})
-	desktop.NewTray(cx, desktop.TrayOptions{Icon: icon(), Template: true, Tooltip: productLabel, Menu: func() []desktop.MenuItem {
+	panel := desktop.OpenPanel(cx, desktop.PanelOptions{Width: 396, Height: 510, HideOnBlur: true},
+		func(scope *core.Scope) core.Node { return statusPanel(scope, m, settings, details) })
+	menu := func() []desktop.MenuItem {
 		s, v, busy := m.state.Get(), m.svc.Get(), m.busy.Get()
 		rows := []desktop.MenuItem{{Label: productLabel, Disabled: true}, {Label: stateText(s, v), Disabled: true}}
 		if hasModes(s) {
@@ -74,23 +85,26 @@ func trayApp(cx *core.Scope) {
 		if text := message(m); text != "" {
 			rows = append(rows, desktop.MenuItem{Label: text, Disabled: true})
 		}
-		if v := s.NodeProvider; v != nil {
-			rows = append(rows, desktop.MenuItem{Label: fmt.Sprintf("本机提供中继 · 已配对 %d · 已转发 %s", v.Paired, byteText(v.Bytes)), Disabled: true})
-		}
 		var peers []desktop.MenuItem
 		for _, p := range s.Peers {
 			item := desktop.MenuItem{Label: linkText(p), Disabled: true}
 			if t := p.Traffic; t != nil && (t.Preferred == "site" || t.Preferred == "node" || t.Preferred == "relay") {
 				item.Disabled = false
-				item.OnSelect = settings
-			} else if s.CanPing && p.Link == "direct" {
+				item.OnSelect = details
+			} else if trayPingable(s, p) {
 				item.Disabled = busy || p.Testing
 				item.OnSelect = func() { m.ping(p.Name) }
 			}
 			peers = append(peers, item)
 		}
+		if len(peers) > 0 || s.NodeProvider != nil {
+			if len(peers) > 0 {
+				peers = append(peers, desktop.MenuItem{Separator: true})
+			}
+			peers = append(peers, desktop.MenuItem{Label: "查看节点详情…", OnSelect: details})
+		}
 		if canPingAll(s) {
-			peers = append(peers, desktop.MenuItem{Separator: true}, desktop.MenuItem{Label: "测试全部直连节点延迟", Disabled: busy, OnSelect: func() { m.ping("") }})
+			peers = append(peers, desktop.MenuItem{Label: "测试全部直连节点延迟", Disabled: busy, OnSelect: func() { m.ping("") }})
 		}
 		nodes := desktop.MenuItem{Label: "节点", Items: peers, Disabled: len(peers) == 0}
 		if s.ReadOnly {
@@ -106,15 +120,9 @@ func trayApp(cx *core.Scope) {
 			} else if canEdit(s) {
 				lbl, op := action(s)
 				rows = append(rows, desktop.MenuItem{Label: lbl, Disabled: busy || !s.Configured, OnSelect: func() { m.send(cx, control.Request{Op: op}, nil) }})
-				if canForward(s) {
-					rows = append(rows, desktop.MenuItem{Label: "端口转发…", OnSelect: func() {
-						desktop.OpenWindow(cx, desktop.WindowOptions{Title: "FastPeer · 端口转发", Key: "forwards", Width: 520, Height: 680},
-							func(scope *core.Scope) core.Node { return forwardScreen(scope, m, nil) })
-					}})
-				}
 				if hasModes(s) {
 					rows = append(rows, desktop.MenuItem{Label: switchLabel(s) + "…", Disabled: busy, OnSelect: func() {
-						description := "恢复使用系统虚拟网卡，关闭本机 SOCKS5。"
+						description := "恢复使用系统虚拟网卡，关闭本机 SOCKS5 并暂停 Mesh 端口转发。"
 						if s.Mode == "tun" {
 							description = fmt.Sprintf("在 127.0.0.1:%d 开启免密 SOCKS5。本机其他用户也能使用。Mesh 对端可 Ping 本机，并按网关授权访问本机服务。", s.SocksPort)
 						}
@@ -169,5 +177,9 @@ func trayApp(cx *core.Scope) {
 			}},
 			desktop.MenuItem{Separator: true},
 			desktop.MenuItem{Label: "退出托盘", Role: desktop.MenuQuit})
-	}})
+	}
+	desktop.NewTray(cx, desktop.TrayOptions{
+		Icon: icon(), Template: true, Panel: panel, Menu: menu,
+		Tooltip: productLabel + " · 左键查看实时状态，右键打开菜单",
+	})
 }

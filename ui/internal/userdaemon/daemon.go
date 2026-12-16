@@ -123,9 +123,10 @@ func Setup(mode string, connect bool) error {
 			return errors.New("请先停止用户后台")
 		}
 		var s struct {
-			Connect bool   `json:"connect"`
-			Mode    string `json:"mode"`
-			Port    int    `json:"socksPort"`
+			Connect      bool            `json:"connect"`
+			Mode         string          `json:"mode"`
+			Port         int             `json:"socksPort"`
+			MeshForwards json.RawMessage `json:"meshForwards,omitempty"`
 		}
 		s.Connect = true
 		s.Port = 1080

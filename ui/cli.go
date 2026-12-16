@@ -282,7 +282,7 @@ func printStatus(w io.Writer, s control.Status) {
 	}
 	for _, p := range s.Peers {
 		fmt.Fprintln(w, "节点："+linkText(p))
-		if text := trafficDetails(p.Traffic); text != "" {
+		if text := trafficDetails(p); text != "" {
 			fmt.Fprintln(w, "  "+strings.ReplaceAll(text, "\n", "\n  "))
 		}
 	}

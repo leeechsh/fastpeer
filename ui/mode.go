@@ -23,10 +23,17 @@ func modeText(s control.Status) string {
 	if s.Mode != "no-tun" {
 		return ""
 	}
-	text := "接入模式 · 无 TUN"
-	if s.SocksPort > 0 {
-		text += fmt.Sprintf(" · SOCKS5 127.0.0.1:%d", s.SocksPort)
+	if s.SocksPort == 0 {
+		if !s.SocksListening {
+			return "接入模式 · 无 TUN（未监听）"
+		}
+		return "接入模式 · 无 TUN"
 	}
+	return "接入模式 · 无 TUN · " + proxyText(s)
+}
+
+func proxyText(s control.Status) string {
+	text := fmt.Sprintf("SOCKS5 127.0.0.1:%d", s.SocksPort)
 	if !s.SocksListening {
 		text += "（未监听）"
 	}
