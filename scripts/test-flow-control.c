@@ -84,7 +84,30 @@ static void transfer(fastp2p_client *a, fastp2p_client *b, op_socket from, op_so
     }
 }
 
+static void test_mesh_edges(void) {
+    fastp2p_client *c = calloc(1, sizeof(*c));
+    assert(c);
+    uint8_t edges[8 * FP_SDWAN_MAX_PEERS];
+    tunnel *t = &c->tunnels[0];
+    t->state = T_ACTIVE;
+    t->transport = FASTP2P_TRANSPORT_QUIC;
+    t->quic = (void *)c; /* opaque marker, never dereferenced */
+    t->peer_id = 123;
+    t->keyed = t->key_acked = t->cert_checked = 1;
+    t->relay_link = -1;
+    t->site_verified_until = 10;
+    assert(mesh_edges(c, 9, edges) == 8 && op_u64(edges) == 123);
+    assert(!mesh_edges(c, 10, edges));
+    t->mux.carrier = 1;
+    assert(!mesh_edges(c, 9, edges));
+    t->mux.carrier = 0;
+    t->transport = FASTP2P_TRANSPORT_TCP;
+    assert(!mesh_edges(c, 9, edges));
+    free(c);
+}
+
 int main(void) {
+    test_mesh_edges();
     int link[2], local[2];
     assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, link));
     assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, local));

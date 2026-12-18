@@ -1010,7 +1010,7 @@ struct fastp2p_client {
     fp_site_mesh *site_mesh;
     bool node_use, node_serve, auto_site, enroll_error;
     uint64_t relay_revision, relay_gap_until;
-    bool relay_resume, relay_snapshot_due, node_sync;
+    bool relay_resume, relay_snapshot_due, node_sync, node_mesh;
     uint8_t relay_mask;
     bool refresh_ticket;
     EVP_PKEY *enroll_key;
@@ -17814,7 +17814,7 @@ static int node_shared_slot(const fastp2p_client *c, uint64_t grant, const char 
     }
     for (int i = 0; i < NT; ++i) {
         const tunnel *p = &c->tunnels[i];
-        if (p->peer_id == id && p->mux.capable && mux_direct(p) && !strcmp(p->peer, provider) &&
+        if (p->peer_id == id && (c->node_mesh || p->mux.capable) && mux_direct(p) && !strcmp(p->peer, provider) &&
             p->site_verified_until > now && p->site_last_proof > failed)
             return i;
     }
@@ -17835,7 +17835,7 @@ static void node_redial(fastp2p_client *c, fp_node_dial *d, uint64_t now) {
     if (!c->ws_connected || !c->login_ok || c->relay_gap_until)
         return;
     int slot = node_shared_slot(c, d->grant, d->provider, now);
-    if (now < d->next && slot < 0)
+    if ((c->node_mesh || now < d->next) && slot < 0)
         return;
     int ti = new_tunnel(c, d->provider, random_id(), FASTP2P_TRANSPORT_QUIC, 1);
     if (ti < 0) {
@@ -18050,6 +18050,11 @@ static void node_transport(fastp2p_client *c, int ti, uint64_t now) {
         relay_join(c, ti);
         return;
     }
+    if (c->node_mesh) {
+        if (now >= leg->mux.waiting)
+            close_tunnel(c, ti, NULL);
+        return;
+    }
     /* Only wait at initial login. Failed shared legs start a dedicated
      * attempt immediately, while still watching the original carrier. */
     if (leg->mux.waiting > now && fastp2p_env_enabled("FASTPEER_NODE_MUX", 1)) {
@@ -18228,6 +18233,19 @@ static void node_retire(fastp2p_client *c, unsigned i, int ti, fp_node_dial *d) 
     }
 }
 
+static size_t mesh_edges(const fastp2p_client *c, uint64_t now, uint8_t *edges) {
+    /* Only live native QUIC carriers, never a relay leg or TCP link. */
+    size_t used = 0;
+    for (int j = 0; j < NT && used < 8 * FP_SDWAN_MAX_PEERS; ++j) {
+        const tunnel *p = &c->tunnels[j];
+        if (mux_direct(p) && p->site_verified_until > now && p->peer_id) {
+            op_put64(edges + used, p->peer_id);
+            used += 8;
+        }
+    }
+    return used;
+}
+
 static void node_tick(fastp2p_client *c, uint64_t now) {
     for (unsigned i = 0; i < FP_SDWAN_MAX_PEERS; ++i)
         node_redial(c, &c->node_dials[i], now);
@@ -18278,13 +18296,19 @@ static void node_tick(fastp2p_client *c, uint64_t now) {
     if (!c->login_ok || !c->ws_connected || c->stopping || c->relay_gap_until || now < c->node_next)
         return;
     c->node_next = now + 3 * NS;
+    if (c->node_mesh && (c->node_use || c->node_serve)) {
+        uint8_t edges[8 * FP_SDWAN_MAX_PEERS];
+        size_t used = mesh_edges(c, now, edges);
+        ws_frame(c, 5, 19, edges, used);
+    }
     if (c->node_serve) {
-        ws_frame(c, 5, 4, NULL, 0);
+        if (!c->node_mesh)
+            ws_frame(c, 5, 4, NULL, 0);
         if (c->capacity_policy)
             node_report(c, now);
     }
     if (!c->node_use || c->relay_provider == c->node_id ||
-        (!c->relay_provider && (c->auto_site || c->node_serve)))
+        (!c->node_mesh && !c->relay_provider && (c->auto_site || c->node_serve)))
         return;
     fp_sdwan *s = c->sdwan;
     if (!network_ready(c))
@@ -19042,8 +19066,10 @@ static void apply_relay_policy(fastp2p_client *c, const uint8_t *b, size_t len) 
     uint8_t lost = b[25], mask = b[8];
     const char *role = getenv("FASTPEER_NODE_RELAY");
     relay_roles(c);
-    if (!c->node_serve)
+    if (!c->node_serve && (!c->node_mesh || (role && *role)))
         mask &= ~POLICY_SERVE;
+    if (c->node_mesh && !fastp2p_env_enabled("FASTPEER_NODE_MUX", 1))
+        mask &= ~(POLICY_SERVE | POLICY_NODE);
     if (role && *role && !c->node_use)
         mask &= ~(POLICY_SITE | POLICY_NODE);
     if (!c->site && !enrollment_enabled(c))
@@ -19290,6 +19316,7 @@ static void control_message(fastp2p_client *c, uint16_t main, uint16_t sub, cons
             }
             c->relay_resume = op_integer(j, "relayResume") == 1;
             c->node_sync = c->relay_resume && op_integer(j, "nodeSync") == 1;
+            c->node_mesh = c->node_sync && op_integer(j, "nodeMesh") == 1;
             if (!c->relay_resume)
                 discard_resume(c);
             c->login_ok = 1;
@@ -29064,7 +29091,7 @@ static void connect_gateway(fastp2p_client *c) {
     }
     if (enrollment_enabled(c)) {
         size_t used = strlen(c->path);
-        snprintf(c->path + used, sizeof(c->path) - used, "&relayAuto=2&relayResume=1&nodeSync=1&relaySites=2");
+        snprintf(c->path + used, sizeof(c->path) - used, "&relayAuto=2&relayResume=1&nodeSync=1&relaySites=2&nodeMesh=1");
     }
     c->resolve = NULL;
     char addresses[OP_FAM_COUNT][OP_ADDR_TEXT] = {{0}};
@@ -29146,7 +29173,7 @@ static void connect_gateway(fastp2p_client *c) {
      * gateway can issue their first ticket. Static sites attach it below. */
     if (c->auto_site || (!c->site && (c->node_serve || enrollment_enabled(c)))) {
         const char *crt = getenv("FASTPEER_SITE_CERT"), *key = getenv("FASTPEER_SITE_KEY");
-        if (c->node_serve || (crt && *crt) || (key && *key)) {
+        if ((c->node_serve && !c->node_mesh) || (crt && *crt) || (key && *key)) {
             if (!crt || !*crt || !key || !*key) {
                 gateway_failed(c);
                 return;
@@ -34937,7 +34964,7 @@ static json_object *ui_peer(json_object *index, const char *name) {
 static const char *ui_node_state(const fastp2p_client *c, unsigned owner,
                                  fp_route_kind preferred, uint64_t now) {
     if (!c->node_use || !c->login_ok || c->relay_provider == c->node_id ||
-        (!c->relay_provider && (c->auto_site || c->node_serve)) ||
+        (!c->node_mesh && !c->relay_provider && (c->auto_site || c->node_serve)) ||
         op_node_id(c->sdwan->peers[owner].node) == c->relay_provider)
         return NULL;
     uint64_t grant = fp_site_mesh_grant(c->site_mesh, c->sdwan, (int)owner, now);
