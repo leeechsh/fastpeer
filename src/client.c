@@ -10,6 +10,8 @@
 #include "socks.h"
 #include "stun.h"
 #include "tcp_level.h"
+#include "lookup.h"
+#include <stdatomic.h>
 #include "secure.h"
 #include "sym_predict.h"
 #include "fp_site_mesh.h"
@@ -776,6 +778,8 @@ typedef struct {
     uint64_t socks_parent;
     op_socks socks;
     op_addr socks_peer;
+    /* Destination name still resolving; fd stays -1 until it answers. */
+    fp_lookup *lookup;
 } overlay;
 typedef struct {
     op_socket fd;
@@ -803,6 +807,13 @@ typedef struct {
     uint16_t port;
 } sdwan_lan_probe;
 struct fastp2p_client {
+    /* Receive buffer for tick_udp_listeners, kept off the stack. */
+    uint8_t *udp_rx_scratch;
+    int overlay_hint;
+#ifdef _WIN32
+    /* SD-WAN threads wake the event loop through multi; stop frees it. */
+    SRWLOCK multi_lock;
+#endif
     char host[256], ca[4096], node[32];
     const char *ca_pem, *tls_host;
     char error[192], path[2048], hostname[256], device_id[33];
@@ -1249,17 +1260,54 @@ static const char *node_close_reason(const tunnel *t, const char *reason) {
 
 static void client_sdwan_wakeup(void *user) {
     fastp2p_client *c = user;
-    if (c && c->multi)
+    if (!c)
+        return;
+#ifdef _WIN32
+    AcquireSRWLockShared(&c->multi_lock);
+#endif
+    if (c->multi)
         (void)curl_multi_wakeup(c->multi);
+#ifdef _WIN32
+    ReleaseSRWLockShared(&c->multi_lock);
+#endif
 }
-static int fastp2p_env_enabled(const char *name, int default_val) {
+/* Reads a switch from the environment. Many run on per-tunnel and per-packet
+ * paths and the environment does not change while the process runs, so each
+ * name (by address; callers pass literals) is read once. */
+enum { ENV_SLOTS = 64, ENV_UNSET = 1, ENV_OFF = 2, ENV_ON = 3 };
+static _Atomic(const char *) env_names[ENV_SLOTS];
+static atomic_int env_values[ENV_SLOTS];
+static int env_read(const char *name) {
     const char *v = getenv(name);
     if (!v || !*v)
-        return default_val;
+        return ENV_UNSET;
     if (!strcmp(v, "0") || !strcmp(v, "false") || !strcmp(v, "FALSE") ||
         !strcmp(v, "off") || !strcmp(v, "OFF") || !strcmp(v, "no") || !strcmp(v, "NO"))
-        return 0;
-    return 1;
+        return ENV_OFF;
+    return ENV_ON;
+}
+static int fastp2p_env_enabled(const char *name, int default_val) {
+    int state = 0;
+    for (int i = 0; i < ENV_SLOTS; ++i) {
+        const char *slot = atomic_load_explicit(&env_names[i], memory_order_acquire);
+        if (!slot) {
+            const char *expected = NULL;
+            int value = env_read(name);
+            atomic_store_explicit(&env_values[i], value, memory_order_relaxed);
+            if (atomic_compare_exchange_strong(&env_names[i], &expected, name)) {
+                state = value;
+                break;
+            }
+            slot = expected;
+        }
+        if (slot == name) {
+            state = atomic_load_explicit(&env_values[i], memory_order_relaxed);
+            break;
+        }
+    }
+    if (!state)
+        state = env_read(name);
+    return state == ENV_UNSET ? default_val : state == ENV_ON;
 }
 static void udp_path_feedback(tunnel *t, uint64_t tag, uint64_t now) {
     if (t->state != T_PUNCH || !t->path_check || !tag || tag > t->probe_seq ||
@@ -3343,6 +3391,8 @@ static void close_overlay_now(fastp2p_client *c, int index, int notify) {
         op_close(o->socks_udp);
     if (o->fd >= 0 && !o->local_udp)
         op_close(o->fd);
+    fp_lookup_release(o->lookup);
+    o->lookup = NULL;
     op_buffer_clear(&o->tx);
     op_buffer_clear(&o->early);
     if (o->socks_rx.data)
@@ -21003,6 +21053,38 @@ static void mux_receive(fastp2p_client *c, int parent, const uint8_t *buf, size_
     }
 }
 
+/* Data frames for one connection usually arrive back to back, so try the
+ * overlay that matched last before scanning all of them. */
+static int overlay_find(fastp2p_client *c, int ti, uint64_t id) {
+    int hint = c->overlay_hint;
+    if (hint >= 0 && hint < NO && c->overlays[hint].used && c->overlays[hint].id == id &&
+        c->overlays[hint].tunnel_index == ti)
+        return hint;
+    for (int i = 0; i < NO; ++i)
+        if (c->overlays[i].used && c->overlays[i].id == id && c->overlays[i].tunnel_index == ti) {
+            c->overlay_hint = i;
+            return i;
+        }
+    return -1;
+}
+/* Connects an exit overlay to its resolved destination. */
+static void overlay_open_peer(fastp2p_client *c, int oi, const op_addr *peer) {
+    overlay *o = &c->overlays[oi];
+    o->source = *peer;
+    int family = op_family_index(op_addr_family(peer));
+    if ((o->fd = socket_bound(o->udp, family == OP_FAM_V6 ? "::" : NULL, 0, 0)) < 0 ||
+        (op_connect(o->fd, &peer->u.sa, peer->len) && errno != EINPROGRESS)) {
+        overlay_ack(c, oi, 5);
+        close_overlay(c, oi, 1);
+    } else if (o->udp) {
+        o->connected = 1;
+        overlay_ack(c, oi, 0);
+    }
+}
+static int ip_literal(const char *host) {
+    unsigned char buf[16];
+    return inet_pton(AF_INET, host, buf) == 1 || inet_pton(AF_INET6, host, buf) == 1;
+}
 static void tunnel_message(fastp2p_client *c, int ti, uint16_t sub, const uint8_t *data,
                            size_t len) {
     tunnel *t = &c->tunnels[ti];
@@ -21187,15 +21269,16 @@ static void tunnel_message(fastp2p_client *c, int ti, uint16_t sub, const uint8_
         if (n < 8)
             return;
         uint64_t id = op_u64(plain);
-        for (int i = 0; i < NO; ++i) {
+        int i = overlay_find(c, ti, id);
+        if (i >= 0) {
             overlay *o = &c->overlays[i];
-            if (!o->used || o->id != id || o->tunnel_index != ti)
-                continue;
             const uint8_t *payload = plain + 8;
             size_t length = n - 8;
             o->activity = mono();
             if (o->socks_parent) {
                 socks_udp_reply(c, i, payload, length);
+            } else if (o->udp && o->lookup) {
+                /* Destination still resolving; UDP may drop. */
             } else if (o->udp) {
                 op_ssize sent =
                     o->local_udp ? op_sendto(o->fd, payload, length, MSG_DONTWAIT,
@@ -21292,22 +21375,18 @@ static void tunnel_message(fastp2p_client *c, int ti, uint16_t sub, const uint8_
                 o->udp = !strcmp(proto, "udp");
                 o->peer_window = o->udp ? 0 : op_integer(j, "window");
                 o->socks_exit = op_integer(j, "socks5") == 1;
+                if (!ip_literal(host) &&
+                    (o->lookup = fp_lookup_start(host, (uint16_t)port, resolve_any))) {
+                    json_object_put(j);
+                    return;
+                }
                 if (resolve_any(host, (uint16_t)port, &peer)) {
                     overlay_ack(c, oi, 4);
                     close_overlay(c, oi, !o->socks_exit);
                     json_object_put(j);
                     return;
                 }
-                o->source = peer;
-                int family = op_family_index(op_addr_family(&peer));
-                if ((o->fd = socket_bound(o->udp, family == OP_FAM_V6 ? "::" : NULL, 0, 0)) < 0 ||
-                    (op_connect(o->fd, &peer.u.sa, peer.len) && errno != EINPROGRESS)) {
-                    overlay_ack(c, oi, 5);
-                    close_overlay(c, oi, 1);
-                } else if (o->udp) {
-                    o->connected = 1;
-                    overlay_ack(c, oi, 0);
-                }
+                overlay_open_peer(c, oi, &peer);
             }
         }
     }
@@ -27905,14 +27984,17 @@ static void tick_port_mapping(fastp2p_client *c) {
 }
 
 static void tick_udp_listeners(fastp2p_client *c, uint64_t now) {
-    uint8_t packet[65536];
+    enum { UDP_RX_SCRATCH = 65536 };
+    if (!c->udp_rx_scratch && !(c->udp_rx_scratch = malloc(UDP_RX_SCRATCH)))
+        return;
+    uint8_t *packet = c->udp_rx_scratch;
     for (int family = 0; family < OP_FAM_COUNT; ++family) {
         if (c->udp_listener[family] < 0)
             continue;
         for (int i = 0; i < 64; ++i) {
             op_addr peer = {0};
             peer.len = (op_socklen)sizeof(peer.u.storage);
-            op_ssize length = op_recvfrom(c->udp_listener[family], packet, sizeof(packet),
+            op_ssize length = op_recvfrom(c->udp_listener[family], packet, UDP_RX_SCRATCH,
                                           MSG_DONTWAIT, &peer.u.sa, &peer.len);
             if (length < 0)
                 break;
@@ -27945,6 +28027,22 @@ static void tick_overlays(fastp2p_client *c, uint64_t now) {
             (o->udp && now >= o->activity && now - o->activity > 300 * NS)) {
             close_overlay(c, i, 1);
             continue;
+        }
+        if (o->lookup) {
+            op_addr peer;
+            int answer = fp_lookup_poll(o->lookup, &peer);
+            if (!answer)
+                continue;
+            fp_lookup_release(o->lookup);
+            o->lookup = NULL;
+            if (answer < 0) {
+                overlay_ack(c, i, 4);
+                close_overlay(c, i, !o->socks_exit);
+                continue;
+            }
+            overlay_open_peer(c, i, &peer);
+            if (!o->used || o->udp)
+                continue;
         }
         if (!o->connected) {
             int rv = connect_ready(o->fd);
@@ -28538,9 +28636,14 @@ static void report_nat_subclasses(const fastp2p_client *c, json_object *j) {
     }
     if (c->nat[OP_FAM_V4].udp_addr_only >= 0)
         op_ju(j, "udpAddrOnly", (uint64_t)c->nat[OP_FAM_V4].udp_addr_only);
-    if (!tcp_own_is_multiseq_cgnat(c, NULL)) {
+    /* A port block size only means something for a NAT that allocates
+     * blocks. A cone UDP mapping with stable TCP ports has none, and a size
+     * guessed from its samples would send the peer spraying a block that
+     * does not exist. */
+    if (!tcp_own_is_multiseq_cgnat(c, NULL) &&
+        !(c->nat[OP_FAM_V4].type == NAT_CONE && cat->type == FP_NAT_STABLE)) {
         uint16_t rep_pba_size = 0;
-        if (cat->samples >= 4) {
+        if (cat->type == FP_NAT_DEPENDENT && cat->samples >= 4) {
             uint16_t ports[FP_TCP_PROBE_MAX];
             size_t n = 0;
             op_addr first_ip = {0};
@@ -34107,7 +34210,14 @@ int fp_client_start(fastp2p_client *c, int retry_gateway_dns) {
     snprintf(peer_port_message, sizeof(peer_port_message), "%s peer listener port: %u",
              has_udp_listener(c) ? "TCP/UDP" : "TCP", (unsigned)c->public_port);
     emit(c, FASTP2P_EVENT_TUNNEL, 0, 0, peer_port_message);
-    c->multi = curl_multi_init();
+    CURLM *multi = curl_multi_init();
+#ifdef _WIN32
+    AcquireSRWLockExclusive(&c->multi_lock);
+#endif
+    c->multi = multi;
+#ifdef _WIN32
+    ReleaseSRWLockExclusive(&c->multi_lock);
+#endif
     if (!c->multi) {
         emit(c, FASTP2P_EVENT_ERROR, 0, FASTP2P_EIO, "curl_multi_init failed");
         fastp2p_client_stop(c);
@@ -34867,8 +34977,14 @@ int fastp2p_client_stop(fastp2p_client *c) {
     free_client_sites(c);
     close_gateway(c);
     if (c->multi) {
+#ifdef _WIN32
+        AcquireSRWLockExclusive(&c->multi_lock);
+#endif
         curl_multi_cleanup(c->multi);
         c->multi = NULL;
+#ifdef _WIN32
+        ReleaseSRWLockExclusive(&c->multi_lock);
+#endif
     }
     set_state(c, FASTP2P_STOPPED, "client stopped");
     c->stopping = 0;
@@ -34879,6 +34995,7 @@ void fastp2p_client_destroy(fastp2p_client *c) {
         return;
     fastp2p_client_stop(c);
     sdwan_free_snapshot(c->sdwan);
+    free(c->udp_rx_scratch);
     OPENSSL_cleanse(c, sizeof(*c));
     free(c);
 }

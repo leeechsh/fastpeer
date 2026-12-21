@@ -1,4 +1,5 @@
 #include "tcp_level.h"
+#include "lookup.h"
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,6 +12,7 @@
 #define FP_NS_PER_MS UINT64_C(1000000)
 #define FP_TCP_LEVEL_CONNECT 3000
 #define FP_TCP_LEVEL_PROBE 10000
+#define FP_TCP_LEVEL_DNS_TTL (UINT64_C(600) * 1000 * FP_NS_PER_MS)
 
 static int tracing(void) {
     static int cached = -1;
@@ -26,6 +28,35 @@ static int tracing(void) {
         }                                                                              \
     } while (0)
 
+/* IPv4 first, IPv6 when the name has no IPv4 address. */
+static int resolve_server(const char *host, uint16_t port, op_addr *out) {
+    struct addrinfo hints, *found = NULL, *cursor, *pick = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    char service[8];
+    snprintf(service, sizeof(service), "%u", (unsigned)port);
+    if (getaddrinfo(host, service, &hints, &found) || !found)
+        return -1;
+    for (cursor = found; cursor; cursor = cursor->ai_next)
+        if (cursor->ai_family == AF_INET) {
+            pick = cursor;
+            break;
+        }
+    for (cursor = found; !pick && cursor; cursor = cursor->ai_next)
+        if (cursor->ai_family == AF_INET6)
+            pick = cursor;
+    if (!pick || pick->ai_addrlen > sizeof(out->u)) {
+        freeaddrinfo(found);
+        return -1;
+    }
+    memset(out, 0, sizeof(*out));
+    memcpy(&out->u.sa, pick->ai_addr, pick->ai_addrlen);
+    out->len = pick->ai_addrlen;
+    freeaddrinfo(found);
+    return 0;
+}
+
 static void reset(fp_tcp_level *state) {
     state->phase = 0;
     state->used = 0;
@@ -37,10 +68,18 @@ static void reset(fp_tcp_level *state) {
 }
 
 void fp_tcp_level_close(fp_tcp_level *state) {
+    fp_lookup_release(state->lookup);
+    state->lookup = NULL;
     if (state->listener >= 0)
         op_close(state->listener);
-    if (state->dialer >= 0)
-        op_close(state->dialer);
+    if (state->dialer >= 0) {
+        /* A probe bound to the public peer port must not leave TIME_WAIT on
+         * it, or the peer listener cannot bind that port again. */
+        if (state->fixed_port && state->local_port == state->fixed_port)
+            op_close_reset(state->dialer);
+        else
+            op_close(state->dialer);
+    }
     state->listener = -1;
     state->dialer = -1;
 }
@@ -113,40 +152,33 @@ int fp_tcp_level_configure(fp_tcp_level *state, const char *text) {
     return 1;
 }
 
+static void connect_server(fp_tcp_level *state);
 void fp_tcp_level_start(fp_tcp_level *state) {
     if (state->phase)
         return;
     fp_tcp_level_close(state);
     reset(state);
-    struct addrinfo hints, *found = NULL, *cursor, *pick = NULL;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    char service[8];
-    snprintf(service, sizeof(service), "%u", (unsigned)state->server_port);
-    if (getaddrinfo(state->host, service, &hints, &found) || !found) {
+    uint64_t now = op_monotonic_ns();
+    if (state->server.len && state->resolved_at && now - state->resolved_at < FP_TCP_LEVEL_DNS_TTL) {
+        connect_server(state);
+        return;
+    }
+    state->lookup = fp_lookup_start(state->host, state->server_port, resolve_server);
+    if (state->lookup) {
+        state->phase = 1;
+        state->deadline = 0;
+        return;
+    }
+    if (resolve_server(state->host, state->server_port, &state->server)) {
         TRACE("cannot resolve %s", state->host);
         state->phase = 4;
         return;
     }
-    for (cursor = found; cursor; cursor = cursor->ai_next)
-        if (cursor->ai_family == AF_INET) {
-            pick = cursor;
-            break;
-        }
-    for (cursor = found; !pick && cursor; cursor = cursor->ai_next)
-        if (cursor->ai_family == AF_INET6)
-            pick = cursor;
-    if (!pick || pick->ai_addrlen > sizeof(state->server.u)) {
-        freeaddrinfo(found);
-        state->phase = 4;
-        return;
-    }
-    memset(&state->server, 0, sizeof(state->server));
-    memcpy(&state->server.u.sa, pick->ai_addr, pick->ai_addrlen);
-    state->server.len = pick->ai_addrlen;
-    freeaddrinfo(found);
+    state->resolved_at = now;
+    connect_server(state);
+}
 
+static void connect_server(fp_tcp_level *state) {
     int family = op_addr_family(&state->server);
     state->dialer = op_socket_open(family, SOCK_STREAM, 0);
     if (state->dialer < 0 || shareable(state->dialer)) {
@@ -252,6 +284,28 @@ void fp_tcp_level_step(fp_tcp_level *state, uint64_t now) {
         return;
     if (!state->deadline)
         state->deadline = now + (uint64_t)FP_TCP_LEVEL_CONNECT * FP_NS_PER_MS;
+
+    if (state->phase == 1 && state->lookup) {
+        int answer = fp_lookup_poll(state->lookup, &state->server);
+        if (!answer) {
+            if (now > state->deadline) {
+                TRACE("resolving %s timed out", state->host);
+                fp_tcp_level_close(state);
+                state->phase = 4;
+            }
+            return;
+        }
+        fp_lookup_release(state->lookup);
+        state->lookup = NULL;
+        if (answer < 0) {
+            TRACE("cannot resolve %s", state->host);
+            state->phase = 4;
+            return;
+        }
+        state->resolved_at = now;
+        connect_server(state);
+        return;
+    }
 
     if (state->phase == 1) {
         op_pollfd item = {.fd = state->dialer, .events = POLLOUT, .revents = 0};

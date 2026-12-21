@@ -87,7 +87,7 @@ set(FASTP2P_CORE_SOURCES
   core/network/fp_network.c core/path/fp_path.c core/peer/fp_peer.c core/peer/fp_route_stats.c
   core/relay/fp_site.c core/relay/fp_site_auth.c core/relay/fp_enroll.c
   core/relay/fp_site_connection.c core/relay/fp_site_mesh.c core/relay/fp_node.c core/relay/fp_node_trace.c
-  src/client.c src/tcp_nat.c src/stun.c src/tcp_level.c src/wire.c
+  src/client.c src/tcp_nat.c src/stun.c src/tcp_level.c src/lookup.c src/wire.c
   src/config.c src/socks.c src/secure.c src/update.c src/ip_port.c src/sdwan.c src/firewall.c)
 if(WIN32)
   include(cmake/Wintun.cmake)
@@ -305,6 +305,11 @@ if(BUILD_TESTING AND FASTP2P_BUILD_CLI AND UNIX AND NOT ANDROID AND NOT CMAKE_CR
   target_compile_options(test-ip-io PRIVATE -UNDEBUG)
   target_link_libraries(test-ip-io PRIVATE fastp2p_cli_core fastp2p_bootstrap)
   add_test(NAME ip-io COMMAND test-ip-io)
+  add_executable(test-lookup scripts/test-lookup.c)
+  target_compile_options(test-lookup PRIVATE -UNDEBUG)
+  target_link_libraries(test-lookup PRIVATE fastp2p_cli_core fastp2p_bootstrap)
+  add_test(NAME lookup COMMAND test-lookup)
+  set_tests_properties(lookup PROPERTIES TIMEOUT 30)
   add_executable(test-sym-predict scripts/test-sym-predict.c)
   target_compile_options(test-sym-predict PRIVATE -UNDEBUG)
   add_test(NAME sym-predict COMMAND test-sym-predict)

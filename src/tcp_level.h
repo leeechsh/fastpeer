@@ -7,6 +7,10 @@
 
 typedef struct {
     int phase;
+    /* Name lookup running on its own thread; the main loop never blocks on
+     * DNS. The answer is kept for FP_TCP_LEVEL_DNS_TTL. */
+    struct fp_lookup *lookup;
+    uint64_t resolved_at;
     op_addr server;
     char host[254];
     uint16_t server_port;
