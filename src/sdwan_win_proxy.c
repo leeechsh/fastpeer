@@ -180,10 +180,11 @@ static void proxy_wake_net(fp_sdwan_win_proxy *p) {
     (void)op_sendto(p->wake_tx, &b, 1u, 0, (const struct sockaddr *)&dst, (op_socklen)sizeof(dst));
 }
 
-static void proxy_push_rx(void *user, const uint8_t *packet, size_t length) {
-    fp_sdwan_win_proxy *p = user;
+/* Queues a packet for the main thread; returns 1 if queued. The caller
+ * signals the main thread. */
+static int proxy_queue_rx(fp_sdwan_win_proxy *p, const uint8_t *packet, size_t length) {
     if (!p || !packet || length < 20u || length > FP_SDWAN_MTU)
-        return;
+        return 0;
     int pushed = 0;
     AcquireSRWLockExclusive(&p->rx_lock);
     if (p->rx_count < FP_WIN_PROXY_RX_RING) {
@@ -196,8 +197,25 @@ static void proxy_push_rx(void *user, const uint8_t *packet, size_t length) {
         pushed = 1;
     }
     ReleaseSRWLockExclusive(&p->rx_lock);
-    if (pushed)
+    return pushed;
+}
+
+static void proxy_push_rx(void *user, const uint8_t *packet, size_t length) {
+    fp_sdwan_win_proxy *p = user;
+    if (proxy_queue_rx(p, packet, length))
         proxy_signal_main(p);
+}
+
+/* A burst of UDP replies wakes the main thread once, after the burst. */
+typedef struct {
+    fp_sdwan_win_proxy *proxy;
+    int queued;
+} proxy_rx_burst;
+
+static void proxy_push_rx_burst(void *user, const uint8_t *packet, size_t length) {
+    proxy_rx_burst *burst = user;
+    if (proxy_queue_rx(burst->proxy, packet, length))
+        burst->queued = 1;
 }
 
 static void tune_tcp_socket(op_socket fd) {
@@ -591,7 +609,9 @@ static unsigned __stdcall proxy_net_worker(void *arg) {
                         }
                         r->connecting = 0u;
                         r->last_active_ms = now_ms;
-                        continue;
+                        /* Fall through: the socket is writable now, so send
+                         * what the client already queued instead of waiting
+                         * for the next poll round. */
                     }
                     int err = 0;
                     if (kind == 2) {
@@ -649,6 +669,7 @@ static unsigned __stdcall proxy_net_worker(void *arg) {
                         f->used = 0u;
                         continue;
                     }
+                    proxy_rx_burst replies = {p, 0};
                     for (int burst = 0; burst < 16; ++burst) {
                         struct sockaddr_in from = {0};
                         op_socklen flen = (op_socklen)sizeof(from);
@@ -668,8 +689,10 @@ static unsigned __stdcall proxy_net_worker(void *arg) {
                                                         f->orig_src_ip, f->orig_src_port,
                                                         udp_rx_buf, (size_t)got,
                                                         proxy_next_ip_id(p), FP_SDWAN_MTU,
-                                                        proxy_push_rx, p);
+                                                        proxy_push_rx_burst, &replies);
                     }
+                    if (replies.queued)
+                        proxy_signal_main(p);
                 }
             }
         }
