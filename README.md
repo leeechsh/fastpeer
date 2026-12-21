@@ -79,6 +79,7 @@ A private site may be ready first. Clients can switch between sites as availabil
 | --- | --- |
 | 0.3.0 | Multiple sites, relay nodes, and shared QUIC connections. Providers on this version support up to four pairs |
 | [0.3.1](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.3.1/ui/releases/0.3.1.md) | Rechecks mappings on the UDP punch socket when DNS returns a Fake-IP or the network has multiple public addresses. Pairs on demand and can release a pair after 45 idle seconds if another path is available. With gateway 1.10.0 or later, providers can accept up to 64 configured pairs, subject to CPU and bandwidth |
+| [0.4.8](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.4.8/ui/releases/0.4.8.md) | QUIC v2 only, so QUIC tunnels to 0.4.7 or older fall back to TCP or a relay. Faster encryption, better symmetric NAT prediction, DNS off the event loop. |
 | [0.4.7](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.4.7/ui/releases/0.4.7.md) | Fixes a macOS and iOS memory leak: every JSON message leaked 1.5 KB, about 339 MB after three days. |
 | [0.4.6](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.4.6/ui/releases/0.4.6.md) | Automatic same-group relays reuse verified QUIC connections. Devices on the default policy can forward traffic for peers. |
 | [0.4.5](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.4.5/ui/releases/0.4.5.md) | Live tray panel with the current path of each peer, mesh port forwarding in no-TUN mode, gateway presence, and less frequent status reports |
