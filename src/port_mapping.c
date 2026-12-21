@@ -38,9 +38,11 @@ struct fp_port_mapping {
 #ifdef _WIN32
     HANDLE thread;
     SRWLOCK lock;
+    CONDITION_VARIABLE wake;
 #else
     pthread_t thread;
     pthread_mutex_t lock;
+    pthread_cond_t wake;
 #endif
     atomic_int stopping;
     atomic_int first_udp_pass_done;
@@ -82,6 +84,27 @@ static void unlock_mapping(fp_port_mapping *m) {
 #else
     pthread_mutex_unlock(&m->lock);
 #endif
+}
+
+/* Sleeps until a lease or discovery is due, at most a minute, or until stop
+ * is requested. */
+static void mapping_idle(fp_port_mapping *m, uint32_t seconds) {
+    if (!seconds)
+        return;
+    if (seconds > 60)
+        seconds = 60;
+    lock_mapping(m);
+    if (!atomic_load(&m->stopping)) {
+#ifdef _WIN32
+        SleepConditionVariableSRW(&m->wake, &m->lock, seconds * 1000u, 0);
+#else
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_sec += seconds;
+        pthread_cond_timedwait(&m->wake, &m->lock, &until);
+#endif
+    }
+    unlock_mapping(m);
 }
 
 static int router_url(const char *text, uint32_t gateway) {
@@ -569,8 +592,17 @@ static void run_mapping(fp_port_mapping *owner) {
             if (idx == MAP_UDP)
                 atomic_store(&owner->first_udp_pass_done, 1);
         }
-        if (!atomic_load(&owner->stopping))
-            op_sleep_ms(100);
+        if (atomic_load(&owner->stopping))
+            break;
+        uint32_t due = UINT32_MAX;
+        for (int i = 0; i < MAP_COUNT; ++i)
+            if (m.ports[i].internal && m.ports[i].renew < due)
+                due = m.ports[i].renew;
+        if (m.http && !m.urls.controlURL && !m.ports[MAP_TCP].external && !m.ports[MAP_UDP].external &&
+            next_discovery < due)
+            due = next_discovery;
+        now = seconds_now();
+        mapping_idle(owner, due > now ? due - now : 0);
     }
     m.cleanup_deadline = owner->stop_deadline;
     for (int i = 0; i < MAP_COUNT; ++i) {
@@ -609,13 +641,17 @@ fp_port_mapping *fp_port_mapping_start(uint16_t tcp_port, uint16_t udp_port) {
     m->internal[MAP_UDP] = udp_port;
 #ifdef _WIN32
     InitializeSRWLock(&m->lock);
+    InitializeConditionVariable(&m->wake);
     m->thread = (HANDLE)_beginthreadex(NULL, 0, mapping_thread, m, 0, NULL);
     if (m->thread)
         return m;
 #else
     if (!pthread_mutex_init(&m->lock, NULL)) {
-        if (!pthread_create(&m->thread, NULL, mapping_thread, m))
-            return m;
+        if (!pthread_cond_init(&m->wake, NULL)) {
+            if (!pthread_create(&m->thread, NULL, mapping_thread, m))
+                return m;
+            pthread_cond_destroy(&m->wake);
+        }
         pthread_mutex_destroy(&m->lock);
     }
 #endif
@@ -646,12 +682,20 @@ void fp_port_mapping_stop(fp_port_mapping *m) {
     if (!m)
         return;
     m->stop_deadline = op_monotonic_ns() + STOP_TIMEOUT_MS * NS_PER_MS;
+    lock_mapping(m);
     atomic_store(&m->stopping, 1);
+#ifdef _WIN32
+    WakeAllConditionVariable(&m->wake);
+#else
+    pthread_cond_broadcast(&m->wake);
+#endif
+    unlock_mapping(m);
 #ifdef _WIN32
     WaitForSingleObject(m->thread, INFINITE);
     CloseHandle(m->thread);
 #else
     pthread_join(m->thread, NULL);
+    pthread_cond_destroy(&m->wake);
     pthread_mutex_destroy(&m->lock);
 #endif
     free(m);

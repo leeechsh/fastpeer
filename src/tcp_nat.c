@@ -11,7 +11,7 @@
 #define PUNCH_SAMPLE_TIMEOUT UINT64_C(450000000)
 #define ALLOC_SAMPLE_TIMEOUT UINT64_C(650000000)
 #define TCP_RESOLVE_INTERVAL (200 * SECOND / 1000)
-#define RESOLVE_POLL_MS 10
+#define RESOLVE_IDLE_MS 1000
 
 typedef struct {
     char host[254];
@@ -23,9 +23,11 @@ struct fp_tcp_resolver {
 #ifdef _WIN32
     HANDLE thread;
     SRWLOCK lock;
+    CONDITION_VARIABLE wake;
 #else
     pthread_t thread;
     pthread_mutex_t lock;
+    pthread_cond_t wake;
 #endif
     int started, stopping, orphan;
     uint32_t generation;
@@ -49,6 +51,32 @@ static void resolver_unlock(fp_tcp_resolver *r) {
 #else
     pthread_mutex_unlock(&r->lock);
 #endif
+}
+/* Called with the lock held. The worker sleeps until a job or a stop arrives;
+ * the timeout only bounds a missed wakeup. */
+static void resolver_wait(fp_tcp_resolver *r) {
+#ifdef _WIN32
+    SleepConditionVariableSRW(&r->wake, &r->lock, RESOLVE_IDLE_MS, 0);
+#else
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += RESOLVE_IDLE_MS / 1000;
+    pthread_cond_timedwait(&r->wake, &r->lock, &until);
+#endif
+}
+static void resolver_wake(fp_tcp_resolver *r) {
+#ifdef _WIN32
+    WakeAllConditionVariable(&r->wake);
+#else
+    pthread_cond_broadcast(&r->wake);
+#endif
+}
+static void resolver_destroy(fp_tcp_resolver *r) {
+#ifndef _WIN32
+    pthread_cond_destroy(&r->wake);
+    pthread_mutex_destroy(&r->lock);
+#endif
+    free(r);
 }
 static int resolver_trylock(fp_tcp_resolver *r) {
 #ifdef _WIN32
@@ -84,6 +112,8 @@ static void *resolver_worker(void *arg) {
         uint32_t tag = 0, job_gen = 0;
         int have = 0, stop = 0;
         resolver_lock(r);
+        if (!r->stopping && !r->job_count)
+            resolver_wait(r);
         if (r->stopping) {
             stop = 1;
         } else if (r->job_count) {
@@ -99,7 +129,6 @@ static void *resolver_worker(void *arg) {
         resolver_unlock(r);
         if (!have) {
             if (stop) break;
-            op_sleep_ms(RESOLVE_POLL_MS);
             continue;
         }
         fp_tcp_resolve_answer answer;
@@ -119,12 +148,8 @@ static void *resolver_worker(void *arg) {
     resolver_lock(r);
     int orphan = r->orphan;
     resolver_unlock(r);
-    if (orphan) {
-#ifndef _WIN32
-        pthread_mutex_destroy(&r->lock);
-#endif
-        free(r);
-    }
+    if (orphan)
+        resolver_destroy(r);
 #ifdef _WIN32
     return 0;
 #else
@@ -138,6 +163,7 @@ fp_tcp_resolver *fp_resolver_start(fp_tcp_resolve_fn resolve) {
     r->resolve = resolve ? resolve : platform_resolve;
 #ifdef _WIN32
     InitializeSRWLock(&r->lock);
+    InitializeConditionVariable(&r->wake);
     r->thread = (HANDLE)_beginthreadex(NULL, 0, resolver_worker, r, 0, NULL);
     if (!r->thread) {
         free(r);
@@ -148,9 +174,13 @@ fp_tcp_resolver *fp_resolver_start(fp_tcp_resolve_fn resolve) {
         free(r);
         return NULL;
     }
-    if (pthread_create(&r->thread, NULL, resolver_worker, r)) {
+    if (pthread_cond_init(&r->wake, NULL)) {
         pthread_mutex_destroy(&r->lock);
         free(r);
+        return NULL;
+    }
+    if (pthread_create(&r->thread, NULL, resolver_worker, r)) {
+        resolver_destroy(r);
         return NULL;
     }
 #endif
@@ -169,6 +199,7 @@ void fp_resolver_stop(fp_tcp_resolver *r, int wait) {
     r->stopping = 1;
     if (!wait)
         r->orphan = 1;
+    resolver_wake(r);
     resolver_unlock(r);
     if (!wait) {
 #ifdef _WIN32
@@ -183,9 +214,8 @@ void fp_resolver_stop(fp_tcp_resolver *r, int wait) {
     CloseHandle(thread);
 #else
     pthread_join(thread, NULL);
-    pthread_mutex_destroy(&r->lock);
 #endif
-    free(r);
+    resolver_destroy(r);
 }
 int fp_resolver_submit(fp_tcp_resolver *r, const char *host, uint16_t port, uint32_t tag) {
     if (!r || !host || !*host)
@@ -200,6 +230,8 @@ int fp_resolver_submit(fp_tcp_resolver *r, const char *host, uint16_t port, uint
         r->jobs[slot].gen = r->generation;
         ++r->job_count;
     }
+    if (room)
+        resolver_wake(r);
     resolver_unlock(r);
     return room;
 }
@@ -247,6 +279,8 @@ static int resolver_submit(fp_tcp_nat *s, const fp_stun_server *servers, unsigne
         r->jobs[slot].gen = r->generation;
         ++r->job_count;
     }
+    if (room)
+        resolver_wake(r);
     resolver_unlock(r);
     return room;
 }
