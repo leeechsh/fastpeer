@@ -48,7 +48,7 @@ void fp_net_reset_skips(fp_net_table *state) {
 int fp_net_owner(fp_net_table *state, uint32_t address) {
     if (!state)
         return FP_SDWAN_NO_ROUTE;
-    unsigned cslot = ((address ^ (address >> 16)) * 2654435761u) >> 30;
+    unsigned cslot = ((address ^ (address >> 16)) * 2654435761u) >> (32 - FP_NET_CACHE_BITS);
     if (state->valid[cslot] && state->cache_ip[cslot] == address)
         return state->cache_owner[cslot];
     int owner = FP_SDWAN_NO_ROUTE;

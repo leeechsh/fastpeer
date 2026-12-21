@@ -90,6 +90,9 @@ typedef struct {
     uint64_t route_heal_at;
 #if defined(__linux__) && !defined(__ANDROID__)
     unsigned char fw4_echo, fw4_skip_checks;
+    /* Modification time of OpenWrt's fw4.state; a reload changes it. */
+    uint64_t fw4_state_mtime;
+    unsigned char fw4_mtime_valid;
 #endif
     unsigned char route_lan_bypass[FP_SDWAN_MAX_ROUTES];
     unsigned char route_installed[FP_SDWAN_MAX_ROUTES];

@@ -20,15 +20,20 @@ typedef struct {
     unsigned char shared;
 } fp_sdwan_route;
 
+/* Destinations remembered by fp_net_owner; a power of two. Four slots thrash
+ * as soon as a few hosts talk at once. */
+#define FP_NET_CACHE_BITS 6
+#define FP_NET_CACHE (1u << FP_NET_CACHE_BITS)
+
 /* Build once in prefix order. A platform may exclude a conflicting route
  * afterwards, but must invalidate both positive and negative lookups. */
 typedef struct {
     fp_sdwan_route routes[FP_SDWAN_MAX_ROUTES];
     unsigned count;
     unsigned char skipped[FP_SDWAN_MAX_ROUTES];
-    uint32_t cache_ip[4];
-    int cache_owner[4];
-    unsigned char valid[4];
+    uint32_t cache_ip[FP_NET_CACHE];
+    int cache_owner[FP_NET_CACHE];
+    unsigned char valid[FP_NET_CACHE];
 } fp_net_table;
 
 bool fp_net_unicast(uint32_t address);

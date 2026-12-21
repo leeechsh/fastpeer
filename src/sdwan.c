@@ -1378,16 +1378,32 @@ static int linux_sync_routes(fp_sdwan *state, int check_addr) {
     return changed > 0 ? 1 : 0;
 }
 
+static int linux_fw4_state_mtime(uint64_t *out) {
+    struct stat st;
+    if (stat("/var/run/fw4.state", &st) && stat("/tmp/run/fw4.state", &st))
+        return 0;
+    *out = (uint64_t)st.st_mtime;
+    return 1;
+}
+
 int fp_sdwan_heal(fp_sdwan *state) {
     /* fw4 reload rebuilds the chain. Check on the existing 5s maintenance
-     * tick, backing off to every third tick while the rule is present. */
+     * tick, backing off while the rule is present: to every third tick, or
+     * to every twentieth when fw4.state shows when a reload happened, and
+     * right away when it changes. Each check runs nft. */
     if (state && state->fd >= 0 && state->fw4_echo) {
+        uint64_t mtime = 0;
+        int have = linux_fw4_state_mtime(&mtime);
+        if (have && (!state->fw4_mtime_valid || mtime != state->fw4_state_mtime))
+            state->fw4_skip_checks = 0;
+        state->fw4_state_mtime = mtime;
+        state->fw4_mtime_valid = (unsigned char)have;
         if (state->fw4_skip_checks)
             --state->fw4_skip_checks;
         else {
             const char *nft = nft_command();
             if (nft && !linux_fw4_echo_sync(state, nft))
-                state->fw4_skip_checks = 2;
+                state->fw4_skip_checks = have ? 19 : 2;
         }
     }
     return linux_sync_routes(state, 1);
