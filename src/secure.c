@@ -50,12 +50,21 @@ static int hkdf(const uint8_t *salt, size_t salt_len, const uint8_t *ikm, size_t
     OPENSSL_cleanse(block, sizeof(block));
     return rv;
 }
+static EVP_CIPHER_CTX *gcm_keyed(const uint8_t key[32], int encrypt) {
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    if (ctx && EVP_CipherInit_ex(ctx, EVP_aes_256_gcm(), NULL, NULL, NULL, encrypt) &&
+        EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, NULL) &&
+        EVP_CipherInit_ex(ctx, NULL, NULL, key, NULL, encrypt))
+        return ctx;
+    EVP_CIPHER_CTX_free(ctx);
+    return NULL;
+}
 int fp_crypto_init(fp_crypto *c, const uint8_t secret[FP_SESSION_SECRET], uint64_t session,
                    uint64_t initiator_id, uint64_t responder_id, int local_initiator) {
     uint8_t salt[24], a2b[32], b2a[32];
     if (!c)
         return -1;
-    memset(c, 0, sizeof(*c));
+    fp_crypto_clear(c);
     if (!secret)
         return -1;
     put64(salt, session);
@@ -67,6 +76,12 @@ int fp_crypto_init(fp_crypto *c, const uint8_t secret[FP_SESSION_SECRET], uint64
     if (!rv) {
         memcpy(c->tx, local_initiator ? a2b : b2a, 32);
         memcpy(c->rx, local_initiator ? b2a : a2b, 32);
+        c->tx_ctx = gcm_keyed(c->tx, 1);
+        c->rx_ctx = gcm_keyed(c->rx, 0);
+        if (!c->tx_ctx || !c->rx_ctx) {
+            fp_crypto_clear(c);
+            rv = -1;
+        }
     }
     if (getenv("FP_DEBUG_KEYS"))
         fprintf(stderr, "crypto session=%016llx init=%016llx resp=%016llx local=%d\n",
@@ -77,42 +92,38 @@ int fp_crypto_init(fp_crypto *c, const uint8_t secret[FP_SESSION_SECRET], uint64
     return rv;
 }
 void fp_crypto_clear(fp_crypto *c) {
-    if (c)
-        OPENSSL_cleanse(c, sizeof(*c));
+    if (!c)
+        return;
+    EVP_CIPHER_CTX_free(c->tx_ctx);
+    EVP_CIPHER_CTX_free(c->rx_ctx);
+    OPENSSL_cleanse(c, sizeof(*c));
 }
 static void make_aad(uint8_t aad[FP_AAD], uint16_t sub, uint64_t overlay) {
     aad[0] = (uint8_t)(sub >> 8);
     aad[1] = (uint8_t)sub;
     put64(aad + 2, overlay);
 }
-static int gcm(int encrypt, const uint8_t key[32], const uint8_t nonce[12], const uint8_t *aad,
+static int gcm(EVP_CIPHER_CTX *ctx, int encrypt, const uint8_t nonce[12], const uint8_t *aad,
                const uint8_t *in, size_t len, uint8_t *out, uint8_t tag[FP_TAG]) {
-    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
-    int n = 0, tail = 0, ok = 0;
-    if (!ctx || len > 2147483647u)
-        goto done;
-    if (!EVP_CipherInit_ex(ctx, EVP_aes_256_gcm(), NULL, NULL, NULL, encrypt) ||
-        !EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, NULL) ||
-        !EVP_CipherInit_ex(ctx, NULL, NULL, key, nonce, encrypt))
-        goto done;
+    int n = 0, tail = 0;
+    /* The key schedule stays in ctx; only the nonce changes per packet. */
+    if (!ctx || len > 2147483647u || !EVP_CipherInit_ex(ctx, NULL, NULL, NULL, nonce, encrypt))
+        return -1;
     uint8_t dummy = 0;
     const uint8_t *src = len ? in : &dummy;
     uint8_t *dst = len ? out : &dummy;
     if (!EVP_CipherUpdate(ctx, NULL, &n, aad, FP_AAD) ||
         (len && !EVP_CipherUpdate(ctx, dst, &n, src, (int)len)))
-        goto done;
-    if (encrypt) {
-        if (!EVP_CipherFinal_ex(ctx, dst + n, &tail) ||
-            !EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, FP_TAG, tag))
-            goto done;
-    } else if (!EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, FP_TAG, (void *)tag) ||
-               !EVP_CipherFinal_ex(ctx, dst + n, &tail)) {
-        goto done;
-    }
-    ok = 1;
-done:
-    EVP_CIPHER_CTX_free(ctx);
-    return ok ? 0 : -1;
+        return -1;
+    if (encrypt)
+        return EVP_CipherFinal_ex(ctx, dst + n, &tail) &&
+                       EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, FP_TAG, tag)
+                   ? 0
+                   : -1;
+    return EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, FP_TAG, (void *)tag) &&
+                   EVP_CipherFinal_ex(ctx, dst + n, &tail)
+               ? 0
+               : -1;
 }
 static int replay_ok(const fp_crypto *c, uint64_t seq) {
     if (!c->rx_started || seq > c->rx_max)
@@ -152,7 +163,7 @@ int fp_seal(fp_crypto *c, uint16_t sub, uint64_t overlay, const void *in, size_t
     put64(out, c->tx_seq);
     put64(nonce + 4, c->tx_seq);
     make_aad(aad, sub, overlay);
-    if (gcm(1, c->tx, nonce, aad, in, len, out + SEAL_HEADER, out + SEAL_HEADER + len)) {
+    if (gcm(c->tx_ctx, 1, nonce, aad, in, len, out + SEAL_HEADER, out + SEAL_HEADER + len)) {
         c->broken = 1;
         return -1;
     }
@@ -180,7 +191,7 @@ int fp_open(fp_crypto *c, uint16_t sub, uint64_t overlay, const void *in, size_t
         return -1;
     put64(nonce + 4, seq);
     make_aad(aad, sub, overlay);
-    if (gcm(0, c->rx, nonce, aad, p + SEAL_HEADER, body, out, (uint8_t *)p + len - FP_TAG)) {
+    if (gcm(c->rx_ctx, 0, nonce, aad, p + SEAL_HEADER, body, out, (uint8_t *)p + len - FP_TAG)) {
         if (body)
             OPENSSL_cleanse(out, body);
         c->broken = 1;

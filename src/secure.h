@@ -15,6 +15,10 @@ typedef struct {
     uint64_t rx_seen;
     int rx_started;
     int broken;
+    /* AES-256-GCM contexts keyed once by fp_crypto_init; each packet only
+     * sets its nonce. Released by fp_crypto_clear. */
+    struct evp_cipher_ctx_st *tx_ctx;
+    struct evp_cipher_ctx_st *rx_ctx;
 } fp_crypto;
 
 int fp_crypto_init(fp_crypto *c, const uint8_t secret[FP_SESSION_SECRET], uint64_t session,

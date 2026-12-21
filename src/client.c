@@ -21314,7 +21314,10 @@ static void tunnel_message(fastp2p_client *c, int ti, uint16_t sub, const uint8_
 }
 static void read_tunnel_frames(fastp2p_client *c, int ti) {
     tunnel *t = &c->tunnels[ti];
-    for (int i = 0; i < 64 && t->state; ++i) {
+    /* A handler may close this tunnel and reuse the slot for a new one;
+     * stop instead of reading the new tunnel's frames here. */
+    uint64_t id = t->id;
+    for (int i = 0; i < 64 && t->state && t->id == id; ++i) {
         uint16_t main, sub;
         uint8_t *body = NULL;
         size_t len;
