@@ -18,6 +18,9 @@
 #define OPQ_MTU_DEFAULT 1380u
 #define OPQ_MTU_FALLBACK 1200u
 #define OPQ_DGRAM_MAX 1400u
+/* QUIC v2 (RFC 9369) only. Peers on FastPeer 0.4.7 or older speak v1 and
+ * fall back to TCP or a relay. */
+#define OPQ_VERSION NGTCP2_PROTO_VER_V2
 #define OPQ_DGRAM_RING 256u
 #define OPQ_STEP_BURST 128
 #define OPQ_SRV_REBIND_SILENCE_NS UINT64_C(1000000000)
@@ -441,6 +444,9 @@ static int init_conn(opq *q, const ngtcp2_pkt_hd *first, const uint8_t *direct_i
                         NULL};
     q->tx_mtu = quic_mtu_1380_enabled() ? OPQ_MTU_DEFAULT : OPQ_MTU_FALLBACK;
     ngtcp2_settings_default(&settings);
+    static const uint32_t versions[] = {OPQ_VERSION};
+    settings.preferred_versions = versions;
+    settings.preferred_versionslen = 1;
     settings.initial_ts = now_ns();
     if (quic_bbr_enabled())
         settings.cc_algo = NGTCP2_CC_ALGO_BBR;
@@ -473,7 +479,7 @@ static int init_conn(opq *q, const ngtcp2_pkt_hd *first, const uint8_t *direct_i
             return -1;
         if (direct_id)
             memcpy(dcid.data, direct_id, OPQ_DIRECT_ID_LEN);
-        rv = ngtcp2_conn_client_new(&q->conn, &dcid, &scid, &path, NGTCP2_PROTO_VER_V1, &cb,
+        rv = ngtcp2_conn_client_new(&q->conn, &dcid, &scid, &path, OPQ_VERSION, &cb,
                                     &settings, &params, NULL, q);
     }
     if (rv)
@@ -659,12 +665,12 @@ static int can_retarget_initial(const opq *q, const uint8_t *packet, size_t leng
 int opq_is_initial(const uint8_t *packet, size_t length) {
     ngtcp2_pkt_hd first;
     return length >= 1200 && ngtcp2_pkt_decode_hd_long(&first, packet, length) >= 0 &&
-           first.version == NGTCP2_PROTO_VER_V1 && first.type == NGTCP2_PKT_INITIAL;
+           first.version == OPQ_VERSION && first.type == NGTCP2_PKT_INITIAL;
 }
 int opq_initial_tunnel_id(const uint8_t *packet, size_t length, uint8_t id[OPQ_DIRECT_ID_LEN]) {
     ngtcp2_pkt_hd first;
     if (length < 1200 || ngtcp2_pkt_decode_hd_long(&first, packet, length) < 0 ||
-        first.version != NGTCP2_PROTO_VER_V1 || first.type != NGTCP2_PKT_INITIAL ||
+        first.version != OPQ_VERSION || first.type != NGTCP2_PKT_INITIAL ||
         first.dcid.datalen != DIRECT_CID_LEN)
         return 0;
     memcpy(id, first.dcid.data, OPQ_DIRECT_ID_LEN);
@@ -811,7 +817,7 @@ int opq_receive_from(opq *q, const uint8_t *packet, size_t length, const struct 
     if (!q->conn) {
         ngtcp2_pkt_hd first;
         if (length < 1200 || ngtcp2_pkt_decode_hd_long(&first, packet, length) < 0 ||
-            first.version != NGTCP2_PROTO_VER_V1 || first.type != NGTCP2_PKT_INITIAL)
+            first.version != OPQ_VERSION || first.type != NGTCP2_PKT_INITIAL)
             return 0;
         if (init_conn(q, &first, NULL))
             return -1;

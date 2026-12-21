@@ -16484,7 +16484,7 @@ static void start_underlay(fastp2p_client *c, int index) {
     {
         char note[200], where[OP_ADDR_TEXT + 8];
         op_addr_text(&t->peer_addr, where, sizeof(where));
-        snprintf(note, sizeof(note), "underlay %s: peer=%s:%u transport=%s v2=%d server=%d",
+        snprintf(note, sizeof(note), "underlay %s: peer=%s:%u transport=%s tcp_v2=%d server=%d",
                  t->server ? "listen" : "dial", where, (unsigned)op_addr_port(&t->peer_addr),
                  t->transport == FASTP2P_TRANSPORT_QUIC ? "quic" : "tcp", t->tcp_v2, t->server);
         emit(c, FASTP2P_EVENT_TUNNEL, t->id, 0, note);
