@@ -11,6 +11,7 @@
 #include "stun.h"
 #include "tcp_level.h"
 #include "secure.h"
+#include "sym_predict.h"
 #include "fp_site_mesh.h"
 #include "fp_node.h"
 #include "fp_node_dial.h"
@@ -21757,17 +21758,22 @@ static void send_udp_punch_window_pass(const tunnel *t, op_socket fd, op_addr pe
     }
 }
 
-static uint16_t udp_birthday_sym_shifted_base(const tunnel *t, uint64_t now) {
-    if (!t || !t->sym_base)
+/* Ports the peer has likely allocated since its rate was learned, capped at
+ * 10 s of allocation. */
+static int32_t udp_birthday_sym_drift(const tunnel *t, uint64_t now) {
+    if (!t || !t->sym_base || !t->peer_udp_rate || !t->peer_udp_learned_at ||
+        now <= t->peer_udp_learned_at)
         return 0;
-    if (!t->peer_udp_rate || !t->peer_udp_learned_at || now <= t->peer_udp_learned_at)
-        return t->sym_base;
     double elapsed_s = (double)(now - t->peer_udp_learned_at) / (double)NS;
     if (elapsed_s > 10.0)
         elapsed_s = 10.0;
-    int32_t drift = (int32_t)((double)t->peer_udp_rate * elapsed_s + 0.5);
+    return (int32_t)((double)t->peer_udp_rate * elapsed_s + 0.5);
+}
+static uint16_t udp_birthday_sym_shifted_base(const tunnel *t, uint64_t now) {
+    if (!t || !t->sym_base)
+        return 0;
     int dir = t->sym_up ? 1 : -1;
-    return udp_port_half_wrap_add(t->sym_base, dir * drift);
+    return udp_port_half_wrap_add(t->sym_base, dir * udp_birthday_sym_drift(t, now));
 }
 
 static unsigned send_udp_punch_window_slice(const tunnel *t, op_socket fd, op_addr peer,
@@ -21775,12 +21781,14 @@ static unsigned send_udp_punch_window_slice(const tunnel *t, op_socket fd, op_ad
                                             uint16_t offset, uint16_t count) {
     if (t->sym_split || !total_span || !count)
         return 0;
-    uint16_t eff_base = udp_birthday_sym_shifted_base(t, mono());
+    uint64_t now = mono();
+    uint16_t eff_base = udp_birthday_sym_shifted_base(t, now);
     if (t->peer_udp_rate && t->peer_udp_learned_at) {
         int dir = t->sym_up ? 1 : -1;
+        int32_t lead = fp_sym_back_lead(udp_birthday_sym_drift(t, now), total_span);
         unsigned sent = 0;
         for (uint16_t i = offset; i < total_span && (unsigned)(i - offset) < count; ++i) {
-            op_addr_set_port(&peer, udp_port_half_wrap_add(eff_base, dir * (int32_t)(1u + i)));
+            op_addr_set_port(&peer, udp_port_half_wrap_add(eff_base, dir * fp_sym_step(i, lead)));
             if (!udp_packet(fd, &peer, 4, 0, message))
                 ++sent;
         }
@@ -21891,9 +21899,11 @@ static uint16_t udp_birthday_sym_cand_port(const tunnel *t, uint16_t target_span
         if (band_len > band_cap)
             band_len = band_cap;
         uint16_t idx = (uint16_t)(offset + (sock_idx % band_len));
-        uint16_t eff_base = udp_birthday_sym_shifted_base(t, mono());
+        uint64_t now = mono();
+        uint16_t eff_base = udp_birthday_sym_shifted_base(t, now);
+        int32_t lead = fp_sym_back_lead(udp_birthday_sym_drift(t, now), target_span);
         int dir = t->sym_up ? 1 : -1;
-        return udp_port_half_wrap_add(eff_base, dir * (int32_t)(1u + idx));
+        return udp_port_half_wrap_add(eff_base, dir * fp_sym_step(idx, lead));
     }
     uint16_t start = sym_window_base(t->sym_base, t->sym_up, target_span);
     uint16_t span = sym_window_span(t->sym_base, t->sym_up, target_span);
