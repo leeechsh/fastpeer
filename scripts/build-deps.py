@@ -219,7 +219,13 @@ def cmake(name,options):
 
 cmake('ngtcp2',ssl+['-DENABLE_LIB_ONLY=ON','-DENABLE_SHARED_LIB=OFF','-DENABLE_STATIC_LIB=ON',
                   '-DENABLE_GNUTLS=OFF','-DENABLE_OPENSSL=ON'])
-cmake('json-c',['-DDISABLE_WERROR=ON','-DBUILD_APPS=OFF','-DENABLE_THREADING=OFF'])
+json_c=['-DDISABLE_WERROR=ON','-DBUILD_APPS=OFF','-DENABLE_THREADING=OFF']
+# json_tokener_parse_ex passes a duplocale() copy as the base of newlocale().
+# glibc and musl take over that base; Apple's libc does not, so every parse
+# leaked one 1536-byte locale. Free it there. Elsewhere this would double free.
+if args.target.startswith(('macos-', 'ios-')):
+    json_c+=['-DNEWLOCALE_NEEDS_FREELOCALE=ON']
+cmake('json-c',json_c)
 igd = ['-DUPNPC_BUILD_SHARED=OFF', '-DUPNPC_BUILD_TESTS=OFF', '-DUPNPC_BUILD_SAMPLE=OFF']
 if args.target == 'windows-x86_64':
     igd += ['-DMINIUPNPC_TARGET_WINDOWS_VERSION=0x0A00',
