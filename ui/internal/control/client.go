@@ -71,11 +71,20 @@ type Status struct {
 	State, Host, Node, Error, ReleaseTag string
 	Port                                 int
 	Configured, Wanted                   bool
-	ReadOnly                             bool `json:"readOnly,omitempty"` // absent on older, operator-only services
+	SignedOut                            bool     // nothing to connect with yet; viewers see it too. Absent on older services
+	Account                              *Account `json:"account,omitempty"`  // operators only
+	ReadOnly                             bool     `json:"readOnly,omitempty"` // absent on older, operator-only services
 	// Claimable: a Windows service with no owner yet. The first desktop
 	// account to claim it may operate it from then on.
 	Claimable bool `json:"claimable,omitempty"`
 	Peers     []Peer
+}
+
+// Account is who signed this device in, and where.
+type Account struct {
+	Site     string `json:"site"`
+	Provider string `json:"provider"`
+	Label    string `json:"label"`
 }
 type Request struct {
 	Action    string   `json:"action,omitempty"`
@@ -91,6 +100,9 @@ type Request struct {
 	Host      string   `json:"host,omitempty"`
 	Port      int      `json:"port,omitempty"`
 	Token     string   `json:"token,omitempty"`
+	Node      string   `json:"node,omitempty"`    // configure: the name an account login settled
+	Account   *Account `json:"account,omitempty"` // configure: with Node
+	Message   string   `json:"message,omitempty"` // loginSign
 }
 type Client struct {
 	Path       string
@@ -179,6 +191,7 @@ func (c Client) stream(ctx context.Context, req Request, consume func(Status) bo
 			}
 			msg.Status.ReadOnly = true
 			msg.Status.Host, msg.Status.Port, msg.Status.Configured, msg.Status.SocksPort = "", 0, false, 0
+			msg.Status.Account = nil
 		}
 		if !consume(msg.Status) {
 			return nil
@@ -202,6 +215,46 @@ func (c Client) Do(ctx context.Context, req Request) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	return c.stream(ctx, req, func(Status) bool { return false })
+}
+
+// LoginSign has the service sign a login site message with the device key
+// that the gateway checks. It goes only to the operator endpoint. A nil
+// message returns the key alone.
+func (c Client) LoginSign(ctx context.Context, message []byte) (key, signature string, err error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var dial net.Dialer
+	conn, err := dial.DialContext(ctx, "unix", c.Path)
+	if err != nil {
+		return "", "", dialError(err, runtime.GOOS)
+	}
+	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
+	conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
+	if err = json.NewEncoder(conn).Encode(Request{Op: "loginSign", Message: string(message)}); err != nil {
+		return "", "", errors.New("本机请求发送失败")
+	}
+	lines := bufio.NewScanner(conn)
+	if !lines.Scan() {
+		return "", "", errors.New("本机服务连接已关闭")
+	}
+	var msg struct {
+		OK             bool
+		Error          string
+		Key, Signature string
+	}
+	switch {
+	case json.Unmarshal(lines.Bytes(), &msg) != nil:
+		return "", "", errors.New("无法读取本机服务响应")
+	case !msg.OK && msg.Error == "不支持的本机命令":
+		return "", "", errors.New("后台服务版本太旧，不支持账号登录，请先更新")
+	case !msg.OK:
+		return "", "", errors.New(msg.Error)
+	case len(msg.Key) != 64 || (message != nil && len(msg.Signature) != 128):
+		return "", "", errors.New("无法读取本机服务响应")
+	}
+	return msg.Key, msg.Signature, nil
 }
 
 // Get returns the current status once.

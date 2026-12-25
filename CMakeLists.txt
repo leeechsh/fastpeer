@@ -304,6 +304,9 @@ if(BUILD_TESTING AND FASTP2P_BUILD_CLI AND UNIX AND NOT ANDROID AND NOT CMAKE_CR
   add_test(NAME update-startup COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test-update-startup.py"
     $<TARGET_FILE:fastp2p-client> "${FASTP2P_BOOTSTRAP_FILE}")
   set_tests_properties(update-startup PROPERTIES TIMEOUT 20)
+  add_test(NAME token-retire COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test-token-retire.py"
+    $<TARGET_FILE:fastp2p-client> "${FASTP2P_BOOTSTRAP_FILE}")
+  set_tests_properties(token-retire PROPERTIES TIMEOUT 60)
   add_test(NAME app-cli COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test-app-cli.py"
     $<TARGET_FILE:fastp2p-client>)
   set_tests_properties(app-cli PROPERTIES TIMEOUT 30)
@@ -345,6 +348,11 @@ if(BUILD_TESTING AND FASTP2P_BUILD_CLI AND UNIX AND NOT ANDROID AND NOT CMAKE_CR
   target_link_libraries(test-flow-control PRIVATE fastp2p_cli_core fastp2p_bootstrap)
   add_test(NAME flow-control COMMAND test-flow-control)
   set_tests_properties(flow-control PROPERTIES TIMEOUT 30)
+  add_executable(test-pending-forward scripts/test-pending-forward.c)
+  target_compile_options(test-pending-forward PRIVATE -UNDEBUG)
+  target_link_libraries(test-pending-forward PRIVATE fastp2p_cli_core fastp2p_bootstrap)
+  add_test(NAME pending-forward COMMAND test-pending-forward)
+  set_tests_properties(pending-forward PROPERTIES TIMEOUT 90)
 endif()
 
 if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_api.c")

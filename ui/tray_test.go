@@ -29,7 +29,7 @@ func TestTrayOffersInstallAndOpensSettings(t *testing.T) {
 	app.WaitUntil(3*time.Second, func() bool { return len(app.Surfaces()) > 1 })
 	settings := app.Surface("index:1")
 	if runtime.GOOS == "darwin" {
-		settings.Find("id:server")
+		settings.Find("id:login")
 	}
 	app.WaitUntil(3*time.Second, func() bool { return settings.Exists("id:service") })
 	app.ClickTray("index:0", core.MouseButtonRight)
@@ -392,5 +392,65 @@ func TestTrayLivePanel(t *testing.T) {
 	app.Surface("index:1").Find("text:节点详情")
 	if panel.Exists("id:tray-peer-bravo") {
 		t.Fatal("opening details should hide panel")
+	}
+}
+
+// An update dropped the device's token: the settings open once, with the
+// login, and the tray offers it in place of connecting.
+func TestTrayAsksToSignInAfterUpdate(t *testing.T) {
+	fakeService(t, service.State{Checked: true, Installed: true}, nil)
+	ln, err := net.Listen("unix", filepath.Join(t.TempDir(), "s"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	t.Setenv("FASTP2P_UI_SOCKET", ln.Addr().String())
+	ready := make(chan net.Conn, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		c.SetDeadline(time.Now().Add(30 * time.Second))
+		var req control.Request
+		if json.NewDecoder(c).Decode(&req) == nil {
+			ready <- c
+		}
+	}()
+	app := nsgotest.StartApp(t, trayApp, desktopEnv)
+	var c net.Conn
+	select {
+	case c = <-ready:
+		defer c.Close()
+	case <-time.After(3 * time.Second):
+		t.Fatal("missing watch")
+	}
+	panel := app.Surface("index:0")
+	app.ClickTray("index:0", core.MouseButtonLeft)
+	publish := func(s control.Status, text string) {
+		t.Helper()
+		if err := json.NewEncoder(c).Encode(map[string]any{"ok": true, "status": s}); err != nil {
+			t.Fatal(err)
+		}
+		app.WaitUntil(2*time.Second, func() bool { return panel.Exists("text:" + text) })
+	}
+	publish(control.Status{State: "online", Configured: true, Wanted: true}, "已登录网关")
+	if len(app.Surfaces()) != 1 || panel.Exists("id:tray-login") {
+		t.Fatal("asked to sign in while the token works")
+	}
+	publish(control.Status{State: "stopped", SignedOut: true}, "尚未登录")
+	app.WaitUntil(3*time.Second, func() bool { return len(app.Surfaces()) > 1 })
+	settings := app.Surface("index:1")
+	settings.Find("id:login")
+	if settings.Exists("id:toggle") || !panel.Exists("id:tray-login") || panel.Exists("id:tray-toggle") {
+		t.Fatal("connecting is offered without a login")
+	}
+	app.ClickTray("index:0", core.MouseButtonRight)
+	labels := map[string]bool{}
+	for _, row := range app.PopupMenu {
+		labels[row.Label] = true
+	}
+	if !labels["使用 Microsoft 登录…"] || labels["连接"] {
+		t.Fatalf("menu %v", labels)
 	}
 }

@@ -822,6 +822,7 @@ struct fastp2p_client {
     const char *ca_pem, *tls_host;
     char error[192], path[2048], hostname[256], device_id[33];
     int automatic_node;
+    int account; /* signed in to an account, see fp_client_set_account */
     char node_hint[32];
     char display_app[32], display_device[129];
     uint16_t port, public_port, requested_public_port;
@@ -29284,6 +29285,20 @@ static void gateway_failed_curl(fastp2p_client *c, CURLcode rv) {
                  curl_easy_strerror(rv), (int)rv, http);
     emit(c, FASTP2P_EVENT_ERROR, 0, FASTP2P_EIO, message);
     close_gateway(c);
+    /* Refused, not unreachable: this device was signed out, or its account is off. */
+    if (c->account && (http == 401 || http == 403))
+        fp_client_drop_peer(c, NULL);
+}
+void fp_client_set_account(fastp2p_client *c, int enabled) {
+    if (c)
+        c->account = enabled != 0;
+}
+void fp_client_drop_peer(fastp2p_client *c, const char *node) {
+    if (!c)
+        return;
+    for (int i = 0; i < NT; ++i)
+        if (c->tunnels[i].state && (!node || !strcmp(c->tunnels[i].peer, node)))
+            close_tunnel(c, i, "no longer in the same account");
 }
 static int nat_discovery_open(fastp2p_client *c, int family);
 static int start_nat_discovery(fastp2p_client *c) {
@@ -31734,6 +31749,7 @@ int fastp2p_client_create(const fastp2p_config *cfg, fastp2p_client **out) {
     fp_tcp_nat_init(&c->tcp_nat);
     c->stun.fd = -1;
     c->near_nat_fd = -1;
+    c->udp_pool_probe_fd = -1;
     c->tcp_level.listener = c->tcp_level.dialer = -1;
     for (unsigned i = 0; i < TCP_CARD_ORACLE_BATCH; ++i)
         c->tcp_card_oracle_fds[i] = -1;
@@ -34992,7 +35008,9 @@ int fastp2p_client_step(fastp2p_client *c, unsigned wait_ms) {
                     /* Do not wake for input that tick_overlays will not read. */
                     int paused = (!o->udp && o->tunnel_index >= 0 && o->tunnel_index < NT &&
                                   c->tunnels[o->tunnel_index].tcp_overlay_paused);
-                    int idle = o->read_eof || o->peer_closed || overlay_window_full(o) || paused;
+                    /* No tunnel or no answer from the peer yet, or only a refusal left to send. */
+                    int waiting = o->waiting || o->socks_state == S_TUNNEL || o->socks_state == S_CLOSING;
+                    int idle = waiting || o->read_eof || o->peer_closed || overlay_window_full(o) || paused;
                     short ev = (short)((idle ? 0 : CURL_WAIT_POLLIN) |
                                        ((!o->udp && op_buffer_size(&o->tx)) ? CURL_WAIT_POLLOUT : 0));
                     if (ev)

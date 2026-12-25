@@ -17,6 +17,11 @@ int fp_client_set_node_hint(fastp2p_client *client, const char *hint);
 int fp_client_sdwan_reconfigure(fastp2p_client *client, json_object *section,
                                char *detail, size_t detail_length);
 void fp_client_sdwan_disable(fastp2p_client *client);
+/* The device belongs to an account. Whoever leaves the account loses the direct
+ * sessions too, which the gateway cannot end because it does not carry them. */
+void fp_client_set_account(fastp2p_client *client, int enabled);
+/* Close every session with this peer. */
+void fp_client_drop_peer(fastp2p_client *client, const char *node);
 void fp_client_validation_mode(fastp2p_client *client);
 void fp_client_mark_profile_rules(fastp2p_client *client);
 void fp_client_set_rule_prefer_ipv4(fastp2p_client *client, uint64_t id, int prefer_ipv4);

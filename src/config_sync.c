@@ -149,6 +149,22 @@ static int section_equal(json_object *a, json_object *b, const char *key) {
         return left == right;
     return json_object_equal(left, right) ? 1 : 0;
 }
+/* The gateway lists every other FastPeer device of the account as a mesh peer.
+ * End the sessions with those that are gone from the list. */
+static void drop_former_peers(fastp2p_client *client, json_object *before, json_object *after) {
+    json_object *old = section(before, "Peers"), *now = section(after, "Peers");
+    if (!json_object_is_type(old, json_type_array))
+        return;
+    int kept = json_object_is_type(now, json_type_array) ? (int)json_object_array_length(now) : 0;
+    for (size_t i = 0; i < json_object_array_length(old); ++i) {
+        const char *node = string(json_object_array_get_idx(old, i), "Node");
+        int found = 0;
+        for (int k = 0; k < kept && !found; ++k)
+            found = !strcmp(node, string(json_object_array_get_idx(now, k), "Node"));
+        if (*node && !found)
+            fp_client_drop_peer(client, node);
+    }
+}
 static void apply_runtime_knobs(fastp2p_client *client, json_object *next, json_object *active) {
     json_object *network = section(next, "network"), *running = section(active, "network");
     if (!section_equal(network, running, "UDPSTUNServers") &&
@@ -285,6 +301,8 @@ static int receive(const char *fields,uint64_t revision,void *user) {
             } else if (cur_has_sdwan) {
                 fp_client_sdwan_disable(client);
             }
+            if (json_object_is_type(section(next, "account"), json_type_object))
+                drop_former_peers(client, cur_sdwan, next_sdwan);
         }
         log_applied(client, revision, text_len, 1, next);
         json_object_put(sync_state.active);

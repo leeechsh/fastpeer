@@ -56,6 +56,11 @@ func TestFormActions(t *testing.T) {
 	}()
 	app := nsgotest.Start(t, func(cx *core.Scope) core.Node { return screen(cx, newModel(cx)) }, nsgotest.Size(480, 640))
 	app.WaitUntil(3*time.Second, func() bool { return app.Exists("text:已断开") })
+	// The account login comes first; the Token form is one press away.
+	if !app.Exists("text:使用 Microsoft 登录") || app.Exists("id:server") {
+		t.Fatal("the Microsoft login is not the default")
+	}
+	app.Press("id:use-token")
 	app.Press("id:save")
 	if !app.Exists("text:请输入主机和端口，例如 vpn.example.com:27183") {
 		t.Fatal("address validation not shown")

@@ -89,6 +89,10 @@ func panelHeader(m *model) core.Node {
 			core.Show{When: func() bool { return state().ReadOnly }, Then: func(*core.Scope) core.Node {
 				return core.Text{Content: "只读模式", Class: panelNote}
 			}},
+			core.Show{When: func() bool { return canEdit(state()) && state().SignedOut }, Then: func(*core.Scope) core.Node {
+				return panelAction("tray-login", lucide.LogIn(), func() string { return "登录" }, func() { m.signIn(defaultProvider) },
+					m.busy.Get, "px-3 h-8 border bg-white dark:bg-slate-900 "+panelEdge+" "+panelHover, panelInk)
+			}},
 			core.Show{When: func() bool { return canEdit(state()) && state().Configured }, Then: func(*core.Scope) core.Node {
 				return panelAction("tray-toggle", lucide.Power(), func() string { label, _ := action(state()); return label }, func() {
 					s := state()

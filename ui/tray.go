@@ -71,6 +71,19 @@ func trayApp(cx *core.Scope) {
 			}
 		}
 	})
+	// An update to account logins drops the old token, and the network with it.
+	// Say so once, with the button to sign in. The same goes for whoever opens
+	// the app before signing in.
+	asked, byToken := desktop.LaunchedAtLogin(cx), false
+	cx.Effect(func() {
+		s := m.state.Get()
+		if s.Configured {
+			asked, byToken = true, s.Account == nil
+		} else if s.SignedOut && canEdit(s) && (byToken || !asked) {
+			asked, byToken = true, false
+			cx.Post(settings)
+		}
+	})
 	panel := desktop.OpenPanel(cx, desktop.PanelOptions{Width: 396, Height: 510, HideOnBlur: true},
 		func(scope *core.Scope) core.Node { return statusPanel(scope, m, settings, details) })
 	menu := func() []desktop.MenuItem {
@@ -118,8 +131,12 @@ func trayApp(cx *core.Scope) {
 			if v.Checked && !v.Installed {
 				rows = append(rows, desktop.MenuItem{Label: "安装后台服务…", Disabled: busy, OnSelect: install})
 			} else if canEdit(s) {
-				lbl, op := action(s)
-				rows = append(rows, desktop.MenuItem{Label: lbl, Disabled: busy || !s.Configured, OnSelect: func() { m.send(cx, control.Request{Op: op}, nil) }})
+				if s.SignedOut {
+					rows = append(rows, desktop.MenuItem{Label: "使用 Microsoft 登录…", Disabled: busy, OnSelect: func() { m.signIn(defaultProvider) }})
+				} else {
+					lbl, op := action(s)
+					rows = append(rows, desktop.MenuItem{Label: lbl, Disabled: busy || !s.Configured, OnSelect: func() { m.send(cx, control.Request{Op: op}, nil) }})
+				}
 				if hasModes(s) {
 					rows = append(rows, desktop.MenuItem{Label: switchLabel(s) + "…", Disabled: busy, OnSelect: func() {
 						description := "恢复使用系统虚拟网卡，关闭本机 SOCKS5 并暂停 Mesh 端口转发。"

@@ -258,3 +258,26 @@ func TestMeshForwardDisplay(t *testing.T) {
 		t.Fatal("paused rule reported as active")
 	}
 }
+
+// Everybody sees that the device waits for a login, and what to run.
+func TestSignedOutStatus(t *testing.T) {
+	for _, s := range []control.Status{
+		{State: "stopped", SignedOut: true},
+		{State: "stopped", SignedOut: true, ReadOnly: true},
+	} {
+		var out bytes.Buffer
+		printStatus(&out, s)
+		if !strings.Contains(out.String(), "状态：尚未登录") || !strings.Contains(out.String(), "fastpeer login") {
+			t.Fatal(out.String())
+		}
+	}
+	// The installer looks for this line.
+	var out bytes.Buffer
+	printStatus(&out, control.Status{State: "stopped", SignedOut: true})
+	if !strings.Contains(out.String(), "\n配置：尚未") {
+		t.Fatal(out.String())
+	}
+	if got := stateText(control.Status{State: "stopped", Configured: true}, service.State{}); got != "已断开" {
+		t.Fatal(got)
+	}
+}

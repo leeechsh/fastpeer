@@ -8,7 +8,7 @@ FastPeer connects computers and servers on different networks through a virtual 
 
 ## Install
 
-Get a 16-digit access token from your administrator. If an older installer asks for a server, press Enter to use the default gateway `fastpeer.cslee.cc:27183`. Paste the digits only at the Token prompt and press Enter. Input stays hidden. You can also leave this blank and configure it later in connection settings. On macOS and Linux, pass `--server host:port` to the installer to use a different gateway.
+Install FastPeer, then sign in with your Microsoft account. Devices signed in to the same account form one network, and no access token is needed. On a server without a desktop, `fastpeer login` prints an address to open on your phone or another computer, then asks for the code that the page shows. To use a gateway of your own instead, pass `--server host:port` to the macOS and Linux installer, or choose the Token form in connection settings, and enter the 16-digit token from its administrator.
 
 | Platform | Architectures | Where to find FastPeer |
 | --- | --- | --- |
@@ -30,7 +30,7 @@ curl -fsSL 'https://gh.cslee.cc/fastpeer/install' | bash
 
 The installer selects the latest stable package for your architecture, tries the mirror first, falls back to GitHub, and checks the SHA-256 digest. To download and verify only, replace the final `| bash` with `| bash -s -- --dry-run` or append `-DryRun` in PowerShell. The default TUN mode requires privileges to create a virtual adapter. Linux containers using TUN need access to `/dev/net/tun` and `CAP_NET_ADMIN`.
 
-The Linux installer defaults to `--mode auto` and falls back to local SOCKS5 if TUN is unavailable. Use `--mode tun` to require an adapter or `--mode no-tun` to skip the probe. A fresh installation without a service manager uses the current account. The installer runs a user daemon with the same CLI as the system service. To explicitly choose this on a container, replace `| bash` above with `| bash -s -- --user --no-tun` and enter the enrollment code when prompted. **Other local users can access the unauthenticated loopback proxy.** Stop the old foreground instance before upgrading with a fresh installer.
+The Linux installer defaults to `--mode auto` and falls back to local SOCKS5 if TUN is unavailable. Use `--mode tun` to require an adapter or `--mode no-tun` to skip the probe. A fresh installation without a service manager uses the current account. The installer runs a user daemon with the same CLI as the system service. To explicitly choose this on a container, replace `| bash` above with `| bash -s -- --user --no-tun` and sign in when prompted. **Other local users can access the unauthenticated loopback proxy.** Stop the old foreground instance before upgrading with a fresh installer.
 
 When migrating from a legacy `cslee` or `0.1.x` release, use its matching uninstaller first. Keep a second way to reach remote machines during migration.
 
@@ -38,8 +38,8 @@ When migrating from a legacy `cslee` or `0.1.x` release, use its matching uninst
 
 These steps use the default TUN mode. For outbound access from individual apps, you can also [connect without TUN](#connect-without-tun).
 
-1. Sign both devices in to the same network. If it uses manual approval, ask the administrator to verify each device identity and approve access.
-2. Assign a unique overlay IP to each device in the gateway and check that their groups allow communication. FastPeer normally adds an IPv4 host route for each peer. A peer can also advertise routes to shared subnets.
+1. Sign both devices in to the same account. On a gateway of your own, enter a token on each. If it uses manual approval, ask the administrator to verify each device identity and approve access.
+2. Devices of one account get their overlay IPs automatically. On a gateway of your own, assign a unique one to each device and check that their groups allow communication. FastPeer normally adds an IPv4 host route for each peer. A peer can also advertise routes to shared subnets.
 3. Check the local and peer addresses in the tray or terminal UI. For a server with the example overlay IP `10.10.10.40`, test IP connectivity and then the service you want to use.
 
 ```bash
@@ -79,6 +79,7 @@ A private site may be ready first. Clients can switch between sites as availabil
 | --- | --- |
 | 0.3.0 | Multiple sites, relay nodes, and shared QUIC connections. Providers on this version support up to four pairs |
 | [0.3.1](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.3.1/ui/releases/0.3.1.md) | Rechecks mappings on the UDP punch socket when DNS returns a Fake-IP or the network has multiple public addresses. Pairs on demand and can release a pair after 45 idle seconds if another path is available. With gateway 1.10.0 or later, providers can accept up to 64 configured pairs, subject to CPU and bandwidth |
+| [0.5.0](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.5.0/ui/releases/0.5.0.md) | Sign in with a Microsoft account; devices of one account form a network. Devices that joined the built-in gateway with a token must sign in after updating. Gateways of your own are not affected. |
 | [0.4.8](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.4.8/ui/releases/0.4.8.md) | QUIC v2 only, so QUIC tunnels to 0.4.7 or older fall back to TCP or a relay. Faster encryption, better symmetric NAT prediction, DNS off the event loop. |
 | [0.4.7](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.4.7/ui/releases/0.4.7.md) | Fixes a macOS and iOS memory leak: every JSON message leaked 1.5 KB, about 339 MB after three days. |
 | [0.4.6](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.4.6/ui/releases/0.4.6.md) | Automatic same-group relays reuse verified QUIC connections. Devices on the default policy can forward traffic for peers. |
@@ -119,6 +120,8 @@ sudo fastpeer update
 ```
 
 Manual and gateway-requested updates share the local updater. The gateway announces a target version. The client verifies the Ed25519 signature on the public manifest, file sizes, and SHA-256 digests before replacing the core and UI together. A service restart briefly interrupts tunnels.
+
+**Version 0.5.0 asks you to sign in.** Devices that joined the built-in gateway with a token disconnect after updating and wait for a Microsoft account login. If you can reach a remote device only through FastPeer, set up another way in before updating it. Gateways of your own are not affected.
 
 Manual updates can complete while the gateway is offline if the release source is reachable and the new service passes its local health check. Gateway-requested updates also require the device to sign back in. If health checks fail, the updater attempts to restore the previous release. On Linux, use `sudo fastpeer update --rollback` when a local snapshot is available.
 
