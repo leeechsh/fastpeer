@@ -31596,6 +31596,7 @@ int fastp2p_client_create(const fastp2p_config *cfg, fastp2p_client **out) {
     fp_tcp_nat_init(&c->tcp_nat);
     c->stun.fd = -1;
     c->near_nat_fd = -1;
+    c->udp_pool_probe_fd = -1;
     c->tcp_level.listener = c->tcp_level.dialer = -1;
     for (unsigned i = 0; i < TCP_CARD_ORACLE_BATCH; ++i)
         c->tcp_card_oracle_fds[i] = -1;
@@ -34847,7 +34848,9 @@ int fastp2p_client_step(fastp2p_client *c, unsigned wait_ms) {
                     /* Do not wake for input that tick_overlays will not read. */
                     int paused = (!o->udp && o->tunnel_index >= 0 && o->tunnel_index < NT &&
                                   c->tunnels[o->tunnel_index].tcp_overlay_paused);
-                    int idle = o->read_eof || o->peer_closed || overlay_window_full(o) || paused;
+                    /* No tunnel or no answer from the peer yet, or only a refusal left to send. */
+                    int waiting = o->waiting || o->socks_state == S_TUNNEL || o->socks_state == S_CLOSING;
+                    int idle = waiting || o->read_eof || o->peer_closed || overlay_window_full(o) || paused;
                     short ev = (short)((idle ? 0 : CURL_WAIT_POLLIN) |
                                        ((!o->udp && op_buffer_size(&o->tx)) ? CURL_WAIT_POLLOUT : 0));
                     if (ev)
