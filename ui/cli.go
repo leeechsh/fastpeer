@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/leeechsh/fastpeer/ui/internal/control"
+	"github.com/leeechsh/fastpeer/ui/internal/login"
 	"github.com/leeechsh/fastpeer/ui/internal/userdaemon"
 	"golang.org/x/term"
 )
@@ -27,6 +28,8 @@ var cliCommands = [][2]string{
 	{"forward [list | add | edit | enable | disable | delete]", "管理本机端口转发，运行 forward --help 查看参数"},
 	{"ping <节点名 | 组网 IP | --all>", "测试单个或全部直连节点的隧道延迟"},
 	{"update [--check | [--rollback] [--yes]]", "检查或更新核心和界面，或恢复上一版"},
+	{"login [--provider microsoft | google | github | choose] [--site 网址] [--server 主机[:端口]] [--code] [--no-browser]", "用 Microsoft 账号登录（默认）并连接。没有桌面或通过 SSH 使用时，在其他设备上打开显示的网址，再把网页给出的代码粘贴回来，--code 强制使用这种方式。--provider choose 在网站上选择平台；--no-browser 只显示网址，由你在本机的浏览器中打开"},
+	{"logout", "退出账号，本机离开账号下的设备网络，配置的端口转发保留"},
 	{"configure --server 主机[:端口] [--token-stdin]", "设置网关和 Token。默认端口 27183；Token 从标准输入读取，或在终端中输入（不回显）；同一服务器可留空，沿用已保存的 Token"},
 	{"mode [tun | no-tun [--port 1080]] [--reconnect]", "查看或切换接入模式。在线切换需附加 --reconnect，现有连接会中断。无 TUN 开启本机免密 SOCKS5，响应 Mesh Ping 并按网关授权接收入站连接"},
 	{"connect [--wait 秒]", "连接并等待登录网关，默认最多 30 秒"},
@@ -169,6 +172,17 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) (bool, int
 			return true, 1
 		}
 		return true, 0
+	case "login":
+		return true, loginCLI(ctx, c, args[1:], stdin, stdout, stderr)
+	case "logout":
+		if len(args) != 1 {
+			return true, 2
+		}
+		if err := signOut(ctx, c); err != nil {
+			return fail(err)
+		}
+		fmt.Fprintln(stdout, "已退出账号，连接已断开")
+		return true, 0
 	case "disconnect":
 		if err := c.Do(ctx, control.Request{Op: "disconnect"}); err != nil {
 			return fail(err)
@@ -192,10 +206,67 @@ func cliName() string {
 // pass other arguments when it opens the app.
 func cliCommand(arg string) bool {
 	switch arg {
-	case "version", "--version", "help", "-h", "--help", "update", "start", "stop", "restart", "logs", "status", "ping", "mode", "forward", "configure", "connect", "disconnect":
+	case "version", "--version", "help", "-h", "--help", "update", "start", "stop", "restart", "logs", "status", "ping", "mode", "forward", "login", "logout", "configure", "connect", "disconnect":
 		return true
 	}
 	return false
+}
+
+// Replaced in tests.
+var openBrowser = login.Browser
+
+func loginCLI(ctx context.Context, c control.Client, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	f := flag.NewFlagSet("login", flag.ContinueOnError)
+	f.SetOutput(stderr)
+	provider := f.String("provider", login.DefaultProvider, "microsoft, google, github, or choose on the site")
+	site := f.String("site", loginSite(), "address of the login site")
+	server := f.String("server", "", "gateway of the account service (default: the one of the built-in site, else the site's host, port 27183)")
+	noBrowser := f.Bool("no-browser", false, "only print the address, to open on this computer")
+	code := f.Bool("code", needsCode(), "sign in on another device and paste the code it shows")
+	wait := f.Int("wait", 30, "seconds to wait for the gateway login")
+	if f.Parse(args) != nil || f.NArg() != 0 {
+		return 2
+	}
+	if *provider == "choose" {
+		*provider = ""
+	}
+	q := loginRequest{provider: *provider, site: *site, gateway: *server}
+	byCode := *code && !*noBrowser
+	if byCode {
+		q.paste = pasteCode(stdin, stderr)
+	}
+	q.open = func(address string) error {
+		if byCode {
+			fmt.Fprintln(stderr, "在手机或其他电脑的浏览器中打开这个网址并登录：")
+		} else {
+			fmt.Fprintln(stderr, "在浏览器中完成登录：")
+		}
+		fmt.Fprintln(stderr, address)
+		if *noBrowser || byCode {
+			return nil
+		}
+		return openBrowser(address)
+	}
+	res, err := signIn(ctx, c, q)
+	if err != nil {
+		fmt.Fprintln(stderr, "FastPeer:", err)
+		return 1
+	}
+	who := accountName(control.Account{Provider: res.Account.Provider, Label: res.Account.Label})
+	fmt.Fprintf(stdout, "已登录 %s，本机节点名 %s\n", who, res.Node)
+	s, err := waitFor(ctx, c, time.Duration(*wait)*time.Second, func(s control.Status) bool {
+		return s.State == "online" || s.State == "failed" || (s.Error != "" && s.State != "connecting")
+	})
+	if err != nil {
+		fmt.Fprintln(stderr, "FastPeer:", err)
+		return 1
+	}
+	printStatus(stdout, s)
+	if s.State != "online" {
+		fmt.Fprintf(stderr, "FastPeer: 还没有登录网关，后台会继续重试。用 %s status 查看\n", cliName())
+		return 1
+	}
+	return 0
 }
 
 func splitServer(v string) (string, int, error) {
@@ -271,8 +342,11 @@ func printStatus(w io.Writer, s control.Status) {
 	} else if s.Host != "" {
 		fmt.Fprintln(w, "网关："+net.JoinHostPort(s.Host, strconv.Itoa(s.Port)))
 	}
+	if !s.ReadOnly && s.Account != nil {
+		fmt.Fprintln(w, "账号："+accountName(*s.Account))
+	}
 	if !s.ReadOnly && s.State != "unavailable" && !s.Configured {
-		fmt.Fprintf(w, "配置：尚未设置服务器和 Token，运行 sudo %s configure --server 主机[:端口]\n", cliName())
+		fmt.Fprintf(w, "配置：尚未登录，运行 sudo %s login。自建网关用 configure --server 主机[:端口]\n", cliName())
 	}
 	if s.Error != "" {
 		fmt.Fprintln(w, "错误："+s.Error)

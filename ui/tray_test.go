@@ -29,7 +29,7 @@ func TestTrayOffersInstallAndOpensSettings(t *testing.T) {
 	app.WaitUntil(3*time.Second, func() bool { return len(app.Surfaces()) > 1 })
 	settings := app.Surface("index:1")
 	if runtime.GOOS == "darwin" {
-		settings.Find("id:server")
+		settings.Find("id:login")
 	}
 	app.WaitUntil(3*time.Second, func() bool { return settings.Exists("id:service") })
 	app.ClickTray("index:0", core.MouseButtonRight)

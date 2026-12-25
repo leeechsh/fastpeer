@@ -73,7 +73,7 @@ fastpeer forward delete dev-ssh
 - **Windows**：弹出 UAC 确认。核心程序 `fastp2p.exe` 与界面放在同一目录。
 - **Linux**：终端界面占用屏幕，无法转交给 sudo，所以界面显示要运行的命令，例如 `sudo './fastp2p' setup-service`。界面本身以 root 运行时直接执行。
 
-首次手动打开托盘、后台服务又未安装时，界面会打开设置窗口。安装后由有操作权限的用户在设置窗口填写服务器和 Token 再连接。
+首次手动打开托盘、后台服务又未安装时，界面会打开设置窗口。安装后由有操作权限的用户在设置窗口登录账号。
 
 `setup-service` 也可以直接在终端运行。它与 `--install <Token>` 不同：不连接网关，不校验 Token，只注册服务并创建空配置。服务启动后等待界面写入配置。
 
@@ -125,21 +125,21 @@ macOS 在终端执行 `/Applications/FastPeer.app/Contents/MacOS/fastpeer update
 客户端仓库的 `scripts/install.sh.in`（macOS、Linux）和 `scripts/install.ps1.in`（Windows）是安装脚本模板。发布时 `scripts/render_installer.py` 写入版本、下载地址、各安装包的 SHA-256 和内置网关，生成 Release 里的 `install.sh` 和 `install.ps1`。统一入口从 GitHub 最新正式版提供对应的镜像脚本：macOS 和 Linux 使用同一 Shell 脚本，Windows 使用 PowerShell 脚本。
 
 ```sh
-curl -fsSL 'https://gh.cslee.cc/fastpeer/install' | bash            # 在终端询问 Token，可留空
+curl -fsSL 'https://gh.cslee.cc/fastpeer/install' | bash            # 装好后用 Microsoft 账号登录
 curl -fsSL 'https://gh.cslee.cc/fastpeer/install' | bash -s -- --server vpn.example.com:27183 --no-prompt
 ```
 
-脚本先下载并校验安装包，再询问 Token，最后用 sudo 一次完成安装：
+脚本先下载并校验安装包，再用 sudo 一次完成安装。只有用 `--server` 指定自建网关时才询问 Token：
 
 1. 检查能否创建虚拟网卡（`fastp2p --check-sdwan`）。
 2. macOS 退出正在运行的托盘，把 `FastPeer.app` 装到 `/Applications`。Linux 创建用户组 `fastpeer`，安装 `/usr/local/fastpeer/fastpeer` 和 `/usr/local/bin/fastpeer`，已有组成员保留操作权限。脚本不会自动把安装者加入该组。
 3. 运行附带核心的 `setup-service`，安装或更新系统服务，保留已有配置和节点身份。
 4. 有 Token 时保存配置并连接。Token 通过标准输入传给服务，不出现在 sudo 的参数里。
-5. macOS 以当前用户打开托盘。
+5. 没有 Token 也没有登录过时，Linux 在终端里直接运行 `fastpeer login`，按 Ctrl+C 可以跳过；macOS 以当前用户打开托盘，在设置窗口登录。`--no-connect` 和 `--no-prompt` 不会要求登录。
 
-重装或更新时，不带参数就沿用已保存的服务器和 Token。带 `--token` 会先断开再改配置，因为服务在连接状态下不接受修改。指定了另一个服务器但没给 Token 时，如果那个服务器以前存过 Token 就切换过去，否则保留原配置并恢复连接。解压出的程序要能执行，`/tmp` 以 noexec 挂载时脚本改用 `/var/tmp` 或家目录，也可以用 `TMPDIR` 指定。
+重装或更新时，不带参数就沿用已保存的账号或 Token。带 `--token` 会先断开再改配置，因为服务在连接状态下不接受修改。指定了另一个服务器但没给 Token 时，如果那个服务器以前存过 Token 就切换过去，否则保留原配置并恢复连接。解压出的程序要能执行，`/tmp` 以 noexec 挂载时脚本改用 `/var/tmp` 或家目录，也可以用 `TMPDIR` 指定。
 
-没有 Token 也能安装，之后由有权限的用户在托盘设置、终端界面或命令行中填写。macOS 的命令是 `/Applications/FastPeer.app/Contents/MacOS/fastpeer`，Linux 是 `fastpeer`：
+登录和连接也可以之后由有权限的用户在托盘设置、终端界面或命令行中进行，自建网关用 `configure`。macOS 的命令是 `/Applications/FastPeer.app/Contents/MacOS/fastpeer`，Linux 是 `fastpeer`：
 
 ```sh
 sudo fastpeer configure --server vpn.example.com:27183   # 在终端输入 Token，不回显
@@ -151,7 +151,7 @@ sudo fastpeer disconnect
 
 其他选项：`--no-connect` 只保存不连接，`--package 文件` 使用已下载的安装包（仍校验 SHA-256），`--dry-run` 只下载校验，`--uninstall` 卸载并保留配置，`--purge` 卸载并删除配置。支持 macOS arm64、x86_64（在 Rosetta 下运行时也装 arm64 版），Linux x86_64、aarch64；Linux 的核心静态链接，不依赖 glibc 版本。
 
-Windows 在管理员 PowerShell 中运行 `& ([scriptblock]::Create((irm 'https://gh.cslee.cc/fastpeer/install?os=windows')))`。脚本校验 zip 和核心的控制接口版本，把 `fastp2p.exe` 和 `fastpeer.exe` 装到 `C:\Program Files\fastpeer`，有 Token 时运行 `fastp2p install --service`（Token 经环境变量传入，不出现在命令行），没有时运行 `setup-service`，最后以当前用户打开托盘。还支持 `-NoPrompt`、`-Package`、`-DryRun`、`-Uninstall`、`-Purge`。脚本只用 ASCII 字符，避免 Windows PowerShell 5 按本地代码页读错。
+Windows 在管理员 PowerShell 中运行 `& ([scriptblock]::Create((irm 'https://gh.cslee.cc/fastpeer/install?os=windows')))`。脚本校验 zip 和核心的控制接口版本，把 `fastp2p.exe` 和 `fastpeer.exe` 装到 `C:\Program Files\fastpeer`，默认运行 `setup-service`，再以当前用户打开托盘，在设置窗口登录。自建的发 Token 网关可以加 `-Token`，这时运行 `fastp2p install --service`（Token 经环境变量传入，不出现在命令行）。`-NoPrompt` 已不起作用，保留它是为了兼容旧命令。还支持 `-Package`、`-DryRun`、`-Uninstall`、`-Purge`。脚本只用 ASCII 字符，避免 Windows PowerShell 5 按本地代码页读错。
 
 ### 打包
 
@@ -163,7 +163,33 @@ python3 scripts/package.py --target macos-arm64 --ui fastpeer --core fastp2p --o
 
 ## 使用
 
-有管理权限时，在「连接设置」输入主机和端口，例如 `vpn.example.com:27183`。IPv6 地址带方括号。Token 是 16 位十进制数字。点击「保存配置」后点击「连接」。更改配置前先断开。同一服务器留空 Token 会沿用已保存的凭据，更换主机或端口必须重新输入。内置网关使用自带的信任锚；其他网关默认使用系统 CA。已有配置中的私有 CA 可在同一地址使用，更换地址会清除原来的 CA 设置。
+### 账号登录（默认）
+
+设置窗口默认显示「使用 Microsoft 登录」。点击后在浏览器中登录微软账号并确认，回到 FastPeer 后本机自动连接账号网关，不需要 Token。命令行用法：
+
+```bash
+sudo fastpeer login                      # 默认 Microsoft
+sudo fastpeer login --provider choose    # 在登录网站上选择 Microsoft、Google 或 GitHub
+sudo fastpeer login --code               # 在其他设备上登录，再粘贴代码
+fastpeer login --no-browser              # 只显示网址，由你在本机的浏览器中打开
+sudo fastpeer logout                     # 退出账号
+```
+
+没有桌面、通过 SSH 使用，或在 Linux 上以 root 运行时，`login` 自动改用粘贴代码的方式：在手机或其他电脑上打开显示的网址，登录后网站给出一段代码，粘贴回终端即可。代码 5 分钟内有效，只能用一次，别的程序拿到也用不了。
+
+过程：界面在 `127.0.0.1` 的随机端口等待，打开登录网站的 `/login/microsoft`。登录网站把一次性代码交回这个端口，界面请后台服务用本机设备密钥签名，换取 16 位 Token 和节点名，然后先断开、写入网关地址、Token 和节点名，再连接。设备密钥与网关准入使用的是同一把（配置旁的 `.relay-id`，或 `FASTPEER_RELAY_IDENTITY`），只在后台服务里使用，界面拿不到私钥。网关同时核对 Token 和这把密钥，所以把配置文件复制到别的电脑上也登录不了。
+
+登录网站默认是 `https://fastremote.cslee.cc`（测试域名，尚未部署，公开发布前要换成正式域名），可以用 `FASTPEER_LOGIN_URL` 或 `--site` 改。默认登录网站对应的账号网关是内置的 `fastpeer.cslee.cc:27183`，核心自带它的 CA。换成别的登录网站时，网关默认在该网站的同一主机、端口 27183，按系统 CA 校验证书。都可以用 `FASTPEER_LOGIN_GATEWAY` 或 `--server` 改。账号网关只接受登录网站发放的 Token，且要和签名用的设备密钥对上。
+
+登录后设置窗口和 `fastpeer status` 会显示账号，并可退出登录。退出时先通知登录网站收回 Token，再断开并清除本机的 Token、账号和组网设置，设备密钥和自己配置的端口转发保留。登录网站连不上时不会退出，连接也不变。登录或退出途中保存失败时，会恢复原来的连接。
+
+直连不经过网关，所以由客户端结束不该再有的会话：本机被网关拒绝（已被移出账号，或账号停用）时关闭全部隧道；账号的设备名单里少了谁，就关闭与它的隧道。名单来自组网设置，不接收组网设置的设备（如没有网卡权限又没有启用无 TUN 模式的）不在名单里，对方无法据此断开。用 Token 接入的设备不受影响。
+
+`--purge` 只清除本机，不会通知登录网站。彻底删除前先退出登录。
+
+### Token
+
+自建网关仍用 Token：点击「使用 Token」，在表单输入主机和端口，例如 `vpn.example.com:27183`。IPv6 地址带方括号。Token 是 16 位十进制数字。点击「保存配置」后点击「连接」。更改配置前先断开。同一服务器留空 Token 会沿用已保存的凭据，更换主机或端口必须重新输入。内置网关使用自带的信任锚；其他网关默认使用系统 CA。已有配置中的私有 CA 可在同一地址使用，更换地址会清除原来的 CA 设置。
 
 「已登录网关」表示本机网关连接已就绪。虚拟网卡启用时，托盘、连接设置或状态窗口、Linux TUI 和 `fastpeer status` 会在连接状态下方显示「本机组网 IP」。只读账户也可查看。仅使用端口转发、网卡关闭或旧版后台未提供地址时，界面隐藏这一行。
 
@@ -237,7 +263,7 @@ cslee.8 只有管理接口。不要手工向 Users 或 Everyone 开放 `control.
 
 已安装的新版 C 服务启动时建立本机流套接字。macOS 默认使用 `/private/var/fastpeer/control.sock`，其目录由 root 管理。Linux 默认使用 `/var/run/fastpeer-control.sock`。macOS 对系统管理员组开放，服务还按对端 UID 检查身份；Linux 系统服务在连接时获取内核提供的身份，根据操作分别授权。Windows 10/11 使用 WinSock AF_UNIX，按两个套接字的文件 ACL 和各自允许的命令鉴权；可用本地 `FastPeer Operators` 组向指定用户授权。授予操作权限意味着允许该用户改变整台设备的网关和网络连接。
 
-接口只接受有界的 JSON 行，操作包括 `status`、`watch`、`configure`、`connect`、`disconnect`、`setMode` 和 `forward`，Windows 状态接口另有 `claim`。只有管理端收到 `forwards`、`forwardRevision` 和可选的 `meshForward` 能力标记。Mesh 规则使用同一 `forward` 接口，指定 `via=mesh`，省略 `host`，仅允许 IPv4 回环监听。修改请求携带读到的规则版本，按从 1 起的编号定位已有规则。状态和错误响应均不返回凭据。Unix 配置是权限 0600 的文件，Windows 复用已有 DPAPI 配置读写。连接意图保存在配置旁的 `.ui-state` 文件。界面通过单个订阅接收状态；规则修改成功后订阅者会收到新的状态。不要把控制套接字转发到网络。
+接口只接受有界的 JSON 行，操作包括 `status`、`watch`、`configure`、`connect`、`disconnect`、`setMode`、`forward`、`loginSign` 和 `signOut`，Windows 状态接口另有 `claim`。`configure` 可带 `node`，写入账号登录确定的节点名并关闭自动命名，这时必须同时给 Token。账号登录还带上 `account`（登录网站、平台和账号名），只有管理端能在状态里看到，`signOut` 清除它和 Token。`loginSign` 只在管理端可用：不带 `message` 时返回设备公钥；带 `message` 时只签以 `FastP2P login v1`、`FastP2P logout v1` 或 `FastP2P vouch v1` 加换行开头、不超过 1024 字节的消息，与网关准入证明的签名内容互不重叠。只有管理端收到 `forwards`、`forwardRevision` 和可选的 `meshForward` 能力标记。Mesh 规则使用同一 `forward` 接口，指定 `via=mesh`，省略 `host`，仅允许 IPv4 回环监听。修改请求携带读到的规则版本，按从 1 起的编号定位已有规则。状态和错误响应均不返回凭据。Unix 配置是权限 0600 的文件，Windows 复用已有 DPAPI 配置读写。连接意图保存在配置旁的 `.ui-state` 文件。界面通过单个订阅接收状态；规则修改成功后订阅者会收到新的状态。不要把控制套接字转发到网络。
 
 ## 验证
 

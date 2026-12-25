@@ -2,8 +2,9 @@
 # Kept ASCII: Windows PowerShell 5 may decode a downloaded script as Windows-1252,
 # where some UTF-8 bytes read as typographic quotes and break parsing.
 # Run in PowerShell opened with "Run as administrator":
-#   & ([scriptblock]::Create((irm '<this script>'))) -Token 1234567890123456
-# Without -Token the script asks; leave it empty and set it later in the tray.
+#   & ([scriptblock]::Create((irm '<this script>')))
+# Sign in with a Microsoft account in the FastPeer window that opens. -Token is
+# for a gateway that hands out tokens. -NoPrompt no longer does anything.
 param(
     [string]$Token = '',
     [switch]$NoPrompt,
@@ -213,13 +214,6 @@ try {
     Write-Host ($packageVersion + ' - SHA-256 OK')
     if ($DryRun) { Write-Host 'Verified. Nothing was changed.'; return }
 
-    if (-not $Token -and -not $NoPrompt -and [Environment]::UserInteractive) {
-        $secure = Read-Host 'Token (16 digits; leave empty to set it later in the tray)' -AsSecureString
-        $plain = [Runtime.InteropServices.Marshal]::PtrToStringBSTR([Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure))
-        if ($plain -and $plain -notmatch '^[1-9][0-9]{15}$') { Fail 'The token is 16 digits and does not start with 0' }
-        $Token = $plain
-    }
-
     $installed = Join-Path $dir 'fastp2p.exe'
     $keepService = $false
     if (Test-Path -LiteralPath $installed) {
@@ -254,6 +248,7 @@ try {
     Write-Host "  Tray program: $tray (running, in the notification area)"
     Write-Host '  Shortcuts: FastPeer in the Start menu and on the desktop'
     Write-Host '  Standard users can view status and peers without elevation.'
+    if (-not $Token -and -not $keepService) { Write-Host '  Sign in with your Microsoft account in the FastPeer window, unless this computer already did.' }
     if (-not $Token) { Write-Host '  To change settings, run the tray as administrator or use a FastPeer Operators account.' }
     Write-Host '  Uninstall: run the install command again with -Uninstall or -Purge'
 } finally {

@@ -818,6 +818,7 @@ struct fastp2p_client {
     const char *ca_pem, *tls_host;
     char error[192], path[2048], hostname[256], device_id[33];
     int automatic_node;
+    int account; /* signed in to an account, see fp_client_set_account */
     char node_hint[32];
     char display_app[32], display_device[129];
     uint16_t port, public_port, requested_public_port;
@@ -29144,6 +29145,20 @@ static void gateway_failed_curl(fastp2p_client *c, CURLcode rv) {
                  curl_easy_strerror(rv), (int)rv, http);
     emit(c, FASTP2P_EVENT_ERROR, 0, FASTP2P_EIO, message);
     close_gateway(c);
+    /* Refused, not unreachable: this device was signed out, or its account is off. */
+    if (c->account && (http == 401 || http == 403))
+        fp_client_drop_peer(c, NULL);
+}
+void fp_client_set_account(fastp2p_client *c, int enabled) {
+    if (c)
+        c->account = enabled != 0;
+}
+void fp_client_drop_peer(fastp2p_client *c, const char *node) {
+    if (!c)
+        return;
+    for (int i = 0; i < NT; ++i)
+        if (c->tunnels[i].state && (!node || !strcmp(c->tunnels[i].peer, node)))
+            close_tunnel(c, i, "no longer in the same account");
 }
 static int nat_discovery_open(fastp2p_client *c, int family);
 static int start_nat_discovery(fastp2p_client *c) {

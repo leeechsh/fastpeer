@@ -2,7 +2,8 @@
 # FastPeer @UIVERSION@ (core @TAG@) for macOS and Linux.
 # Linux can also install a private user service without system privileges.
 #   curl -fsSL '<this script>' | bash -s -- [--token <16 digits>] [--server host[:port]]
-# Without --token the script asks in the terminal; leave it empty to set it later.
+# Without either, the script installs FastPeer and has you sign in with a Microsoft
+# account. Tokens are for gateways of your own: with --server it asks for one.
 # Invoke only after the whole function arrives.
 set +x
 set -euo pipefail
@@ -34,9 +35,10 @@ tag_newer() {
 usage() {
   cat <<'EOF'
 用法: curl -fsSL '<安装脚本地址>' | bash -s -- [选项]
-  --token <16 位数字>     指定接入码（Token）。建议省略，按提示隐藏输入
-  --server <主机[:端口]>  自定义网关地址，默认 @SERVER@
-  --no-prompt            不在终端询问；没有 Token 时只安装，稍后再配置
+默认安装后用 Microsoft 账号登录，不需要接入码。
+  --server <主机[:端口]>  改用自建网关，会在终端询问接入码（Token）
+  --token <16 位数字>     直接指定接入码。建议省略，按提示隐藏输入
+  --no-prompt            不在终端询问，只安装，稍后再登录
   --no-connect           只保存配置，不连接
   --mode auto|tun|no-tun  Linux 接入模式，默认 auto，TUN 不可用时使用本机 SOCKS5
   --no-tun               等同于 --mode no-tun
@@ -73,6 +75,21 @@ configure_user() (
   done
   fail '用户配置进程未就绪'
 )
+
+# sign_in runs the login command given as its arguments. stdin carries this
+# script, so the code that people paste comes from the terminal.
+sign_in() {
+  [ "$prompt" = 1 ] && { : </dev/tty; } 2>/dev/null || return 1
+  say ''
+  say '现在登录账号。按 Ctrl+C 可以跳过，稍后再登录。'
+  # Ctrl+C ends the login, not the installer.
+  trap : INT
+  local done=0
+  "$@" login </dev/tty || done=$?
+  trap - INT
+  [ "$done" = 0 ] || say '这次没有完成登录，可以稍后再登录。'
+  return "$done"
+}
 
 install_user() {
   local profile="$personal/user.json" program="$personal/fastp2p"
@@ -116,13 +133,17 @@ install_user() {
   if [ "$mode" = no-tun ] || [ "$preference" = keep ]; then
     say '无 TUN 模式默认在 127.0.0.1:1080 提供免密 SOCKS5，同机其他用户也能使用。'
   fi
+  if [ "$connect" = 1 ] && [ ! -s "$profile" ] && [ "$chosen" = 0 ]; then sign_in "$client" || true; fi
   if [ "$connect" = 0 ] || [ ! -s "$profile" ]; then
     [ "$connect" = 1 ] || say '已按 --no-connect 跳过启动。'
-    [ -s "$profile" ] || say '尚未配置接入码。运行 configure 时再按提示输入。'
     say '准备连接时，依次执行以下命令（无需 sudo）'
     [ "$connect" = 1 ] || printf '  %q start\n' "$client"
-    [ -s "$profile" ] || printf '  %q configure --server %q\n' "$client" "$server"
-    printf '  %q connect\n' "$client"
+    if [ -s "$profile" ]; then printf '  %q connect\n' "$client"
+    elif [ "$chosen" = 0 ]; then printf '  %q login\n' "$client"
+    else
+      printf '  %q configure --server %q\n' "$client" "$server"
+      printf '  %q connect\n' "$client"
+    fi
   fi
   printf '查看登录状态和组网 IP\n  %q status\n' "$client"
   printf '查看实时日志（按 Ctrl+C 退出查看）\n  %q logs -f\n' "$client"
@@ -324,9 +345,9 @@ main() {
 
   # stdin carries the script. Only read credentials from a hidden terminal prompt.
   [ -n "$server" ] || server=$default_server
-  if [ -z "$token" ] && [ "$prompt" = 1 ] && { : </dev/tty; } 2>/dev/null; then
+  if [ "$chosen" = 1 ] && [ -z "$token" ] && [ "$prompt" = 1 ] && { : </dev/tty; } 2>/dev/null; then
     printf '使用接入码时将连接网关 %s\n' "$server" >/dev/tty
-    printf '如需更换网关，按 Ctrl+C 退出，重新运行时加上 --server 主机:端口。\n' >/dev/tty
+    printf '如果没有接入码，按 Ctrl+C 退出，去掉 --server 重新运行，用 Microsoft 账号登录。\n' >/dev/tty
     printf '粘贴管理员提供的 16 位数字后按回车。输入时屏幕不显示字符。\n' >/dev/tty
     printf '直接回车跳过输入。首次安装可稍后配置，重装同一网关时沿用原接入码。\n' >/dev/tty
     while :; do
@@ -423,7 +444,7 @@ main() {
   local configured=0 current
   current=$(as_root "$cli" status 2>/dev/null || true)
   local saved=1 disconnected=0
-  printf '%s\n' "$current" | grep -q '尚未设置服务器和 Token' && saved=0
+  printf '%s\n' "$current" | grep -q '^配置：尚未' && saved=0
   if [ "$os" = linux ]; then
     # Auto preserves an intentional no-TUN selection on reinstall.
     if [[ "$current" == *"接入模式 · 无 TUN"* ]] && [ "${requested:-auto}" = auto ]; then
@@ -446,12 +467,12 @@ main() {
   if [ -z "$token" ] && [ "$saved" = 1 ] && { [ "$chosen" = 0 ] || printf '%s\n' "$current" | grep -qxF "网关：$address"; }; then
     configured=1
     if [ "$keep_service" = 1 ] && [ "$chosen" = 0 ]; then connect=0; fi
-    say '沿用已保存的服务器和 Token。'
+    say '沿用已保存的账号或接入码。'
   elif [ -n "$token" ]; then
     [ "$disconnected" = 1 ] || as_root "$cli" disconnect >/dev/null 2>&1 || true
     printf '%s\n' "$token" | as_root "$cli" configure --server "$server" --token-stdin >/dev/null || fail '保存配置失败'
     configured=1
-  else
+  elif [ "$chosen" = 1 ]; then
     [ "$disconnected" = 1 ] || as_root "$cli" disconnect >/dev/null 2>&1 || true
     if as_root "$cli" configure --server "$server" --token-stdin </dev/null >/dev/null 2>&1; then
       configured=1 # a token for this gateway was saved before
@@ -463,6 +484,10 @@ main() {
   if [ "$configured" = 1 ] && [ "$connect" = 1 ]; then
     as_root "$cli" connect --wait 30 || say '后台会继续重试，稍后在界面里查看。'
   fi
+  # On macOS the app opens its window, where people sign in.
+  if [ "$configured" = 0 ] && [ "$connect" = 1 ] && [ "$chosen" = 0 ] && [ "$os" = linux ] && sign_in as_root "$cli"; then
+    configured=1
+  fi
 
   say ''
   say 'FastPeer 已安装。'
@@ -473,12 +498,14 @@ main() {
     else
       say '  托盘程序：          /Applications/FastPeer.app（没能自动打开，请在「应用程序」里打开）'
     fi
-    [ "$configured" = 1 ] || say '  设置 Token 和服务器：点菜单栏图标，打开「设置」填写'
+    [ "$configured" = 1 ] || say '  登录：              点菜单栏图标，打开「设置」，用 Microsoft 账号登录'
   else
     say '  打开终端界面：      fastpeer'
     say '  查看状态：          fastpeer status'
-    if [ "$configured" = 0 ]; then
-      say '  配置网关和 Token 可运行'
+    if [ "$configured" = 0 ] && [ "$chosen" = 0 ]; then
+      say '  登录并连接：        sudo fastpeer login'
+    elif [ "$configured" = 0 ]; then
+      say '  配置网关和接入码可运行'
       printf '                      sudo fastpeer configure --server %q\n' "$server"
       say '                      sudo fastpeer connect'
     fi

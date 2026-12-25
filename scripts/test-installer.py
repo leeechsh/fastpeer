@@ -53,7 +53,7 @@ case "$1" in
     [ -e "$FIXTURE/service" ] || exit 1
     if [ -f "$FIXTURE/no-tun" ]; then echo '接入模式 · 无 TUN'; else echo '接入模式 · TUN（系统网卡）'; fi
     if [ -e "$FIXTURE/current" ]; then echo "网关：$(cat "$FIXTURE/current")"
-    else echo '配置：尚未设置服务器和 Token'; fi ;;
+    else echo '配置：尚未登录，运行 sudo fastpeer login'; fi ;;
   disconnect) ;;
   mode)
     [ "${MODE_ERROR:-0}" = 0 ] || exit 1
@@ -69,6 +69,13 @@ case "$1" in
     else [ -e "$FIXTURE/saved-$3" ] || exit 1; fi
     case "$3" in *:*) echo "$3" ;; *) echo "$3:27183" ;; esac >"$FIXTURE/current" ;;
   connect) echo 'online' ;;
+  login)
+    printf 'code> '
+    IFS= read -r code || code=''
+    [ "$code" = good ] || exit 1
+    p=$HOME/.local/share/fastpeer/standalone
+    if [ -d "$p" ] && [ ! -e "$FIXTURE/service" ]; then echo configured >"$p/user.json"
+    else echo account.example:27183 >"$FIXTURE/current"; fi ;;
   *) exit 3 ;;
 esac
 '''
@@ -163,7 +170,7 @@ class Installer(unittest.TestCase):
         self.assertNotIn(self.token, p.stdout + p.stderr)
         return p
 
-    def interactive(self, replies, *args, **env):
+    def interactive(self, replies, *args, prompt='接入码（Token）> ', hidden=True, **env):
         # As in curl | bash, stdin carries the installer while /dev/tty carries replies.
         script = self.dir / 'install.sh'
         script.write_text(self.script)
@@ -176,7 +183,7 @@ class Installer(unittest.TestCase):
             finally:
                 os._exit(127)
         output = bytearray()
-        prompt = '接入码（Token）> '.encode()
+        prompt = prompt.encode()
         deadline = time.monotonic() + 20
         answered = 0
         try:
@@ -191,7 +198,7 @@ class Installer(unittest.TestCase):
                     if not data:
                         break
                     output.extend(data)
-                if output.count(prompt) > answered and not termios.tcgetattr(terminal)[3] & termios.ECHO:
+                if output.count(prompt) > answered and not (hidden and termios.tcgetattr(terminal)[3] & termios.ECHO):
                     self.assertLess(answered, len(replies))
                     os.write(terminal, (replies[answered] + '\n').encode())
                     answered += 1
@@ -231,14 +238,52 @@ class Installer(unittest.TestCase):
 
     def test_container_prompt(self):
         out = self.interactive(['example.invalid', '123', '0' * 16, ' ' + self.token + ' '],
-                               '--user', '--no-tun')
-        for label in ('fastpeer.cslee.cc:27183', '不显示字符', '只能输入数字', '已输入 3 位',
+                               '--user', '--no-tun', '--server', 'vpn.example.test')
+        for label in ('vpn.example.test', '不显示字符', '只能输入数字', '已输入 3 位',
                       '首位不能为 0', 'fastpeer status', 'fastpeer logs -f'):
             self.assertIn(label, out)
         self.assertNotIn('管理服务器 [', out)
         self.assertNotIn('configure --server', out)
-        self.assertIn('ui configure --server fastpeer.cslee.cc:27183 --token-stdin', self.read('log'))
+        self.assertIn('ui configure --server vpn.example.test --token-stdin', self.read('log'))
+        self.assertNotIn('ui login', self.read('log'))
         self.assertNotIn(self.token, self.read('log'))
+
+    def test_sign_in_after_install(self):
+        # No Token is asked for; the login reads the terminal, not this script.
+        out = self.interactive(['good'], prompt='code> ', hidden=False)
+        self.assertNotIn('接入码', out)
+        self.assertIn('ui login', self.read('log'))
+        self.assertNotIn('ui configure', self.read('log'))
+        self.assertIn('FastPeer 已安装', out)
+        self.assertNotIn('sudo fastpeer login', out)
+        (self.dir / 'log').write_text('')
+        p = self.run_script()  # signed in already
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn('沿用已保存', p.stdout)
+        self.assertNotIn('ui login', self.read('log'))
+
+    def test_unfinished_sign_in_keeps_the_installation(self):
+        out = self.interactive(['bad'], prompt='code> ', hidden=False)
+        self.assertIn('没有完成登录', out)
+        self.assertIn('sudo fastpeer login', out)
+        self.assertTrue(self.tui())
+        out = self.interactive([chr(3)], prompt='code> ', hidden=False)  # Ctrl+C
+        self.assertIn('没有完成登录', out)
+        self.assertIn('FastPeer 已安装', out)
+
+    def test_container_sign_in(self):
+        out = self.interactive(['bad'], '--user', '--no-tun', prompt='code> ', hidden=False)
+        self.assertIn('fastpeer login', out)
+        out = self.interactive(['good'], '--user', '--no-tun', prompt='code> ', hidden=False)
+        self.assertLess(self.read('log').index('ui start'), self.read('log').index('ui login'))
+        self.assertNotIn('准备连接时', out)
+        self.interactive([], '--user', '--no-tun')  # signed in already
+
+    def test_no_connect_does_not_sign_in(self):
+        for args in ((), ('--user', '--no-tun')):
+            out = self.interactive([], '--no-connect', *args)
+            self.assertNotIn('ui login', self.read('log'))
+            self.assertIn('fastpeer login', out)
 
     def test_container_skip_and_custom_gateway(self):
         out = self.interactive([''], '--user', '--no-tun', '--server', 'other.example.test', '--no-connect')
@@ -252,15 +297,15 @@ class Installer(unittest.TestCase):
         self.assertIn('vpn.example.test', out)
         self.assertIn('ui configure --server vpn.example.test --token-stdin', self.read('log'))
 
-    def test_blank_prompt_preserves_user_profile(self):
+    def test_reinstall_preserves_user_profile(self):
         self.interactive([self.token], '--user', '--no-tun', '--server', 'vpn.example.test')
         config = self.dir / '.local/share/fastpeer/standalone/user.json'
         config.write_text('preserve me')
         (self.dir / 'log').write_text('')
-        out = self.interactive([''], '--user', '--no-tun')
+        out = self.interactive([], '--user', '--no-tun')
         self.assertEqual(config.read_text(), 'preserve me')
         self.assertNotIn('ui configure', self.read('log'))
-        self.assertNotIn('尚未配置接入码', out)
+        self.assertNotIn('ui login', self.read('log'))
 
     def test_reject_token_as_server(self):
         p = self.run_script('--server', self.token)
@@ -441,7 +486,8 @@ class Installer(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertTrue(self.tui())
         self.assertNotIn('ui connect', self.read('log'))
-        self.assertIn('sudo fastpeer configure --server fastpeer.cslee.cc:27183', p.stdout)
+        self.assertIn('sudo fastpeer login', p.stdout)
+        self.assertNotIn('Token', p.stdout)
 
     def test_reinstall_keeps_settings(self):
         self.assertEqual(self.run_script('--token', self.token, '--server', 'vpn.example.test').returncode, 0)

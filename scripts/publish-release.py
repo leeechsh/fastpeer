@@ -208,7 +208,7 @@ def publish(kind, files, repository, sha, ref, ref_type, run_id, token, explicit
         body += ('\n\n**升级提示**  从 0.1.2 或更早版本迁移时，请先用下方完整安装脚本覆盖安装一次。'
                  '已使用自建网关的设备可为 Windows 命令加 `-NoPrompt`，macOS 和 Linux 改用 `bash -s -- --no-prompt`，保留现有配置与身份。'
                  '旧客户端通过网关升级只会替换核心。完整安装后可从托盘或终端检查更新，核心和界面同步替换，启动检查失败时自动尝试恢复上一版。')
-        body += ('\n\nmacOS / Linux 安装（在终端询问 Token，可留空稍后设置）\n\n```bash\ncurl -fsSL ' + download +
+        body += ('\n\nmacOS / Linux 安装（装好后用 Microsoft 账号登录）\n\n```bash\ncurl -fsSL ' + download +
                  '/install.sh | bash\n```\n\nWindows 安装（以管理员身份打开 PowerShell）\n\n```powershell\n'
                  "& ([scriptblock]::Create((irm '" + download + "/install.ps1')))\n```")
     metadata = {'tag_name': tag, 'target_commitish': sha,

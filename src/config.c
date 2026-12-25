@@ -192,6 +192,8 @@ static int create_json(const char *text, const char *token_text, const char *ca,
         const char *hint = op_string(network, "NodeHint");
         if (*hint) (void)fp_client_set_node_hint(*out, hint);
     }
+    if (!rv && json_object_is_type(op_get(root, "account"), json_type_object))
+        fp_client_set_account(*out, 1);
     if (!rv && port_mapping)
         fp_client_set_auto_port_mapping(*out, json_object_get_boolean(port_mapping));
     if (!rv && ca_pem) fp_client_set_ca_pem(*out, ca_pem);

@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/leeechsh/fastpeer/ui/internal/control"
+	"github.com/leeechsh/fastpeer/ui/internal/login"
 	"github.com/leeechsh/fastpeer/ui/internal/service"
 	"github.com/leeechsh/fastpeer/ui/internal/userdaemon"
 	"github.com/nsgo-dev/nsgo/core"
@@ -234,9 +235,86 @@ func canEdit(s control.Status) bool {
 	return !s.ReadOnly && (runtime.GOOS == "darwin" || (s.State != "" && s.State != "loading" && s.State != "unavailable"))
 }
 
+// settings leads with the account login. The gateway and Token form stays one
+// click away for self-hosted gateways.
+func settings(cx *core.Scope, m *model) core.Node {
+	manual := core.NewSignal(cx, false)
+	return core.Show{When: manual.Get,
+		Then: func(scope *core.Scope) core.Node { return tokenSettings(scope, m, func() { manual.Set(false) }) },
+		Else: func(*core.Scope) core.Node { return accountSettings(m, func() { manual.Set(true) }) }}
+}
+
+func accountSettings(m *model, useToken func()) core.Node {
+	return card(
+		cardTitle(lucide.UserRound(), label("账号")),
+		liveText(func() string { return accountNote(m.state.Get()) }, noteText),
+		core.Show{When: func() bool { return m.state.Get().Account != nil },
+			Then: func(*core.Scope) core.Node {
+				return buttonRow(
+					button("logout", secondary, lucide.LogOut(), label("退出登录"), m.signOut),
+					button("login", secondary, lucide.LogIn(), label("重新登录"), func() { m.signIn(login.DefaultProvider) }),
+				)
+			},
+			Else: func(*core.Scope) core.Node {
+				return buttonRow(
+					button("login", primary, lucide.LogIn(), label("使用 Microsoft 登录"), func() { m.signIn(login.DefaultProvider) }),
+					button("use-token", secondary, lucide.KeyRound(), label("使用 Token"), useToken),
+				)
+			}},
+	)
+}
+
+// signIn waits in the background for the browser login to finish.
+func (m *model) signIn(provider string) {
+	if m.busy.Get() || !canEdit(m.state.Get()) {
+		return
+	}
+	if inTerminal && needsCode() {
+		m.notice.Set("这里打不开浏览器。请退出界面，运行 " + cliName() + " login，按提示在其他设备上登录")
+		return
+	}
+	m.busy.Set(true)
+	m.notice.Set("已在浏览器中打开登录页面，完成后回到这里")
+	ctx := m.owner.Context()
+	go func() {
+		res, err := signIn(ctx, m.client, loginRequest{provider: provider, site: loginSite(), open: openBrowser})
+		m.owner.Post(func() {
+			m.busy.Set(false)
+			switch {
+			case err != nil:
+				m.notice.Set(err.Error())
+			case res.Account.Label != "":
+				m.notice.Set("已登录 " + res.Account.Label + "，正在连接")
+			default:
+				m.notice.Set("已登录，正在连接")
+			}
+		})
+	}()
+}
+
+func (m *model) signOut() {
+	if m.busy.Get() || !canEdit(m.state.Get()) {
+		return
+	}
+	m.busy.Set(true)
+	m.notice.Set("正在退出登录")
+	ctx := m.owner.Context()
+	go func() {
+		err := signOut(ctx, m.client)
+		m.owner.Post(func() {
+			m.busy.Set(false)
+			if err != nil {
+				m.notice.Set(err.Error())
+			} else {
+				m.notice.Set("已退出账号")
+			}
+		})
+	}()
+}
+
 // Scope the input values to this branch. Losing access or reconnecting
 // unmounts the form and discards any unsaved credentials.
-func settings(cx *core.Scope, m *model) core.Node {
+func tokenSettings(cx *core.Scope, m *model, useAccount func()) core.Node {
 	addr := core.NewSignal(cx, "")
 	key := core.NewSignal(cx, "")
 	edited := false
@@ -275,7 +353,10 @@ func settings(cx *core.Scope, m *model) core.Node {
 			}, noteText),
 			core.Input{TestID: "token", Value: key.Get, Masked: true, NoAutoCorrect: true, MaxLength: 16, OnChange: key.Set, Placeholder: "16 位数字", Class: inputLook},
 		}},
-		buttonRow(button("save", primary, nil, label("保存配置"), save)),
+		buttonRow(
+			button("save", primary, nil, label("保存配置"), save),
+			button("use-account", secondary, lucide.LogIn(), label("改用 Microsoft 登录"), useAccount),
+		),
 	)
 }
 
