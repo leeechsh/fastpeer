@@ -17,6 +17,7 @@ import (
 
 	"github.com/leeechsh/fastpeer/ui/internal/control"
 	"github.com/leeechsh/fastpeer/ui/internal/login"
+	"github.com/leeechsh/fastpeer/ui/internal/service"
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/nsgotest"
 )
@@ -61,6 +62,7 @@ func TestMicrosoftLoginFromSettings(t *testing.T) {
 		return nil
 	}
 	t.Cleanup(func() { openBrowser = login.Browser })
+	browserHere(t, true)
 
 	// The service, connected to a gateway of its own until now.
 	ln, err := net.Listen("unix", filepath.Join(t.TempDir(), "s"))
@@ -132,6 +134,34 @@ func TestMicrosoftLoginFromSettings(t *testing.T) {
 		t.Fatalf("configure %+v", c)
 	}
 	app.WaitUntil(3*time.Second, func() bool { return app.Exists("text:已登录 Ada，正在连接") })
+}
+
+// browserHere settles whether a browser can open, whatever runs the tests.
+func browserHere(t *testing.T, yes bool) {
+	before := needsCode
+	needsCode = func() bool { return !yes }
+	t.Cleanup(func() { needsCode = before })
+}
+
+// Without a browser the terminal interface leaves the screen to the address
+// and the code. A window has a browser next to it.
+func TestTerminalLoginLeavesTheScreen(t *testing.T) {
+	if !inTerminal {
+		t.Skip("the terminal interface only")
+	}
+	browserHere(t, false)
+	t.Cleanup(func() { afterQuit = nil })
+	fakeService(t, service.State{Checked: true, Installed: true}, nil)
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		return screen(cx, initialModel(cx, control.Status{State: "stopped", SignedOut: true}))
+	}, nsgotest.Size(480, 640))
+	if !app.Exists("text:尚未登录") || afterQuit != nil || app.Exists("id:toggle") {
+		t.Fatal("not waiting for a login")
+	}
+	app.Press("id:login")
+	if afterQuit == nil {
+		t.Fatal("the login did not take over the terminal")
+	}
 }
 
 func TestLoginGateway(t *testing.T) {

@@ -53,7 +53,7 @@ func loginGateway(site, override string) (string, int, error) {
 // needsCode is true where a browser started here would not come up in front of
 // the person, or could not reach this program: no desktop, a remote shell, or
 // root on Linux, which must not run a browser.
-func needsCode() bool {
+var needsCode = func() bool { // replaced in tests
 	return codeNeeded(runtime.GOOS, os.Geteuid(), os.Getenv)
 }
 
