@@ -1031,6 +1031,7 @@ struct fastp2p_client {
     bool refresh_ticket;
     EVP_PKEY *enroll_key, *host_enroll_key;
     uint8_t enroll_proof[FP_CLAIM_SIZE];
+    unsigned enroll_sent;
     uint64_t enroll_next, relay_provider, site_revision, site_expiry;
     fp_node_table node_permits;
     unsigned node_cursor, node_capacity;
@@ -1880,6 +1881,9 @@ int fp_client_set_display(fastp2p_client *c, const char *app, const char *device
         copy_string(c->display_device, sizeof(c->display_device), device))
         return FASTP2P_EINVAL;
     return FASTP2P_OK;
+}
+int fastp2p_client_set_display(fastp2p_client *c, const char *app, const char *device) {
+    return fp_client_set_display(c, app, device);
 }
 static void emit(fastp2p_client *c, fastp2p_event_type type, uint64_t id, int code, const char *message) {
     if (type == FASTP2P_EVENT_ERROR)
@@ -18958,6 +18962,15 @@ static bool enrollment_enabled(const fastp2p_client *c) {
            fastp2p_env_enabled("FASTPEER_AUTO_RELAY", 1);
 }
 
+/* A network that verifies devices holds every login until it is signed. Embedded
+ * clients sign for that alone. A gateway which sent its relay policy ahead of the
+ * challenge has already admitted this login. */
+static bool signs_login(const fastp2p_client *c) {
+    if (!c->embedded)
+        return enrollment_enabled(c);
+    return !c->validate_only && c->host_enroll_key && !c->relay_revision;
+}
+
 static void enroll_device(fastp2p_client *c, const uint8_t *challenge) {
     const char *path = getenv("FASTPEER_RELAY_IDENTITY");
     char local[sizeof(c->config_path) + 16];
@@ -18977,6 +18990,7 @@ static void enroll_device(fastp2p_client *c, const uint8_t *challenge) {
         return;
     }
     c->enroll_next = c->last_rx;
+    c->enroll_sent = 0;
 }
 
 /* Catalog handles belong to the mesh. Fixed site handles are borrowed. */
@@ -19226,10 +19240,12 @@ static void control_message(fastp2p_client *c, uint16_t main, uint16_t sub, cons
         return;
     }
     if (main == 5 && (sub == 7 || sub == 9 || sub == 10 || sub == 15)) {
-        if (!c->login_ok || c->stopping || !enrollment_enabled(c))
+        if (!c->login_ok || c->stopping)
             return;
-        if (sub == 7 && len == 32 && !c->enroll_next)
+        if (sub == 7 && len == 32 && !c->enroll_next && signs_login(c))
             enroll_device(c, data);
+        if (!enrollment_enabled(c))
+            return;
         if (sub == 15 && site_allowed(c))
             install_sites(c, data, len);
         if (sub == 9 && !c->site_revision && site_allowed(c))
@@ -29332,6 +29348,10 @@ static void connect_gateway(fastp2p_client *c) {
     if (enrollment_enabled(c)) {
         size_t used = strlen(c->path);
         snprintf(c->path + used, sizeof(c->path) - used, "&relayAuto=2&relayResume=1&nodeSync=1&relaySites=2&nodeMesh=1");
+    } else if (c->embedded && !c->validate_only && c->host_enroll_key) {
+        /* Asks for the device challenge only. */
+        size_t used = strlen(c->path);
+        snprintf(c->path + used, sizeof(c->path) - used, "&relayAuto=2");
     }
     c->resolve = NULL;
     char addresses[OP_FAM_COUNT][OP_ADDR_TEXT] = {{0}};
@@ -29509,9 +29529,12 @@ static void service_gateway(fastp2p_client *c) {
         report_client(c);
         send_heartbeat(c);
     }
-    if (site_allowed(c) && c->enroll_next && c->login_ok && c->ws_connected && !c->stopping &&
-        mono() >= c->enroll_next) {
-        c->enroll_next = mono() + (c->auto_site && !c->refresh_ticket ? 20 : 2) * NS;
+    if ((c->embedded ? signs_login(c) : site_allowed(c)) && c->enroll_next && c->login_ok &&
+        c->ws_connected && !c->stopping && mono() >= c->enroll_next) {
+        /* A first login settles within seconds. After that it waits for an administrator,
+         * and the gateway forgets a request without a proof for a minute. */
+        bool slow = c->embedded ? ++c->enroll_sent > 6 : c->auto_site && !c->refresh_ticket;
+        c->enroll_next = mono() + (slow ? 20 : 2) * NS;
         ws_frame(c, 5, 8, c->enroll_proof, sizeof(c->enroll_proof));
     }
     if (site_allowed(c) && !c->refresh_ticket && c->site_mesh && !c->stopping) {

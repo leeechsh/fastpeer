@@ -24,6 +24,7 @@ _fastp2p_client_state
 _fastp2p_client_last_error
 _fastp2p_client_set_ip_io
 _fastp2p_client_ip_state
+_fastp2p_client_set_display
 _fastp2p_client_set_embedded
 _fastp2p_client_set_enrollment_seed
 _fastp2p_identity_generate

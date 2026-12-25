@@ -55,6 +55,10 @@ FASTP2P_API int fastp2p_client_set_enrollment_seed(fastp2p_client *, const uint8
 FASTP2P_API int fastp2p_identity_generate(uint8_t seed[32]);
 FASTP2P_API int fastp2p_identity_public(const uint8_t seed[32], uint8_t public_key[32]);
 
+/* 网关管理页显示的应用名和设备名，最长 31 和 128 字节。只供显示，不参与登录和授权。
+ * 启动前设置，[属主线程]。 */
+FASTP2P_API int fastp2p_client_set_display(fastp2p_client *, const char *app, const char *device);
+
 /* 在当前线程循环调用 step，直到停止。与宿主自行调用 step 二选一。 */
 FASTP2P_API int fastp2p_client_run(fastp2p_client *);
 /* [任意线程]，也可在回调内调用。使 run 尽快返回，不等待。 */
