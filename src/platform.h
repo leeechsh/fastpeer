@@ -100,6 +100,8 @@ typedef struct {
     uint32_t mask;
 } op_ipv4_if;
 unsigned op_local_private_ipv4s(op_ipv4_if *out, unsigned max);
+/* Whether a local address (host order) belongs to a VPN or PPP interface. */
+int op_ipv4_on_tunnel(uint32_t addr);
 int op_addr_socketname(op_socket fd, op_addr *out);
 int op_addr_peername(op_socket fd, op_addr *out);
 /* Observations only. Never consult the default route for a live flow. */

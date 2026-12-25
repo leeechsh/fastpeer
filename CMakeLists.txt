@@ -87,7 +87,7 @@ set(FASTP2P_CORE_SOURCES
   core/network/fp_network.c core/path/fp_path.c core/peer/fp_peer.c core/peer/fp_route_stats.c
   core/relay/fp_site.c core/relay/fp_site_auth.c core/relay/fp_enroll.c
   core/relay/fp_site_connection.c core/relay/fp_site_mesh.c core/relay/fp_node.c core/relay/fp_node_trace.c
-  src/client.c src/tcp_nat.c src/stun.c src/tcp_level.c src/lookup.c src/wire.c
+  src/client.c src/session.c src/tcp_nat.c src/stun.c src/tcp_level.c src/lookup.c src/wire.c
   src/config.c src/socks.c src/secure.c src/update.c src/ip_port.c src/sdwan.c src/firewall.c)
 if(WIN32)
   include(cmake/Wintun.cmake)
@@ -200,7 +200,7 @@ if(FASTP2P_BUILD_CLI)
   install(TARGETS fastp2p-client RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
 install(TARGETS fastp2p EXPORT fastp2pTargets LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR} ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR} RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-install(FILES include/fastp2p.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(FILES include/fastp2p.h include/fastp2p_session.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 if(FASTP2P_BUILD_SHARED)
   include(CMakePackageConfigHelpers)
   configure_package_config_file(cmake/fastp2pConfig.cmake.in "${CMAKE_CURRENT_BINARY_DIR}/fastp2pConfig.cmake"
@@ -229,6 +229,17 @@ if(BUILD_TESTING AND NOT ANDROID)
   target_compile_options(test-ip-sdk PRIVATE -UNDEBUG)
   target_link_libraries(test-ip-sdk PRIVATE fastp2p)
   add_test(NAME ip-sdk COMMAND test-ip-sdk)
+  if(UNIX)
+    # Two real QUIC endpoints with a simulated path between them.
+    add_executable(test-session scripts/test-session.c src/session.c)
+    target_compile_definitions(test-session PRIVATE FASTP2P_STATIC)
+    target_link_libraries(test-session PRIVATE fastp2p_quic Threads::Threads)
+    target_include_directories(test-session PRIVATE include src common)
+    foreach(case handshake streams lossy datagrams tiny narrow sizes rate limits closing parallel)
+      add_test(NAME session-${case} COMMAND test-session ${case})
+      set_tests_properties(session-${case} PROPERTIES TIMEOUT 60)
+    endforeach()
+  endif()
   # The subnet proxy packet engine is portable, even without a Wintun adapter.
   add_executable(test-sdwan-proxy scripts/test-sdwan-proxy.c src/sdwan_proxy_core.c)
   target_link_libraries(test-sdwan-proxy PRIVATE fastp2p_platform ${FASTP2P_JSON_TARGET})

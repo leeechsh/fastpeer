@@ -793,6 +793,39 @@ unsigned op_local_private_ipv4s(op_ipv4_if *out, unsigned max) {
 #endif
     return count;
 }
+int op_ipv4_on_tunnel(uint32_t addr) {
+    int tunnel = 0;
+#ifdef _WIN32
+    ULONG size = 32768, rc = ERROR_BUFFER_OVERFLOW;
+    IP_ADAPTER_ADDRESSES *all = NULL;
+    for (int i = 0; i < 3 && rc == ERROR_BUFFER_OVERFLOW; ++i) {
+        free(all);
+        all = malloc(size);
+        if (!all)
+            return 0;
+        rc = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
+                                  GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_SKIP_FRIENDLY_NAME, NULL, all, &size);
+    }
+    for (IP_ADAPTER_ADDRESSES *a = rc == NO_ERROR ? all : NULL; a && !tunnel; a = a->Next)
+        for (IP_ADAPTER_UNICAST_ADDRESS *u = a->FirstUnicastAddress; u; u = u->Next)
+            if (u->Address.lpSockaddr->sa_family == AF_INET &&
+                ntohl(((struct sockaddr_in *)u->Address.lpSockaddr)->sin_addr.s_addr) == addr)
+                tunnel = a->IfType == IF_TYPE_PROP_VIRTUAL || a->IfType == IF_TYPE_TUNNEL ||
+                         a->IfType == IF_TYPE_PPP;
+    free(all);
+#elif !defined(__ANDROID__) || __ANDROID_API__ >= 24
+    struct ifaddrs *list = NULL;
+    if (getifaddrs(&list))
+        return 0;
+    for (const struct ifaddrs *a = list; a && !tunnel; a = a->ifa_next)
+        tunnel = a->ifa_addr && a->ifa_addr->sa_family == AF_INET && (a->ifa_flags & IFF_POINTOPOINT) &&
+                 ntohl(((const struct sockaddr_in *)a->ifa_addr)->sin_addr.s_addr) == addr;
+    freeifaddrs(list);
+#else
+    (void)addr;
+#endif
+    return tunnel;
+}
 static int op_addr_socket(op_socket fd, int peer, op_addr *out) {
     if (!out)
         return -1;

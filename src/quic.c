@@ -17,6 +17,9 @@
 #define DIRECT_CID_LEN 16
 #define OPQ_MTU_DEFAULT 1380u
 #define OPQ_MTU_FALLBACK 1200u
+#define OPQ_MTU_PROBE_ID 3u
+#define OPQ_MTU_PROBE_MIN UINT64_C(50000000)
+#define OPQ_MTU_PROBE_MAX UINT64_C(30000000000)
 #define OPQ_DGRAM_MAX 1400u
 /* QUIC v2 (RFC 9369) only. Peers on FastPeer 0.4.7 or older speak v1 and
  * fall back to TCP or a relay. */
@@ -51,6 +54,9 @@ struct qdgram {
     uint16_t len;
     uint8_t data[OPQ_DGRAM_MAX];
 };
+#define OPQ_RATE_SPAN UINT64_C(1000000000)
+#define OPQ_RATE_STEP UINT64_C(50000000)
+#define OPQ_RATE_SLOTS 24u
 struct opq {
     ngtcp2_crypto_conn_ref ref;
     ngtcp2_conn *conn;
@@ -95,10 +101,18 @@ struct opq {
     uint8_t *rx;
     uint8_t blocked_packet[1500];
     size_t blocked_len;
-    int blocked_has_dg;
+    int blocked_has_dg, blocked_session;
     struct qdgram blocked_dg;
     struct sockaddr_storage blocked_peer;
     op_socklen blocked_peer_len;
+    const opq_session_ops *ops;
+    void *ops_user;
+    uint64_t uni_limit;
+    uint64_t mtu_probe_at, mtu_probe_wait;
+    struct rate_sample { uint64_t at, delivered, waited; } rate[OPQ_RATE_SLOTS];
+    unsigned rate_count;
+    uint64_t waited_ns, wait_since; /* data was ready, but could not be sent */
+    uint64_t big_dg_since; /* first large session datagram without an ACK since */
     char error[160];
 };
 static int quic_env_flag(const char *name, int def_val) {
@@ -174,17 +188,41 @@ static int handshake_done(ngtcp2_conn *conn, void *user) {
 static int stream_open(ngtcp2_conn *conn, int64_t sid, void *user) {
     (void)conn;
     opq *q = user;
-    if (sid != 0)
-        return NGTCP2_ERR_CALLBACK_FAILURE;
+    if (sid != 0) {
+        void *stream = NULL;
+        if (ngtcp2_is_bidi_stream(sid) || !q->ops || q->ops->opened(q->ops_user, sid, &stream) ||
+            ngtcp2_conn_set_stream_user_data(conn, sid, stream))
+            return NGTCP2_ERR_CALLBACK_FAILURE;
+        return 0;
+    }
     q->stream = sid;
+    return 0;
+}
+/* The initial limit is reported here too, always 0 for session streams. */
+static int uni_streams_granted(ngtcp2_conn *conn, uint64_t max, void *user) {
+    (void)conn;
+    ((opq *)user)->uni_limit = max;
+    return 0;
+}
+static int stream_writable(ngtcp2_conn *conn, int64_t sid, uint64_t max, void *user, void *stream) {
+    (void)conn;
+    (void)max;
+    opq *q = user;
+    if (sid != 0 && q->ops && stream)
+        q->ops->writable(q->ops_user, stream);
     return 0;
 }
 static int stream_close_cb(ngtcp2_conn *conn, uint32_t flags, int64_t sid,
                            uint64_t app_error_code, void *user, void *stream_user) {
     (void)conn;
     (void)flags;
-    (void)stream_user;
     opq *q = user;
+    if (sid != 0 && q->ops) {
+        if (stream_user)
+            q->ops->closed(q->ops_user, stream_user);
+        if (!ngtcp2_conn_is_local_stream(conn, sid))
+            ngtcp2_conn_extend_max_streams_uni(conn, 1);
+    }
     if (sid == 0) {
         q->stream = -1;
         q->stream_closed = 1;
@@ -208,8 +246,18 @@ static int receive_stream(ngtcp2_conn *conn, uint32_t flags, int64_t sid, uint64
                           const uint8_t *data, size_t len, void *user, void *stream_user) {
     opq *q = user;
     (void)offset;
-    (void)stream_user;
-    if (sid != 0 || (flags & NGTCP2_STREAM_DATA_FLAG_0RTT) || len > QLIMIT - q->rxlen)
+    if (sid != 0) {
+        if (!q->ops || (flags & NGTCP2_STREAM_DATA_FLAG_0RTT))
+            return NGTCP2_ERR_CALLBACK_FAILURE;
+        ++q->rx_progress_seq;
+        /* Unread session data must not consume the window of stream 0. The
+         * per-stream window still bounds what a peer can make us hold. */
+        ngtcp2_conn_extend_max_offset(conn, len);
+        return stream_user && q->ops->data(q->ops_user, stream_user, data, len,
+                                           (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0)
+                   ? NGTCP2_ERR_CALLBACK_FAILURE : 0;
+    }
+    if ((flags & NGTCP2_STREAM_DATA_FLAG_0RTT) || len > QLIMIT - q->rxlen)
         return NGTCP2_ERR_CALLBACK_FAILURE;
     q->stream = sid;
     if (flags & NGTCP2_STREAM_DATA_FLAG_FIN) {
@@ -256,9 +304,14 @@ static int acknowledged(ngtcp2_conn *conn, int64_t sid, uint64_t offset, uint64_
                         void *stream_user) {
     opq *q = user;
     (void)conn;
-    (void)sid;
-    (void)stream_user;
     uint64_t end = offset + len;
+    if (sid != 0) {
+        ++q->rx_progress_seq;
+        q->small_ack_recent_ns = now_ns();
+        if (q->ops && stream_user)
+            q->ops->acked(q->ops_user, stream_user, end);
+        return 0;
+    }
     if (end > q->total_acked) {
         q->total_acked = end;
         ++q->rx_progress_seq;
@@ -285,6 +338,12 @@ static int receive_datagram(ngtcp2_conn *conn, uint32_t flags, const uint8_t *da
     (void)conn;
     if ((flags & NGTCP2_DATAGRAM_FLAG_0RTT) || !datalen || datalen > OPQ_DGRAM_MAX)
         return 0;
+    if (data[0]) {
+        ++q->rx_progress_seq;
+        if (q->ops)
+            q->ops->datagram(q->ops_user, data, datalen);
+        return 0;
+    }
     if (!q->rx_dgrams) {
         q->rx_dgrams = malloc(OPQ_DGRAM_RING * sizeof(*q->rx_dgrams));
         if (!q->rx_dgrams)
@@ -305,9 +364,16 @@ static int ack_datagram_cb(ngtcp2_conn *conn, uint64_t dgram_id, void *user) {
     opq *q = user;
     (void)conn;
     ++q->rx_progress_seq;
-    if (dgram_id == 1u)
+    if (dgram_id == OPQ_MTU_PROBE_ID) {
+        if (q->tx_mtu < OPQ_MTU_DEFAULT)
+            q->tx_mtu = OPQ_MTU_DEFAULT;
         q->big_dg_lost_streak = 0;
-    else
+        q->big_dg_since = 0;
+        q->mtu_probe_at = 0;
+    } else if (dgram_id == 1u) {
+        q->big_dg_lost_streak = 0;
+        q->big_dg_since = 0;
+    } else
         q->small_ack_recent_ns = now_ns();
     return 0;
 }
@@ -318,9 +384,11 @@ static int lost_datagram_cb(ngtcp2_conn *conn, uint64_t dgram_id, void *user) {
         uint64_t now = now_ns();
         if (q->big_dg_lost_streak < 255u)
             ++q->big_dg_lost_streak;
-        if (q->big_dg_lost_streak >= 12u && q->small_ack_recent_ns &&
-            now >= q->small_ack_recent_ns &&
-            now - q->small_ack_recent_ns <= UINT64_C(1000000000)) {
+        /* With sessions a probe undoes a wrong guess, so do not wait for a
+         * small packet to get through: the application may send none. */
+        if (q->big_dg_lost_streak >= 12u &&
+            (q->ops || (q->small_ack_recent_ns && now >= q->small_ack_recent_ns &&
+                        now - q->small_ack_recent_ns <= UINT64_C(1000000000)))) {
             q->tx_mtu = OPQ_MTU_FALLBACK;
             q->big_dg_lost_streak = 0;
         }
@@ -432,6 +500,8 @@ static int init_conn(opq *q, const ngtcp2_pkt_hd *first, const uint8_t *direct_i
         .stream_reset = stream_reset_cb,
         .recv_stream_data = receive_stream,
         .acked_stream_data_offset = acknowledged,
+        .extend_max_local_streams_uni = uni_streams_granted,
+        .extend_max_stream_data = stream_writable,
         .recv_datagram = receive_datagram,
         .ack_datagram = ack_datagram_cb,
         .lost_datagram = lost_datagram_cb,
@@ -473,6 +543,7 @@ static int init_conn(opq *q, const ngtcp2_pkt_hd *first, const uint8_t *direct_i
     params.initial_max_stream_data_bidi_local = QLIMIT;
     params.initial_max_stream_data_bidi_remote = QLIMIT;
     params.initial_max_data = QLIMIT;
+    params.initial_max_stream_data_uni = OPQ_UNI_WINDOW;
     params.max_idle_timeout = 60 * NGTCP2_SECONDS;
     params.max_udp_payload_size = 2048;
     params.max_ack_delay = 5 * NGTCP2_MILLISECONDS;
@@ -651,6 +722,9 @@ static int reset_server_handshake(opq *q) {
     q->big_dg_lost_streak = 0;
     q->small_ack_recent_ns = 0;
     q->server_rebound = 0;
+    q->uni_limit = 0;
+    q->mtu_probe_at = 0;
+    q->big_dg_since = 0;
     q->tls = SSL_new(q->tls_context);
     if (!q->tls || ngtcp2_crypto_ossl_ctx_new(&q->native_tls, q->tls))
         return -1;
@@ -1039,16 +1113,98 @@ static void update_dg_sojourn(opq *q) {
         limit = OPQ_DGRAM_SOJOURN_MAX_NS;
     q->dg_sojourn_ns = limit;
 }
+/* After a fallback, offer one full-size datagram now and then. Its ACK proves
+ * that the path carries large packets again. Receivers ignore type 0x1f. */
+static int probe_mtu(opq *q, uint64_t now) {
+    if (!q->ops || !q->ready || q->tx_mtu != OPQ_MTU_FALLBACK || !quic_mtu_1380_enabled())
+        return 0;
+    if (!q->mtu_probe_at) {
+        q->mtu_probe_wait = OPQ_MTU_PROBE_MIN;
+        q->mtu_probe_at = now + q->mtu_probe_wait;
+    }
+    if (now < q->mtu_probe_at)
+        return 0;
+    uint8_t body[OPQ_MTU_DEFAULT - 44u] = {0x1f};
+    ngtcp2_vec vec = {body, sizeof(body)};
+    ngtcp2_path_storage path;
+    ngtcp2_path_storage_zero(&path);
+    ngtcp2_pkt_info pi = {0};
+    int accepted = 0;
+    ngtcp2_ssize n = ngtcp2_conn_writev_datagram(q->conn, &path.path, &pi, q->blocked_packet, OPQ_MTU_DEFAULT,
+                                                 &accepted, 0, OPQ_MTU_PROBE_ID, &vec, 1, now);
+    if (n < 0)
+        return fail(q, "QUIC probe", (int)n);
+    if (accepted) {
+        q->mtu_probe_wait = q->mtu_probe_wait * 2 < OPQ_MTU_PROBE_MAX ? q->mtu_probe_wait * 2 : OPQ_MTU_PROBE_MAX;
+        q->mtu_probe_at = now + q->mtu_probe_wait;
+    }
+    if (!n)
+        return 0;
+    const struct sockaddr *dst = path.path.remote.addrlen ? path.path.remote.addr : (const struct sockaddr *)&q->peer;
+    op_socklen len = path.path.remote.addrlen ? (op_socklen)path.path.remote.addrlen : q->peer_len;
+    /* An interface that refuses this size is one more lost probe. */
+    q->tx_mtu = OPQ_MTU_DEFAULT;
+    int rv = send_packet_to(q, dst, len, q->blocked_packet, (size_t)n);
+    q->tx_mtu = OPQ_MTU_FALLBACK;
+    return rv < 0 ? -1 : 0;
+}
+static struct rate_sample rate_now(const opq *q, uint64_t now) {
+    ngtcp2_conn_info i = {0};
+    ngtcp2_conn_get_conn_info(q->conn, &i);
+    uint64_t gone = i.bytes_in_flight + i.bytes_lost;
+    return (struct rate_sample){now, i.bytes_sent > gone ? i.bytes_sent - gone : 0,
+                                q->waited_ns + (q->wait_since ? now - q->wait_since : 0)};
+}
+static void sample_rate(opq *q, uint64_t now) {
+    if (q->wait_since)
+        q->waited_ns += now - q->wait_since;
+    q->wait_since = 0;
+    if (q->ops && (!q->rate_count || now - q->rate[(q->rate_count - 1) % OPQ_RATE_SLOTS].at >= OPQ_RATE_STEP))
+        q->rate[q->rate_count++ % OPQ_RATE_SLOTS] = rate_now(q, now);
+}
+/* The window over RTT says nothing here: it also grows while the
+ * application sends little. Count what really arrived instead. */
+static void measure_rate(const opq *q, uint64_t now, opq_stats *out) {
+    if (!q->rate_count)
+        return;
+    struct rate_sample end = rate_now(q, now), after = end, from = end;
+    uint64_t start = now > OPQ_RATE_SPAN ? now - OPQ_RATE_SPAN : 0;
+    unsigned kept = q->rate_count < OPQ_RATE_SLOTS ? q->rate_count : OPQ_RATE_SLOTS;
+    for (unsigned k = 1; k <= kept && from.at > start; ++k) {
+        after = from;
+        from = q->rate[(q->rate_count - k) % OPQ_RATE_SLOTS];
+    }
+    if (from.at < start) { /* the window starts between two samples */
+        double part = (double)(start - from.at) / (double)(after.at - from.at);
+        if (after.delivered > from.delivered)
+            from.delivered += (uint64_t)(part * (double)(after.delivered - from.delivered));
+        from.waited += (uint64_t)(part * (double)(after.waited - from.waited));
+        from.at = start;
+    }
+    uint64_t span = now - from.at;
+    if (span < 2 * OPQ_RATE_STEP || end.delivered < from.delivered)
+        return;
+    out->delivery_bps = (uint64_t)((double)(end.delivered - from.delivered) * 8e9 / (double)span);
+    out->waiting_percent = (unsigned)((end.waited - from.waited) * 100 / span);
+}
 static int flush_packets(opq *q) {
     q->more_tx = 0;
     if (!q->conn)
         return 0;
     uint64_t now = now_ns();
+    sample_rate(q, now);
     if (ngtcp2_conn_get_expiry(q->conn) <= now) {
         uint64_t pto = ngtcp2_conn_get_pto(q->conn);
         int rv = ngtcp2_conn_handle_expiry(q->conn, now);
         if (rv)
             return fail(q, "QUIC timer", rv);
+        /* Timeout probes carry the next datagram. If only large ones wait, a
+         * narrow path drops every probe too, and nothing would ever move. */
+        if (q->ops && q->tx_mtu > OPQ_MTU_FALLBACK && q->big_dg_since && now > q->big_dg_since + 2 * pto &&
+            now > q->last_rx_ns + pto) {
+            q->tx_mtu = OPQ_MTU_FALLBACK;
+            q->big_dg_since = 0;
+        }
         if (q->ready && q->tx_mtu > OPQ_MTU_FALLBACK && q->big_tx_active && q->pending > 0 &&
             q->total_acked == q->big_tx_acked_snap) {
             uint64_t pto_min = pto > UINT64_C(20000000) ? (pto * 3u) / 4u : pto;
@@ -1077,9 +1233,12 @@ static int flush_packets(opq *q) {
         int rv = send_packet_to(q, bpeer, bplen, q->blocked_packet, q->blocked_len);
         if (rv < 0)
             return -1;
-        if (rv == 1)
+        if (rv == 1) {
+            q->wait_since = now;
             return 0;
+        }
         if (rv == 0 && q->ready && q->tx_mtu > OPQ_MTU_FALLBACK && !q->blocked_has_dg &&
+            !q->blocked_session &&
             q->blocked_len > OPQ_MTU_FALLBACK && !q->big_tx_active) {
             q->big_tx_active = 1;
             q->big_tx_acked_snap = q->total_acked;
@@ -1092,10 +1251,13 @@ static int flush_packets(opq *q) {
         q->blocked_peer_len = 0;
         q->blocked_has_dg = 0;
     }
+    if (probe_mtu(q, now))
+        return -1;
     update_dg_sojourn(q);
     int emitted = 0;
     int dg_cwnd_blocked = 0;
     int stream_idle = 0;
+    int session_idle = !q->ops || !q->ready;
     size_t pkt_cap = q->ready && q->tx_mtu >= OPQ_MTU_FALLBACK ? q->tx_mtu : OPQ_MTU_FALLBACK;
     if (pkt_cap > sizeof(q->blocked_packet))
         pkt_cap = sizeof(q->blocked_packet);
@@ -1105,7 +1267,7 @@ static int flush_packets(opq *q) {
             p = p->next;
         int can_send_stream = !stream_idle;
         int can_send_dg = !dg_cwnd_blocked && opq_dgram_queued(q) > 0 && q->ready;
-        if (!can_send_stream && !can_send_dg)
+        if (!can_send_stream && !can_send_dg && session_idle)
             break;
         ngtcp2_path_storage path;
         ngtcp2_path_storage_zero(&path);
@@ -1113,7 +1275,56 @@ static int flush_packets(opq *q) {
         ngtcp2_ssize accepted = -1;
         ngtcp2_ssize n = 0;
         struct qdgram *sent_dg = NULL;
-        int pick_dg = can_send_dg && (!can_send_stream || !p || (i & 1) == 1);
+        /* Share with stream 0 and overlay packets, but go first otherwise:
+         * the idle stream 0 write below only flushes ACKs. */
+        opq_item item;
+        int session = !session_idle && ((!p && !can_send_dg) || (i & 1) == 0);
+        op_ssize taken = -1;
+        if (session) {
+            memset(&item, 0, sizeof(item));
+            if (!q->ops->pick(q->ops_user, &item, opq_max_datagram(q))) {
+                session_idle = 1;
+                continue;
+            }
+            ngtcp2_vec vecs[OPQ_ITEM_VECS];
+            for (unsigned k = 0; k < item.count; ++k)
+                vecs[k] = (ngtcp2_vec){(uint8_t *)item.vec[k].data, item.vec[k].size};
+            if (item.datagram) {
+                int dg_accepted = 0;
+                n = ngtcp2_conn_writev_datagram(q->conn, &path.path, &pi, q->blocked_packet, pkt_cap,
+                                                &dg_accepted, 0,
+                                                vecs[0].len > OPQ_MTU_FALLBACK - 44u ? 1u : 0u,
+                                                vecs, 1, now_ns());
+                if (dg_accepted)
+                    taken = 1;
+            } else {
+                /* Only datagrams report the loss of large packets so far, so
+                 * keep streams at the size every path carries. */
+                n = ngtcp2_conn_writev_stream(q->conn, &path.path, &pi, q->blocked_packet,
+                                              OPQ_MTU_FALLBACK, &accepted,
+                                              item.fin ? NGTCP2_WRITE_STREAM_FLAG_FIN : 0, item.sid,
+                                              vecs, item.count, now_ns());
+                if (n == NGTCP2_ERR_STREAM_DATA_BLOCKED || n == NGTCP2_ERR_STREAM_SHUT_WR ||
+                    n == NGTCP2_ERR_STREAM_NOT_FOUND) {
+                    q->ops->sent(q->ops_user, &item, -1, 1);
+                    continue;
+                }
+                taken = (op_ssize)accepted;
+            }
+            if (n < 0)
+                return fail(q, "QUIC session", (int)n);
+            if (!n) {
+                q->ops->sent(q->ops_user, &item, taken, 0);
+                session_idle = 1;
+                q->wait_since = now;
+                continue;
+            }
+            if (!item.datagram)
+                q->ops->sent(q->ops_user, &item, taken, 0);
+            else if (vecs[0].len > OPQ_MTU_FALLBACK - 44u && taken > 0 && !q->big_dg_since)
+                q->big_dg_since = now_ns();
+        }
+        int pick_dg = !session && can_send_dg && (!can_send_stream || !p || (i & 1) == 1);
         if (pick_dg) {
             struct qdgram *dg = tx_dg_front(q, now_ns());
             if (!dg)
@@ -1135,6 +1346,7 @@ static int flush_packets(opq *q) {
                 sent_dg = dg;
             } else if (!n) {
                 dg_cwnd_blocked = 1;
+                q->wait_since = now;
                 if (can_send_stream)
                     continue;
                 break;
@@ -1144,7 +1356,7 @@ static int flush_packets(opq *q) {
                     tx_dg_pop(q, sent_dg);
                 break;
             }
-        } else {
+        } else if (!session) {
             uint8_t empty = 0;
             ngtcp2_vec vec = {NULL, 0};
             int announce_stream = !q->server && q->ready && q->stream >= 0 && !q->stream_opened && !p;
@@ -1173,6 +1385,8 @@ static int flush_packets(opq *q) {
             if (accepted > 0 && p)
                 p->sent += (size_t)accepted;
             if (!n) {
+                if (p && p->sent < p->len)
+                    q->wait_since = now;
                 stream_idle = 1;
                 if (can_send_dg)
                     continue;
@@ -1195,6 +1409,9 @@ static int flush_packets(opq *q) {
         int rv = send_packet_to(q, dst, dst_len, q->blocked_packet, (size_t)n);
         if (rv < 0)
             return -1;
+        /* Too big for the interface: offer it again at the lower limit. */
+        if (session && item.datagram)
+            q->ops->sent(q->ops_user, &item, rv == 2 ? -1 : taken, 0);
         if (rv == 2 && pkt_cap > OPQ_MTU_FALLBACK) {
             pkt_cap = OPQ_MTU_FALLBACK;
             q->big_tx_active = 0;
@@ -1209,7 +1426,9 @@ static int flush_packets(opq *q) {
             } else {
                 q->blocked_has_dg = 0;
             }
+            q->wait_since = now;
             q->blocked_len = (size_t)n;
+            q->blocked_session = session;
             if ((size_t)dst_len <= sizeof(q->blocked_peer)) {
                 memcpy(&q->blocked_peer, dst, (size_t)dst_len);
                 q->blocked_peer_len = dst_len;
@@ -1222,7 +1441,7 @@ static int flush_packets(opq *q) {
             tx_dg_pop(q, sent_dg);
         }
         if (rv == 0) {
-            if (q->ready && q->tx_mtu > OPQ_MTU_FALLBACK && !sent_dg &&
+            if (q->ready && q->tx_mtu > OPQ_MTU_FALLBACK && !sent_dg && !session &&
                 (size_t)n > OPQ_MTU_FALLBACK && !q->big_tx_active) {
                 q->big_tx_active = 1;
                 q->big_tx_acked_snap = q->total_acked;
@@ -1406,6 +1625,66 @@ int opq_identity_digest(uint8_t out[32]) {
         return -1;
     memcpy(out, id->digest, 32);
     return 0;
+}
+int opq_session_attach(opq *q, const opq_session_ops *ops, void *user) {
+    if (!q || q->failed || !q->ready || !q->conn || q->ops || !ops)
+        return -1;
+    q->ops = ops;
+    q->ops_user = user;
+    ngtcp2_conn_extend_max_streams_uni(q->conn, OPQ_UNI_STREAMS);
+    return 0;
+}
+void opq_session_detach(opq *q) {
+    if (q) {
+        q->ops = NULL;
+        q->ops_user = NULL;
+    }
+}
+int opq_session_support(const opq *q) {
+    if (!q || !q->conn || !q->ready)
+        return 0;
+    const ngtcp2_transport_params *rp = ngtcp2_conn_get_remote_transport_params(q->conn);
+    if (!rp)
+        return 0;
+    if (!rp->initial_max_stream_data_uni || opq_max_datagram(q) < OPQ_MTU_FALLBACK - 44u)
+        return -1;
+    return q->uni_limit > 0;
+}
+int opq_open_stream(opq *q, void *stream, int64_t *sid) {
+    return !q || q->failed || !q->conn || !q->ready || !q->uni_limit ||
+                   ngtcp2_conn_open_uni_stream(q->conn, sid, stream) ? -1 : 0;
+}
+void opq_stream_credit(opq *q, int64_t sid, uint64_t bytes) {
+    if (q && !q->failed && q->conn && bytes)
+        (void)ngtcp2_conn_extend_max_stream_offset(q->conn, sid, bytes);
+}
+void opq_stream_abort(opq *q, int64_t sid) {
+    if (!q || q->failed || !q->conn || sid <= 0)
+        return;
+    if (ngtcp2_conn_is_local_stream(q->conn, sid))
+        (void)ngtcp2_conn_shutdown_stream_write(q->conn, 0, sid, 0);
+    else
+        (void)ngtcp2_conn_shutdown_stream_read(q->conn, 0, sid, 0);
+}
+int opq_get_stats(const opq *q, opq_stats *out) {
+    if (!q || !q->conn || !out)
+        return -1;
+    ngtcp2_conn_info info = {0};
+    ngtcp2_conn_get_conn_info(q->conn, &info);
+    int measured = info.latest_rtt && info.latest_rtt != UINT64_MAX;
+    *out = (opq_stats){
+        .rtt_ns = measured ? info.smoothed_rtt : 0,
+        .rtt_min_ns = measured ? info.min_rtt : 0,
+        .rtt_var_ns = measured ? info.rttvar : 0,
+        .sent = info.pkt_sent, .lost = info.pkt_lost,
+        .bytes_sent = info.bytes_sent, .bytes_received = info.bytes_recv,
+    };
+    measure_rate(q, now_ns(), out);
+    return 0;
+}
+int opq_export(const opq *q, const char *label, uint8_t *out, size_t size) {
+    return q && q->tls && q->ready && !q->failed &&
+           SSL_export_keying_material(q->tls, out, size, label, strlen(label), NULL, 0, 0) == 1 ? 0 : -1;
 }
 const char *opq_error(const opq *q) {
     return q ? q->error : "QUIC initialization failed";
