@@ -5,6 +5,7 @@
 #include "app_access.h"
 #include "github_update.h"
 #include "install.h"
+#include "update.h"
 #include "config_internal.h"
 #include "config_sync.h"
 #include <openssl/sha.h>
@@ -100,6 +101,11 @@ static int persist(const char *path, json_object *o) {
 }
 static void remember_apps(json_object *apps);
 static json_object *account; /* who signed this device in, if anyone */
+/* The built-in gateway takes accounts now. A token saved for it by an earlier
+ * version is dropped once, and the device waits to be signed in. */
+#define TOKEN_CHOSEN "tokenLogin" /* in the profile: joined with a token since then */
+static int outdated;
+static uint64_t next_retire;
 static void metadata(json_object *root) {
     json_object *who = get(root, "account");
     json_object_put(account);
@@ -111,6 +117,8 @@ static void metadata(json_object *root) {
     if (!port)
         port = 27183;
     configured = host[0] && t && json_object_get_uint64(t) != 0;
+    outdated = configured && !account && !json_object_get_boolean(get(root, TOKEN_CHOSEN)) &&
+               fastp2p_builtin_ca(host, (unsigned)port) != NULL;
 }
 /* Local preferences live beside connection intent, outside gateway sync. */
 static json_object *mesh_apps;
@@ -521,8 +529,8 @@ static void forget_network(json_object *root) {
     json_object_object_del(root, "_fastp2pManaged");
 }
 
-/* The login site has signed the device out. Forget the token and the account;
- * the device key and the user's own rules stay. */
+/* Forget the token and the account; the device key and the user's own rules
+ * stay. The login site has signed the device out, unless it never signed in. */
 static const char *sign_out(void) {
     if (wanted)
         return "请先断开连接，再修改配置";
@@ -531,13 +539,14 @@ static const char *sign_out(void) {
     const char *err = NULL;
     if (!root)
         return "无法读取现有配置";
-    if (!get(root, "account"))
+    if (!get(root, "account") && !outdated)
         err = "本机没有登录账号";
     if (!err) {
         json_object *n = get(root, "network");
         if (json_object_is_type(n, json_type_object))
             json_object_object_del(n, "Token");
         json_object_object_del(root, "account");
+        json_object_object_del(root, TOKEN_CHOSEN);
         forget_network(root);
         if (persist(profile_path, root))
             err = "无法保存配置";
@@ -546,6 +555,42 @@ static const char *sign_out(void) {
     }
     json_object_put(root);
     return err;
+}
+
+/* The updater undoes an update whose service does not log in with the settings
+ * it had. It is a program of the earlier version, so the token must still work
+ * until it is satisfied and takes its journal away. */
+static int update_unconfirmed(void) {
+    char own[4096], journal[4200];
+    if (fp_update_own_path(own, sizeof(own)))
+        return 0; /* no updater without a path either */
+    snprintf(journal, sizeof(journal), "%s.pending", own); /* the core's own updater */
+    if (exists(journal))
+        return 1;
+    char *name = strrchr(own, '/');
+#ifdef _WIN32
+    char *last = strrchr(own, '\\');
+    if (!name || (last && last > name))
+        name = last;
+#endif
+    if (!name)
+        return 0;
+    *name = 0;
+    snprintf(journal, sizeof(journal), "%s/.fastpeer-state/pending", own);
+    return exists(journal);
+}
+
+/* Takes two steps while a client runs: the main loop ends it first. */
+static void retire_token(fastp2p_client *c) {
+    uint64_t now = op_monotonic_ns();
+    if (!outdated || now < next_retire)
+        return;
+    next_retire = now + SEC;
+    if (update_unconfirmed() || (wanted && intent(0)) || c)
+        return;
+    if (!sign_out())
+        fputs("The saved token of the FastPeer gateway was removed: sign in with an account.\n", stderr);
+    next_sample = 0;
 }
 
 static const char *configure(json_object *q) {
@@ -600,6 +645,9 @@ static const char *configure(json_object *q) {
         if (who || get(root, "account"))
             forget_network(root);
         json_object_object_del(root, "account");
+        json_object_object_del(root, TOKEN_CHOSEN);
+        if (!who)
+            json_object_object_add(root, TOKEN_CHOSEN, json_object_new_boolean(1));
     }
     if (who) {
         json_object *a = json_object_new_object();
@@ -707,6 +755,7 @@ static void sample(fastp2p_client *c) {
     json_object_object_add(v, "state", json_object_new_string(state));
     if (*fp_release_tag()) json_object_object_add(v, "releaseTag", json_object_new_string(fp_release_tag()));
     json_object_object_add(v, "wanted", json_object_new_boolean(wanted));
+    json_object_object_add(v, "signedOut", json_object_new_boolean(!configured));
     if (c)
         json_object_object_add(v, "node", json_object_new_string(fastp2p_client_node(c)));
     json_object_object_add(v, "canPing", json_object_new_boolean(1));
@@ -813,7 +862,7 @@ static void request(session *s, fastp2p_client *c) {
             err = "无法保存断开状态";
     } else if (!strcmp(cmd, "connect")) {
         if (!configured)
-            err = "请先配置服务器和 Token";
+            err = "尚未登录，请先登录账号";
         else if (intent(1))
             err = "无法保存连接状态";
     } else
@@ -1184,6 +1233,8 @@ int fp_ui_begin(const char *profile, const char *path, int system) {
         failed = access_failed = 1;
     }
     json_object_put(r);
+    next_retire = 0;
+    retire_token(NULL);
     return 0;
 fail:
     if (server != OP_INVALID_SOCKET) {
@@ -1224,6 +1275,7 @@ void fp_ui_tick(fastp2p_client *c, int wait) {
             return;
         next_poll = now + 20000000;
     }
+    retire_token(c);
     if (switching) {
         switching = 0;
         next_sample = 0;
@@ -1270,6 +1322,8 @@ void fp_ui_tick(fastp2p_client *c, int wait) {
                 timeout = 1000;
                 break;
             }
+        if (outdated)
+            timeout = 1000;
     }
 #endif
     if (watching && !next_sample)

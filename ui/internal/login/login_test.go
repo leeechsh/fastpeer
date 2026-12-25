@@ -213,11 +213,11 @@ func TestForeignCallback(t *testing.T) {
 			resp, err = http.Get(address)
 			if err == nil {
 				resp.Body.Close()
-				// The browser may go back a second time.
-				resp, err = http.Get(address)
-			}
-			if err == nil {
-				resp.Body.Close()
+				// The browser may go back a second time. The login may be over by
+				// then, and the port closed.
+				if again, e := http.Get(address); e == nil {
+					again.Body.Close()
+				}
 			}
 			done <- err
 		}()

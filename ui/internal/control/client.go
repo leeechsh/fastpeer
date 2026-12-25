@@ -71,6 +71,7 @@ type Status struct {
 	State, Host, Node, Error, ReleaseTag string
 	Port                                 int
 	Configured, Wanted                   bool
+	SignedOut                            bool     // nothing to connect with yet; viewers see it too. Absent on older services
 	Account                              *Account `json:"account,omitempty"`  // operators only
 	ReadOnly                             bool     `json:"readOnly,omitempty"` // absent on older, operator-only services
 	// Claimable: a Windows service with no owner yet. The first desktop

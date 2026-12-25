@@ -79,6 +79,7 @@ curl --proxy socks5h://127.0.0.1:1080 http://10.10.10.40:8080/
 | --- | --- |
 | 0.3.0 | 支持多站点切换、节点中继和共享 QUIC 通道。旧版提供者最多支持 4 组配对 |
 | [0.3.1](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.3.1/ui/releases/0.3.1.md) | 遇到 Fake-IP 或多个公网出口时，用打洞所用的 UDP 套接字复核映射。节点中继按需配对，有其他可用路径时可在空闲 45 秒后释放配对。配合网关 1.10.0 及以上版本可调至最多 64 组，实际负载取决于带宽和 CPU |
+| [0.5.0](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.5.0/ui/releases/0.5.0.md) | 改用 Microsoft 账号登录，同一账号的设备自动组网。用 Token 接入自带网关的设备更新后需要重新登录，自建网关不受影响。 |
 | [0.4.8](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.4.8/ui/releases/0.4.8.md) | QUIC 只用 v2，与 0.4.7 及更早版本的 QUIC 隧道会回退到 TCP 或中继。加解密更快，改进对称 NAT 预测，DNS 解析不再阻塞主循环。 |
 | [0.4.7](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.4.7/ui/releases/0.4.7.md) | 修复 macOS 和 iOS 内存泄漏：每条 JSON 消息漏 1.5 KB，运行三天约 339 MB。 |
 | [0.4.6](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.4.6/ui/releases/0.4.6.md) | 同组自动节点中继复用已验证的 QUIC 直连，默认策略下设备可为同组成员转发流量。 |
@@ -119,6 +120,8 @@ sudo fastpeer update
 ```
 
 手动更新和网关下发共用本机更新器。网关只通知目标版本。客户端验证公开清单的 Ed25519 签名、文件大小和 SHA-256，随后一起更新核心和界面。服务重启会短暂中断隧道。
+
+**更新到 0.5.0 后需要登录。** 用 Token 接入 FastPeer 自带网关的设备会断开并变为「尚未登录」，请用 Microsoft 账号登录。只能通过 FastPeer 访问的远程设备，更新前请先准备其他登录方式。自建网关不受影响。
 
 手动更新允许网关暂时不可达，只要能访问发布源且新服务通过本机健康检查。网关下发的更新还要求设备重新登录。健康检查失败时更新器会尝试恢复上一版。Linux 保有快照时可用 `sudo fastpeer update --rollback` 手动回退。
 

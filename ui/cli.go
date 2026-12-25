@@ -202,6 +202,15 @@ func cliName() string {
 	return "fastpeer"
 }
 
+// loginCommand is what to type here to sign in. Only the machine service of
+// Linux wants root for it.
+func loginCommand() string {
+	if runtime.GOOS == "linux" && userdaemon.Dir() == "" && os.Geteuid() != 0 {
+		return "sudo " + cliName() + " login"
+	}
+	return cliName() + " login"
+}
+
 // cliCommand reports whether arg names one of the commands above. Finder may
 // pass other arguments when it opens the app.
 func cliCommand(arg string) bool {
@@ -237,12 +246,12 @@ func loginCLI(ctx context.Context, c control.Client, args []string, stdin io.Rea
 	}
 	q.open = func(address string) error {
 		if byCode {
-			fmt.Fprintln(stderr, "在手机或其他电脑的浏览器中打开这个网址并登录：")
-		} else {
-			fmt.Fprintln(stderr, "在浏览器中完成登录：")
+			showAddress(stderr, address)
+			return nil
 		}
+		fmt.Fprintln(stderr, "在浏览器中完成登录：")
 		fmt.Fprintln(stderr, address)
-		if *noBrowser || byCode {
+		if *noBrowser {
 			return nil
 		}
 		return openBrowser(address)
@@ -346,7 +355,9 @@ func printStatus(w io.Writer, s control.Status) {
 		fmt.Fprintln(w, "账号："+accountName(*s.Account))
 	}
 	if !s.ReadOnly && s.State != "unavailable" && !s.Configured {
-		fmt.Fprintf(w, "配置：尚未登录，运行 sudo %s login。自建网关用 configure --server 主机[:端口]\n", cliName())
+		fmt.Fprintf(w, "配置：尚未登录，运行 %s，用 Microsoft 账号登录。自建网关用 configure --server 主机[:端口]\n", loginCommand())
+	} else if s.ReadOnly && s.SignedOut {
+		fmt.Fprintf(w, "运行 %s，用 Microsoft 账号登录\n", loginCommand())
 	}
 	if s.Error != "" {
 		fmt.Fprintln(w, "错误："+s.Error)

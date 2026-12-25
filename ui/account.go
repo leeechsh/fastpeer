@@ -99,6 +99,36 @@ func pasteCode(stdin io.Reader, stderr io.Writer) func(context.Context) (string,
 	}
 }
 
+// terminalLogin signs in with the code of another device and returns the line
+// to show in the interface.
+func terminalLogin(provider string) string {
+	fmt.Fprint(os.Stderr, "\n登录 FastPeer（按 Ctrl+C 取消）\n\n")
+	res, err := signIn(context.Background(), control.Default(), loginRequest{provider: provider, site: loginSite(),
+		paste: pasteCode(os.Stdin, os.Stderr), open: func(address string) error {
+			showAddress(os.Stderr, address)
+			return nil
+		}})
+	if err != nil {
+		return err.Error()
+	}
+	return signedInText(res)
+}
+
+func showAddress(w io.Writer, address string) {
+	fmt.Fprintln(w, "在手机或其他电脑的浏览器中打开这个网址并登录：")
+	fmt.Fprintln(w, address)
+}
+
+func signedInText(r login.Result) string {
+	if r.Account.Label != "" {
+		return "已登录 " + r.Account.Label + "，正在连接"
+	}
+	return "已登录，正在连接"
+}
+
+// For files where login names something else.
+const defaultProvider = login.DefaultProvider
+
 type loginRequest struct {
 	provider, site, gateway string
 	open                    func(string) error
@@ -214,6 +244,9 @@ func accountNote(s control.Status) string {
 		return "已登录 " + accountName(*s.Account) + "。同一账号下的 FastPeer 设备会自动组网。"
 	}
 	const plain = "登录后，本机加入你账号下的设备网络，不需要 Token。"
+	if s.SignedOut {
+		return "本机尚未登录，没有连接网关。" + plain
+	}
 	if !s.Configured {
 		return plain
 	}

@@ -454,8 +454,10 @@ static int install_token(const char *token, const char *token_file, const char *
                 json_object_object_add(saved, trust_keys[i], json_object_get(value));
             else json_object_object_del(saved, trust_keys[i]);
         }
+        json_object_object_del(saved, "account"); /* the token takes its place */
         json_object_put(root); root = saved;
     }
+    json_object_object_add(root, "tokenLogin", json_object_new_boolean(1)); /* see ui_control.c */
     if(fp_config_validate_json(json_object_to_json_string_ext(root,JSON_C_TO_STRING_PLAIN))) {
         fputs("Existing forwarding or network settings are invalid; previous service retained.\n",stderr);goto fail;
     }

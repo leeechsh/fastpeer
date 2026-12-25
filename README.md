@@ -79,6 +79,7 @@ A private site may be ready first. Clients can switch between sites as availabil
 | --- | --- |
 | 0.3.0 | Multiple sites, relay nodes, and shared QUIC connections. Providers on this version support up to four pairs |
 | [0.3.1](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.3.1/ui/releases/0.3.1.md) | Rechecks mappings on the UDP punch socket when DNS returns a Fake-IP or the network has multiple public addresses. Pairs on demand and can release a pair after 45 idle seconds if another path is available. With gateway 1.10.0 or later, providers can accept up to 64 configured pairs, subject to CPU and bandwidth |
+| [0.5.0](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.5.0/ui/releases/0.5.0.md) | Sign in with a Microsoft account; devices of one account form a network. Devices that joined the built-in gateway with a token must sign in after updating. Gateways of your own are not affected. |
 | [0.4.8](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.4.8/ui/releases/0.4.8.md) | QUIC v2 only, so QUIC tunnels to 0.4.7 or older fall back to TCP or a relay. Faster encryption, better symmetric NAT prediction, DNS off the event loop. |
 | [0.4.7](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.4.7/ui/releases/0.4.7.md) | Fixes a macOS and iOS memory leak: every JSON message leaked 1.5 KB, about 339 MB after three days. |
 | [0.4.6](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.4.6/ui/releases/0.4.6.md) | Automatic same-group relays reuse verified QUIC connections. Devices on the default policy can forward traffic for peers. |
@@ -119,6 +120,8 @@ sudo fastpeer update
 ```
 
 Manual and gateway-requested updates share the local updater. The gateway announces a target version. The client verifies the Ed25519 signature on the public manifest, file sizes, and SHA-256 digests before replacing the core and UI together. A service restart briefly interrupts tunnels.
+
+**Version 0.5.0 asks you to sign in.** Devices that joined the built-in gateway with a token disconnect after updating and wait for a Microsoft account login. If you can reach a remote device only through FastPeer, set up another way in before updating it. Gateways of your own are not affected.
 
 Manual updates can complete while the gateway is offline if the release source is reachable and the new service passes its local health check. Gateway-requested updates also require the device to sign back in. If health checks fail, the updater attempts to restore the previous release. On Linux, use `sudo fastpeer update --rollback` when a local snapshot is available.
 

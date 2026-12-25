@@ -190,6 +190,9 @@ func stateText(s control.Status, v service.State) string {
 	if s.State == "unavailable" && v.Stopped {
 		return "后台服务已停止"
 	}
+	if s.SignedOut && s.State == "stopped" {
+		return "尚未登录"
+	}
 	label := map[string]string{"loading": "正在读取服务状态", "unavailable": "无法连接本机控制接口", "stopped": "已断开", "connecting": "正在连接网关", "online": "已登录网关", "reconnecting": "正在重新连接", "failed": "连接失败"}[s.State]
 	if s.Node != "" {
 		label += " · " + s.Node
@@ -264,13 +267,20 @@ func accountSettings(m *model, useToken func()) core.Node {
 	)
 }
 
+// afterQuit runs in the plain terminal once the terminal interface has closed.
+// The interface then opens again with the line it returns.
+var afterQuit func() string
+
 // signIn waits in the background for the browser login to finish.
 func (m *model) signIn(provider string) {
 	if m.busy.Get() || !canEdit(m.state.Get()) {
 		return
 	}
 	if inTerminal && needsCode() {
-		m.notice.Set("这里打不开浏览器。请退出界面，运行 " + cliName() + " login，按提示在其他设备上登录")
+		// The address is too long for this screen: broken over lines between
+		// borders, it cannot be copied. The plain terminal takes over for it.
+		afterQuit = func() string { return terminalLogin(provider) }
+		m.owner.Quit()
 		return
 	}
 	m.busy.Set(true)
@@ -280,13 +290,10 @@ func (m *model) signIn(provider string) {
 		res, err := signIn(ctx, m.client, loginRequest{provider: provider, site: loginSite(), open: openBrowser})
 		m.owner.Post(func() {
 			m.busy.Set(false)
-			switch {
-			case err != nil:
+			if err != nil {
 				m.notice.Set(err.Error())
-			case res.Account.Label != "":
-				m.notice.Set("已登录 " + res.Account.Label + "，正在连接")
-			default:
-				m.notice.Set("已登录，正在连接")
+			} else {
+				m.notice.Set(signedInText(res))
 			}
 		})
 	}()
@@ -420,7 +427,10 @@ func statusCard(cx *core.Scope, m *model) core.Node {
 			appMark(),
 			text("FastPeer", heading),
 			text(strings.TrimSpace(versionFile), "flex-1 "+noteText),
-			when(func() bool { s := state(); return canEdit(s) && s.State != "unavailable" && s.State != "loading" }, func() core.Node {
+			when(func() bool {
+				s := state()
+				return canEdit(s) && !s.SignedOut && s.State != "unavailable" && s.State != "loading"
+			}, func() core.Node {
 				toggle := func() { _, op := action(state()); m.send(cx, control.Request{Op: op}, nil) }
 				title := func() string { v, _ := action(state()); return v }
 				return core.Show{When: func() bool { return state().Wanted },

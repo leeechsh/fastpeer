@@ -293,6 +293,9 @@ if(BUILD_TESTING AND FASTP2P_BUILD_CLI AND UNIX AND NOT ANDROID AND NOT CMAKE_CR
   add_test(NAME update-startup COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test-update-startup.py"
     $<TARGET_FILE:fastp2p-client> "${FASTP2P_BOOTSTRAP_FILE}")
   set_tests_properties(update-startup PROPERTIES TIMEOUT 20)
+  add_test(NAME token-retire COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test-token-retire.py"
+    $<TARGET_FILE:fastp2p-client> "${FASTP2P_BOOTSTRAP_FILE}")
+  set_tests_properties(token-retire PROPERTIES TIMEOUT 60)
   add_test(NAME app-cli COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test-app-cli.py"
     $<TARGET_FILE:fastp2p-client>)
   set_tests_properties(app-cli PROPERTIES TIMEOUT 30)
