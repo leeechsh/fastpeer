@@ -1,4 +1,5 @@
 #include "session.h"
+#include "session_key.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,7 +28,9 @@
 #define DG_HALF_HEAD 8
 #define STREAM_HEAD 8 /* "FS", version, session, channel, 0, 0, 0 */
 #define STREAM_VERSION 1
-enum { CTL_REQUEST = 1, CTL_PENDING, CTL_ACCEPT, CTL_CHANNEL, CTL_CLOSE };
+enum { CTL_REQUEST = 1, CTL_PENDING, CTL_ACCEPT, CTL_CHANNEL, CTL_CLOSE, CTL_KEY_CALL, CTL_KEY_OFFER, CTL_KEY_ANSWER };
+#define KEY_VERSION 1
+enum { KEY_NONE, KEY_WAITING, KEY_DONE };
 #define CTL_MAX 1024
 
 /* ---- locks ---- */
@@ -159,6 +162,11 @@ struct fastp2p_session {
     char peer[32], service[FASTP2P_SERVICE_MAX];
     uint8_t hello[FASTP2P_HELLO_MAX];
     size_t hello_size;
+    bool requested; /* CTL_REQUEST is out, so the peer may answer it */
+    bool need_key, pinned;
+    int key_step;
+    uint8_t expected_key[32], peer_key[32], nonce[32], commit[32], offered[32];
+    char pairing_code[8];
     uint64_t deadline, linger_until;
     int close_code;
     char close_reason[FASTP2P_REASON_MAX];
@@ -179,6 +187,7 @@ struct fastp2p_listener {
     unsigned refs;
     char service[FASTP2P_SERVICE_MAX];
     unsigned backlog, count;
+    bool need_key;
     session *queue[BACKLOG_MAX];
     bool closed;
     fp_cond cond;
@@ -188,7 +197,9 @@ struct fp_session_link {
     fp_session_hub *hub;
     opq *q;
     bool server;
-    char peer[32];
+    char peer[32], self[32];
+    bool bound;
+    uint8_t binding[32]; /* exported from this connection's TLS secrets */
     uint64_t created, cooling[256];
     uint8_t next_id;
     unsigned picks;
@@ -213,6 +224,7 @@ struct fp_session_hub {
     session *sessions;
     fastp2p_listener *listeners;
     fp_session_link *links;
+    EVP_PKEY *key; /* this device's, or NULL */
 };
 
 static uint64_t mono(void) { return op_monotonic_ns(); }
@@ -228,6 +240,7 @@ static void hub_unref(fp_session_hub *h) { /* unlocks */
     bool last = !--h->refs;
     unlock(&h->lock);
     if (last) {
+        EVP_PKEY_free(h->key);
         lock_free(&h->lock);
         free(h);
     }
@@ -519,23 +532,158 @@ static void check_kind(channel *ch) {
 }
 
 /* ---- control messages ---- */
+static fastp2p_listener *find_listener(session *s) {
+    fastp2p_listener *w = s->hub->listeners;
+    while (w && (w->closed || strcmp(w->service, s->service)))
+        w = w->next;
+    if (!w)
+        mark_closed(s, FASTP2P_EDENIED, "service not available");
+    return w;
+}
+static void send_request(session *s) {
+    uint8_t body[2 + FASTP2P_SERVICE_MAX + FASTP2P_HELLO_MAX] = {0};
+    size_t n = strlen(s->service);
+    body[1] = (uint8_t)n;
+    memcpy(body + 2, s->service, n);
+    memcpy(body + 2 + n, s->hello, s->hello_size);
+    s->requested = true;
+    if (control(s, CTL_REQUEST, body, 2 + n + s->hello_size))
+        mark_closed(s, FASTP2P_ENOMEM, "out of memory");
+}
+/* Session_key.h describes the exchange. Any step out of order ends it. */
+static void key_failed(session *s, const char *reason) { mark_closed(s, FASTP2P_EKEY, reason); }
+static void offer_digest(session *s, const uint8_t *key, const uint8_t *nonce) {
+    const fp_session_link *l = s->link;
+    fp_key_offer o = {.binding = l->binding, .session = s->id, .caller = s->incoming ? l->peer : l->self,
+                      .answerer = s->incoming ? l->self : l->peer, .service = s->service,
+                      .commit = s->commit, .key = key, .nonce = nonce};
+    fp_key_offered(&o, s->offered);
+}
+static void key_call(session *s) {
+    uint8_t body[2 + FASTP2P_SERVICE_MAX + 32], own[32];
+    size_t n = strlen(s->service);
+    if (!fp_key_public(s->hub->key, own) || !fp_key_random(s->nonce)) {
+        mark_closed(s, FASTP2P_EIO, "device key unavailable");
+        return;
+    }
+    fp_key_commit(own, s->nonce, s->commit);
+    body[0] = KEY_VERSION;
+    body[1] = (uint8_t)n;
+    memcpy(body + 2, s->service, n);
+    memcpy(body + 2 + n, s->commit, 32);
+    s->key_step = KEY_WAITING;
+    if (control(s, CTL_KEY_CALL, body, 2 + n + 32))
+        mark_closed(s, FASTP2P_ENOMEM, "out of memory");
+}
+static void got_key_call(session *s, const uint8_t *body, size_t size) {
+    if (!s->incoming || s->state != FASTP2P_SESSION_CONNECTING || s->key_step != KEY_NONE || s->service[0]) {
+        key_failed(s, "unexpected key message");
+        return;
+    }
+    if (!s->hub->key || !s->link->bound || !size || body[0] != KEY_VERSION) {
+        (void)control(s, CTL_KEY_OFFER, NULL, 0); /* the caller decides without */
+        return;
+    }
+    if (size < 2 || !body[1] || body[1] >= FASTP2P_SERVICE_MAX || size != 2u + body[1] + 32 ||
+        memchr(body + 2, 0, body[1])) {
+        key_failed(s, "invalid key message");
+        return;
+    }
+    memcpy(s->service, body + 2, body[1]);
+    s->service[body[1]] = 0;
+    memcpy(s->commit, body + 2 + body[1], 32);
+    if (!find_listener(s))
+        return;
+    uint8_t reply[128]; /* key, nonce, signature */
+    if (!fp_key_public(s->hub->key, reply) || !fp_key_random(reply + 32)) {
+        mark_closed(s, FASTP2P_EIO, "device key unavailable");
+        return;
+    }
+    offer_digest(s, reply, reply + 32);
+    if (!fp_key_sign(s->hub->key, false, s->offered, reply + 64) ||
+        control(s, CTL_KEY_OFFER, reply, sizeof(reply))) {
+        mark_closed(s, FASTP2P_EIO, "device key unavailable");
+        return;
+    }
+    s->key_step = KEY_WAITING;
+}
+static void got_key_offer(session *s, const uint8_t *body, size_t size) {
+    if (s->incoming || s->state != FASTP2P_SESSION_CONNECTING || s->key_step != KEY_WAITING) {
+        key_failed(s, "unexpected key message");
+        return;
+    }
+    if (!size) {
+        s->key_step = KEY_NONE;
+        if (s->need_key)
+            mark_closed(s, FASTP2P_EUNSUPPORTED, "the peer has no device key");
+        else
+            send_request(s);
+        return;
+    }
+    if (size == 128)
+        offer_digest(s, body, body + 32);
+    if (size != 128 || !fp_key_verify(body, false, s->offered, body + 64)) {
+        key_failed(s, "the peer could not prove its device key");
+        return;
+    }
+    if (s->pinned && memcmp(body, s->expected_key, 32)) {
+        key_failed(s, "the peer has another device key");
+        return;
+    }
+    uint8_t answer[128], digest[32];
+    memcpy(answer + 32, s->nonce, 32);
+    bool ok = fp_key_public(s->hub->key, answer);
+    fp_key_answered(s->offered, answer, answer + 32, digest);
+    if (!ok || !fp_key_sign(s->hub->key, true, digest, answer + 64) ||
+        control(s, CTL_KEY_ANSWER, answer, sizeof(answer))) {
+        mark_closed(s, FASTP2P_EIO, "device key unavailable");
+        return;
+    }
+    memcpy(s->peer_key, body, 32);
+    fp_key_code(digest, s->pairing_code);
+    s->key_step = KEY_DONE;
+    send_request(s);
+}
+static void got_key_answer(session *s, const uint8_t *body, size_t size) {
+    if (!s->incoming || s->state != FASTP2P_SESSION_CONNECTING || s->key_step != KEY_WAITING) {
+        key_failed(s, "unexpected key message");
+        return;
+    }
+    uint8_t commit[32], digest[32];
+    if (size == 128) {
+        fp_key_commit(body, body + 32, commit);
+        fp_key_answered(s->offered, body, body + 32, digest);
+    }
+    if (size != 128 || memcmp(commit, s->commit, 32) || !fp_key_verify(body, true, digest, body + 64)) {
+        key_failed(s, "the peer could not prove its device key");
+        return;
+    }
+    memcpy(s->peer_key, body, 32);
+    fp_key_code(digest, s->pairing_code);
+    s->key_step = KEY_DONE;
+}
 static void got_request(session *s, const uint8_t *body, size_t size) {
-    fp_session_hub *h = s->hub;
     if (!s->incoming || s->state != FASTP2P_SESSION_CONNECTING || size < 2 ||
         !body[1] || body[1] >= FASTP2P_SERVICE_MAX || size < 2u + body[1] ||
         size - 2u - body[1] > FASTP2P_HELLO_MAX) {
         mark_closed(s, FASTP2P_EINVAL, "invalid session request");
         return;
     }
+    /* The proof was for one service. Dropping it halfway is no way around it. */
+    if (s->key_step == KEY_WAITING ||
+        (s->key_step == KEY_DONE && (strlen(s->service) != body[1] || memcmp(s->service, body + 2, body[1])))) {
+        key_failed(s, "the request does not match the device key");
+        return;
+    }
     memcpy(s->service, body + 2, body[1]);
     s->service[body[1]] = 0;
     s->hello_size = size - 2u - body[1];
     memcpy(s->hello, body + 2 + body[1], s->hello_size);
-    fastp2p_listener *w = h->listeners;
-    while (w && (w->closed || strcmp(w->service, s->service)))
-        w = w->next;
-    if (!w) {
-        mark_closed(s, FASTP2P_EDENIED, "service not available");
+    fastp2p_listener *w = find_listener(s);
+    if (!w)
+        return;
+    if (w->need_key && s->key_step != KEY_DONE) {
+        mark_closed(s, FASTP2P_EDENIED, "a device key is required");
         return;
     }
     if (w->count >= w->backlog) {
@@ -556,8 +704,17 @@ static void got_control(session *s, uint8_t type, const uint8_t *body, size_t si
     case CTL_REQUEST:
         got_request(s, body, size);
         break;
+    case CTL_KEY_CALL:
+        got_key_call(s, body, size);
+        break;
+    case CTL_KEY_OFFER:
+        got_key_offer(s, body, size);
+        break;
+    case CTL_KEY_ANSWER:
+        got_key_answer(s, body, size);
+        break;
     case CTL_PENDING:
-        if (!s->incoming && s->state == FASTP2P_SESSION_CONNECTING) {
+        if (s->requested && s->state == FASTP2P_SESSION_CONNECTING) {
             s->state = FASTP2P_SESSION_PENDING;
             s->deadline = mono() + ACCEPT_WINDOW + 5 * NS;
             raise_event(s, FASTP2P_ON_PENDING);
@@ -1014,6 +1171,16 @@ fp_session_hub *fp_hub_new(void (*wake_owner)(void *), void *user) {
     }
     return h;
 }
+int fp_hub_set_key(fp_session_hub *h, EVP_PKEY *key) {
+    if (!key || EVP_PKEY_up_ref(key) != 1)
+        return -1;
+    lock(&h->lock);
+    EVP_PKEY *old = h->key;
+    h->key = key;
+    unlock(&h->lock);
+    EVP_PKEY_free(old);
+    return 0;
+}
 void fp_hub_free(fp_session_hub *h) {
     if (!h)
         return;
@@ -1088,13 +1255,12 @@ static void begin(session *s, fp_session_link *l, uint64_t now) {
     s->id = id;
     s->link = l;
     s->ctl_tx = stream_begin(s, NULL);
-    uint8_t body[2 + FASTP2P_SERVICE_MAX + FASTP2P_HELLO_MAX] = {0};
-    size_t n = strlen(s->service);
-    body[1] = (uint8_t)n;
-    memcpy(body + 2, s->service, n);
-    memcpy(body + 2 + n, s->hello, s->hello_size);
-    if (control(s, CTL_REQUEST, body, 2 + n + s->hello_size))
-        mark_closed(s, FASTP2P_ENOMEM, "out of memory");
+    if (s->hub->key && l->bound)
+        key_call(s);
+    else if (s->need_key)
+        mark_closed(s, FASTP2P_EUNSUPPORTED, "this connection cannot carry a device key");
+    else
+        send_request(s);
 }
 void fp_hub_service(fp_session_hub *h, uint64_t now) {
     lock(&h->lock);
@@ -1214,7 +1380,7 @@ static void link_stats(fp_session_link *l, fastp2p_path_kind path) {
             if (x->link == l)
                 raise_event(x, FASTP2P_ON_PATH);
 }
-fp_session_link *fp_link_new(fp_session_hub *h, opq *q, const char *peer, bool server) {
+fp_session_link *fp_link_new(fp_session_hub *h, opq *q, const char *self, const char *peer, bool server) {
     fp_session_link *l = calloc(1, sizeof(*l));
     if (!l)
         return NULL;
@@ -1223,6 +1389,8 @@ fp_session_link *fp_link_new(fp_session_hub *h, opq *q, const char *peer, bool s
     l->server = server;
     l->created = mono();
     snprintf(l->peer, sizeof(l->peer), "%s", peer);
+    snprintf(l->self, sizeof(l->self), "%s", self);
+    l->bound = !opq_export(q, "EXPORTER-FastPeer-session", l->binding, sizeof(l->binding));
     if (opq_session_attach(q, &session_ops, l)) {
         free(l);
         return NULL;
@@ -1339,10 +1507,9 @@ int fastp2p_session_connect(fastp2p_client *c, const fastp2p_connect_options *o,
         return FASTP2P_EINVAL;
     if (o->hello_size > FASTP2P_HELLO_MAX)
         return FASTP2P_EMSGSIZE;
-    if (o->expected_key || (o->flags & FASTP2P_CONNECT_REQUIRE_KEY))
-        return FASTP2P_EUNSUPPORTED;
+    bool need = o->expected_key || (o->flags & FASTP2P_CONNECT_REQUIRE_KEY);
     lock(&h->lock);
-    int rc = h->online ? FASTP2P_OK : FASTP2P_ESTATE;
+    int rc = h->online && (h->key || !need) ? FASTP2P_OK : FASTP2P_ESTATE;
     session *s = rc ? NULL : session_new(h, o->peer_node, o->service);
     if (!rc && !s)
         rc = FASTP2P_ENOMEM;
@@ -1350,6 +1517,10 @@ int fastp2p_session_connect(fastp2p_client *c, const fastp2p_connect_options *o,
         if (o->hello_size)
             memcpy(s->hello, o->hello, o->hello_size);
         s->hello_size = o->hello_size;
+        s->need_key = need;
+        s->pinned = o->expected_key != NULL;
+        if (s->pinned)
+            memcpy(s->expected_key, o->expected_key, 32);
         s->deadline = mono() + (o->timeout_ms ? o->timeout_ms * MS : CONNECT_DEFAULT);
         ++s->refs;
         s->users = 1;
@@ -1366,13 +1537,12 @@ int fastp2p_listen(fastp2p_client *c, const fastp2p_listen_options *o, fastp2p_l
     if (!h || !out || !o || o->struct_size < sizeof(*o) || !service_valid(o->service) ||
         o->backlog > BACKLOG_MAX || (o->flags & ~FASTP2P_LISTEN_REQUIRE_KEY))
         return FASTP2P_EINVAL;
-    if (o->flags & FASTP2P_LISTEN_REQUIRE_KEY)
-        return FASTP2P_EUNSUPPORTED;
     fastp2p_listener *w = calloc(1, sizeof(*w));
     if (!w)
         return FASTP2P_ENOMEM;
     lock(&h->lock);
-    int rc = h->online ? FASTP2P_OK : FASTP2P_ESTATE;
+    w->need_key = (o->flags & FASTP2P_LISTEN_REQUIRE_KEY) != 0;
+    int rc = h->online && (h->key || !w->need_key) ? FASTP2P_OK : FASTP2P_ESTATE;
     for (fastp2p_listener *x = h->listeners; x && !rc; x = x->next)
         if (!x->closed && !strcmp(x->service, o->service))
             rc = FASTP2P_ESTATE;
@@ -1531,7 +1701,11 @@ int fastp2p_session_get_info(fastp2p_session *s, fastp2p_session_info *out) {
     out->state = (fastp2p_session_state)s->state;
     out->incoming = s->incoming;
     strcpy(out->peer_node, s->peer);
-    out->key_status = FASTP2P_KEY_UNAVAILABLE;
+    if (s->key_step == KEY_DONE) {
+        out->key_status = s->pinned ? FASTP2P_KEY_PINNED : FASTP2P_KEY_PROVEN;
+        memcpy(out->peer_key, s->peer_key, 32);
+        strcpy(out->pairing_code, s->pairing_code);
+    }
     strcpy(out->service, s->service);
     out->close_code = s->close_code;
     strcpy(out->close_reason, s->close_reason);

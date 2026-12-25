@@ -1,6 +1,7 @@
 /* Sessions over two real QUIC endpoints and a simulated path between them.
  * Each end has its own engine thread, as an embedding application would. */
 #include "session.h"
+#include "session_key.h"
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -115,7 +116,7 @@ static void *end_run(void *arg) {
             } else if (opq_ready(e->q)) {
                 if (!e->link && !e->old) {
                     CHECK(!opq_export(e->q, "EXPORTER-FastPeer-session", e->exported, 32));
-                    CHECK(e->link = fp_link_new(e->hub, e->q, e->peer, e->server));
+                    CHECK(e->link = fp_link_new(e->hub, e->q, e->server ? "node-bbbb" : "node-aaaa", e->peer, e->server));
                 }
                 e->ready = 1;
                 if (e->link)
@@ -136,6 +137,32 @@ static void *end_run(void *arg) {
     return NULL;
 }
 static fastp2p_client A, B; /* A dials (QUIC client), B answers */
+static const char *seed_a, *seed_b; /* 32 bytes, NULL: no device key */
+static void end_up(end *e, int server, const struct sockaddr_in *peer) {
+    const char *seed = server ? seed_b : seed_a;
+    e->server = server;
+    e->peer = server ? "node-aaaa" : "node-bbbb";
+    CHECK(e->q = opq_new(e->fd, (const struct sockaddr *)peer, sizeof(*peer), server, NULL));
+    CHECK(!pipe(e->wake));
+    fcntl(e->wake[0], F_SETFL, O_NONBLOCK);
+    fcntl(e->wake[1], F_SETFL, O_NONBLOCK);
+    CHECK(e->hub = fp_hub_new(end_wake, e));
+    if (seed) {
+        EVP_PKEY *key = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL, (const uint8_t *)seed, 32);
+        EQ(fp_hub_set_key(e->hub, key), 0);
+        EVP_PKEY_free(key);
+    }
+    fp_hub_online(e->hub, true);
+    pthread_create(&e->thread, NULL, end_run, e);
+}
+static void ends_up(const struct sockaddr_in *peer_a, const struct sockaddr_in *peer_b) {
+    end_up(&B.e, 1, peer_b);
+    end_up(&A.e, 0, peer_a);
+    uint64_t until = us() + 5000000;
+    while (!(A.e.ready && B.e.ready) && us() < until)
+        usleep(1000);
+    CHECK(A.e.ready && B.e.ready);
+}
 static void up(unsigned delay_us, unsigned loss, unsigned largest, bool old) {
     struct sockaddr_in a, b;
     memset(&A, 0, sizeof(A));
@@ -154,27 +181,8 @@ static void up(unsigned delay_us, unsigned loss, unsigned largest, bool old) {
     path.mbps = 0;
     path.stop = 0;
     B.e.old = old;
-    B.e.server = 1;
-    A.e.peer = "node-bbbb";
-    B.e.peer = "node-aaaa";
     pthread_create(&path.thread, NULL, path_run, NULL);
-    end *both[2] = {&A.e, &B.e};
-    B.e.q = opq_new(B.e.fd, (struct sockaddr *)&path.at[1], sizeof(a), 1, NULL);
-    A.e.q = opq_new(A.e.fd, (struct sockaddr *)&path.at[0], sizeof(a), 0, NULL);
-    CHECK(A.e.q && B.e.q);
-    for (int i = 0; i < 2; ++i) {
-        CHECK(!pipe(both[i]->wake));
-        fcntl(both[i]->wake[0], F_SETFL, O_NONBLOCK);
-        fcntl(both[i]->wake[1], F_SETFL, O_NONBLOCK);
-        CHECK(both[i]->hub = fp_hub_new(end_wake, both[i]));
-        fp_hub_online(both[i]->hub, true);
-    }
-    for (int i = 0; i < 2; ++i)
-        pthread_create(&both[i]->thread, NULL, end_run, both[i]);
-    uint64_t until = us() + 5000000;
-    while (!(A.e.ready && B.e.ready) && us() < until)
-        usleep(1000);
-    CHECK(A.e.ready && B.e.ready);
+    ends_up(&path.at[0], &path.at[1]);
 }
 static void stop_end(end *e) {
     e->stop = 1;
@@ -295,7 +303,7 @@ static void handshake(void) {
     EQ(fastp2p_session_connect(&A, &o, &a), FASTP2P_EMSGSIZE);
     o.hello_size = 1;
     o.flags = FASTP2P_CONNECT_REQUIRE_KEY;
-    EQ(fastp2p_session_connect(&A, &o, &a), FASTP2P_EUNSUPPORTED);
+    EQ(fastp2p_session_connect(&A, &o, &a), FASTP2P_ESTATE); /* no key of its own */
 
     a = dial("test.absent", NULL);
     EQ(fastp2p_session_wait(a, FASTP2P_ON_OPEN, 5000), FASTP2P_ON_CLOSED);
@@ -739,6 +747,440 @@ static void parallel(void) {
     down();
     puts("parallel: ok, 360 sessions from 6 threads");
 }
+/* ---- device keys ---- */
+#define SEED_A "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+#define SEED_B "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+#define SEED_M "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm"
+static fastp2p_session *call(const uint8_t *expected, unsigned flags, unsigned timeout) {
+    fastp2p_connect_options o = {.struct_size = sizeof(o), .peer_node = "node-bbbb", .service = "test.main",
+                                 .expected_key = expected, .flags = flags, .timeout_ms = timeout,
+                                 .hello = "secret", .hello_size = 6};
+    fastp2p_session *s = NULL;
+    EQ(fastp2p_session_connect(&A, &o, &s), 0);
+    return s;
+}
+static fastp2p_listener *serve_keyed(void) {
+    fastp2p_listen_options o = {.struct_size = sizeof(o), .service = "test.main", .flags = FASTP2P_LISTEN_REQUIRE_KEY};
+    fastp2p_listener *w = NULL;
+    EQ(fastp2p_listen(&B, &o, &w), 0);
+    return w;
+}
+/* The attempt must fail with this code, and the host must hear nothing. */
+static void refused(fastp2p_listener *w, fastp2p_session *a, int code, const char *what) {
+    CHECK(fastp2p_session_wait(a, FASTP2P_ON_CLOSED, 8000) & FASTP2P_ON_CLOSED);
+    fastp2p_session *b = NULL;
+    if (w)
+        EQ(fastp2p_listener_next(w, 200, &b), FASTP2P_ETIMEDOUT);
+    fastp2p_session_info i = info(a);
+    if (i.close_code != code || i.key_status || i.pairing_code[0]) {
+        fprintf(stderr, "FAILED %s: code %d (%s), key status %d\n", what, i.close_code, i.close_reason, i.key_status);
+        exit(1);
+    }
+    printf("keys: %s: refused, %s\n", what, i.close_reason);
+    fastp2p_session_release(a);
+}
+/* Every field of the exchange must be covered by both signatures. */
+static void key_fields(void) {
+    uint8_t v[5][32], pub[2][32], base[32], done[32], sig[2][64], d[32];
+    char other[] = "node-cccc";
+    for (int i = 0; i < 5; ++i)
+        memset(v[i], i + 1, 32);
+    EVP_PKEY *key = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL, (const uint8_t *)SEED_A, 32);
+    EQ(fastp2p_identity_public((const uint8_t *)SEED_A, pub[0]), 0);
+    EQ(fastp2p_identity_public((const uint8_t *)SEED_B, pub[1]), 0);
+    fp_key_offer o = {v[0], 7, "node-aaaa", "node-bbbb", "test.main", v[1], v[2], v[3]};
+    fp_key_offered(&o, base);
+    fp_key_answered(base, pub[0], v[4], done);
+    CHECK(fp_key_sign(key, false, base, sig[0]) && fp_key_sign(key, true, done, sig[1]));
+    CHECK(fp_key_verify(pub[0], false, base, sig[0]) && fp_key_verify(pub[0], true, done, sig[1]));
+    CHECK(!fp_key_verify(pub[0], true, base, sig[0]) && !fp_key_verify(pub[0], false, done, sig[1])); /* role */
+    CHECK(!fp_key_verify(pub[1], false, base, sig[0])); /* key */
+    for (int i = 0; i < 8; ++i) {
+        fp_key_offer x = o;
+        switch (i) {
+        case 0: x.binding = v[4]; break;
+        case 1: x.session = 8; break;
+        case 2: x.caller = other; break;
+        case 3: x.answerer = other; break;
+        case 4: x.service = "test.mail"; break;
+        case 5: x.commit = v[4]; break;
+        case 6: x.key = v[4]; break;
+        case 7: x.nonce = v[4]; break;
+        }
+        fp_key_offered(&x, d);
+        CHECK(!fp_key_verify(pub[0], false, d, sig[0]));
+        fp_key_answered(d, pub[0], v[4], d);
+        CHECK(!fp_key_verify(pub[0], true, d, sig[1]));
+    }
+    /* Moving a byte between neighbours must change the digest. */
+    fp_key_offer x = o;
+    x.caller = "node-aaaan";
+    x.answerer = "ode-bbbb";
+    fp_key_offered(&x, d);
+    CHECK(memcmp(d, base, 32));
+    fp_key_answered(base, pub[0], v[3], d);
+    CHECK(!fp_key_verify(pub[0], true, d, sig[1]));
+    sig[0][3] ^= 1;
+    CHECK(!fp_key_verify(pub[0], false, base, sig[0]));
+    EVP_PKEY_free(key);
+}
+static void keys(void) {
+    uint8_t pub_a[32], pub_b[32], pub_m[32], seed[2][32];
+    EQ(fastp2p_identity_generate(seed[0]), 0);
+    EQ(fastp2p_identity_generate(seed[1]), 0);
+    CHECK(memcmp(seed[0], seed[1], 32));
+    EQ(fastp2p_identity_public((const uint8_t *)SEED_A, pub_a), 0);
+    EQ(fastp2p_identity_public((const uint8_t *)SEED_B, pub_b), 0);
+    EQ(fastp2p_identity_public((const uint8_t *)SEED_M, pub_m), 0);
+    key_fields();
+
+    seed_a = SEED_A;
+    seed_b = SEED_B;
+    up(1000, 0, 1500, false);
+    fastp2p_listener *w = serve_keyed();
+    char last[8] = "";
+    for (int pinned = 0; pinned < 2; ++pinned) {
+        uint64_t start = us();
+        fastp2p_session *a = call(pinned ? pub_b : NULL, 0, 0), *b;
+        EQ(fastp2p_listener_next(w, 5000, &b), 0);
+        CHECK(fastp2p_session_wait(a, FASTP2P_ON_PENDING, 5000) & FASTP2P_ON_PENDING);
+        uint64_t took = us() - start;
+        fastp2p_session_info x = info(a), y = info(b);
+        EQ(x.key_status, pinned ? FASTP2P_KEY_PINNED : FASTP2P_KEY_PROVEN);
+        EQ(y.key_status, FASTP2P_KEY_PROVEN);
+        CHECK(!memcmp(x.peer_key, pub_b, 32) && !memcmp(y.peer_key, pub_a, 32));
+        CHECK(strlen(x.pairing_code) == 6 && !strcmp(x.pairing_code, y.pairing_code));
+        CHECK(strcmp(x.pairing_code, last)); /* fresh for every session */
+        strcpy(last, x.pairing_code);
+        char hello[8];
+        size_t size = sizeof(hello);
+        EQ(fastp2p_session_hello(b, hello, &size), 0);
+        CHECK(size == 6 && !memcmp(hello, "secret", 6));
+        EQ(fastp2p_session_accept(b), 0);
+        CHECK(fastp2p_session_wait(a, FASTP2P_ON_OPEN, 5000) & FASTP2P_ON_OPEN);
+        printf("keys: %s: proven both ways, same code, %.1f ms at 2 ms round trip\n", pinned ? "pinned" : "first time",
+               (double)took / 1e3);
+        fastp2p_session_release(a);
+        fastp2p_session_release(b);
+    }
+    refused(w, call(pub_m, 0, 0), FASTP2P_EKEY, "another key expected");
+    fastp2p_session *many[12], *got[12];
+    for (int i = 0; i < 12; ++i)
+        many[i] = call(pub_b, 0, 0);
+    for (int i = 0; i < 8; ++i) /* the backlog holds eight */
+        EQ(fastp2p_listener_next(w, 5000, &got[i]), 0);
+    for (int i = 0; i < 12; ++i)
+        fastp2p_session_release(many[i]);
+    for (int i = 0; i < 8; ++i)
+        fastp2p_session_release(got[i]);
+    fastp2p_listener_release(w);
+    down();
+
+    seed_b = NULL;
+    up(1000, 0, 1500, false);
+    fastp2p_listen_options lo = {.struct_size = sizeof(lo), .service = "test.main", .flags = FASTP2P_LISTEN_REQUIRE_KEY};
+    EQ(fastp2p_listen(&B, &lo, &w), FASTP2P_ESTATE);
+    w = serve("test.main", 0);
+    refused(w, call(NULL, FASTP2P_CONNECT_REQUIRE_KEY, 0), FASTP2P_EUNSUPPORTED, "host without a key");
+    refused(w, call(pub_b, 0, 0), FASTP2P_EUNSUPPORTED, "pinned host without a key");
+    fastp2p_session *a, *b;
+    pair(w, "test.main", &a, &b);
+    CHECK(!info(a).key_status && !info(b).key_status && !info(a).pairing_code[0]);
+    fastp2p_session_release(a);
+    fastp2p_session_release(b);
+    fastp2p_listener_release(w);
+    down();
+
+    seed_a = NULL;
+    seed_b = SEED_B;
+    up(1000, 0, 1500, false);
+    w = serve_keyed();
+    refused(w, call(NULL, 0, 0), FASTP2P_EDENIED, "caller without a key");
+    fastp2p_listener_release(w);
+    down();
+    seed_b = NULL;
+}
+
+/* ---- someone in the middle ----
+ * Two complete TLS connections, one to each end, as a dishonest gateway could
+ * arrange. Control messages pass through and can be changed on the way. */
+enum { HONEST, CHANGE_KEY, REPLAY, NO_KEY, SKIP_KEY, CHANGE_COMMIT,
+       ROGUE_HONEST, ROGUE_SIGNER, ROGUE_NONCE, ROGUE_REPLAY, ROGUE_SKIP, ROGUE_SERVICE };
+typedef struct {
+    int from;
+    int64_t sid;
+    bool open, fin, fin_sent;
+    uint8_t out[8192], in[8192];
+    size_t have, sent, pending, headed;
+} pipe_stream;
+static struct {
+    int fd[2], mode;
+    opq *q[2]; /* 0 faces A, 1 faces B */
+    bool attached[2];
+    pipe_stream s[16];
+    int used;
+    uint8_t offer[128]; /* seen in an earlier run */
+    bool recorded, saw_hello, saw_caller;
+    uint8_t caller[32], commit[32], nonce[32], answer[128];
+    _Atomic int stop, closed;
+    pthread_t thread;
+} mid;
+static int side[2] = {0, 1};
+static void mid_put(pipe_stream *p, uint8_t type, const uint8_t *body, size_t size) {
+    CHECK(p->have + 3 + size <= sizeof(p->out));
+    uint8_t *o = p->out + p->have;
+    o[0] = type;
+    o[1] = (uint8_t)(size >> 8);
+    o[2] = (uint8_t)size;
+    if (size)
+        memcpy(o + 3, body, size);
+    p->have += 3 + size;
+}
+static void rogue_message(uint8_t type, const uint8_t *body, size_t size) {
+    if (type == 5 && size >= 4)
+        mid.closed = (int)((uint32_t)body[0] << 24 | (uint32_t)body[1] << 16 | (uint32_t)body[2] << 8 | body[3]);
+    if (type != 7)
+        return;
+    EQ(size, 128);
+    uint8_t binding[32], offered[32], done[32], answer[128];
+    CHECK(!opq_export(mid.q[1], "EXPORTER-FastPeer-session", binding, 32));
+    fp_key_offered(&(fp_key_offer){binding, 1, "node-aaaa", "node-bbbb", "test.main", mid.commit, body, body + 32}, offered);
+    CHECK(fp_key_verify(body, false, offered, body + 64));
+    EVP_PKEY *key = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL,
+        (const uint8_t *)(mid.mode == ROGUE_SIGNER ? SEED_M : SEED_A), 32);
+    memcpy(answer, mid.caller, 32);
+    memcpy(answer + 32, mid.nonce, 32);
+    answer[32] ^= mid.mode == ROGUE_NONCE; /* chosen after seeing the host's */
+    fp_key_answered(offered, answer, answer + 32, done);
+    CHECK(fp_key_sign(key, true, done, answer + 64));
+    EVP_PKEY_free(key);
+    if (mid.mode == ROGUE_HONEST)
+        memcpy(mid.answer, answer, 128);
+    if (mid.mode == ROGUE_REPLAY)
+        memcpy(answer, mid.answer, 128);
+    if (mid.mode != ROGUE_SKIP)
+        mid_put(&mid.s[0], 8, answer, 128);
+    mid_put(&mid.s[0], 1, (const uint8_t *)(mid.mode == ROGUE_SERVICE ? "\0\11test.else" : "\0\11test.main"), 11);
+}
+static void mid_message(pipe_stream *p, uint8_t type, uint8_t *body, size_t size) {
+    if (mid.mode >= ROGUE_HONEST) {
+        rogue_message(type, body, size);
+        return;
+    }
+    for (size_t i = 0; i + 6 <= size; ++i)
+        mid.saw_hello |= !memcmp(body + i, "secret", 6);
+    for (size_t i = 0; i + 32 <= size; ++i)
+        mid.saw_caller |= !memcmp(body + i, mid.caller, 32);
+    if (type == 7 && size == 128) { /* the host's key, nonce and signature */
+        if (mid.mode == REPLAY) {
+            CHECK(mid.recorded);
+            memcpy(body, mid.offer, 128);
+        } else if (mid.mode == CHANGE_KEY) {
+            EQ(fastp2p_identity_public((const uint8_t *)SEED_M, body), 0);
+        } else if (mid.mode == NO_KEY) {
+            size = 0;
+        } else if (mid.mode == SKIP_KEY) {
+            mid_put(p, 2, NULL, 0); /* pending */
+            mid_put(p, 3, NULL, 0); /* accepted */
+            return;
+        } else {
+            memcpy(mid.offer, body, 128);
+            mid.recorded = true;
+        }
+    }
+    if (type == 6 && mid.mode == CHANGE_COMMIT)
+        body[size - 1] ^= 1;
+    mid_put(p, type, body, size);
+}
+static int mid_opened(void *user, int64_t sid, void **out) {
+    (void)sid;
+    CHECK(mid.used < 16);
+    pipe_stream *p = &mid.s[mid.used++];
+    memset(p, 0, sizeof(*p));
+    p->from = *(int *)user;
+    *out = p;
+    return 0;
+}
+static int mid_data(void *user, void *ctx, const uint8_t *data, size_t size, int fin) {
+    (void)user;
+    pipe_stream *p = ctx;
+    CHECK(p->pending + size <= sizeof(p->in));
+    memcpy(p->in + p->pending, data, size);
+    p->pending += size;
+    size_t at = 0;
+    if (!p->headed && p->pending >= 8) {
+        memcpy(p->out, p->in, 8);
+        p->have = at = p->headed = 8;
+    }
+    while (p->headed && p->pending - at >= 3) {
+        size_t n = (size_t)p->in[at + 1] << 8 | p->in[at + 2];
+        if (p->pending - at < 3 + n)
+            break;
+        mid_message(p, p->in[at], p->in + at + 3, n);
+        at += 3 + n;
+    }
+    memmove(p->in, p->in + at, p->pending -= at);
+    p->fin |= fin != 0;
+    return 0;
+}
+static void mid_acked(void *user, void *ctx, uint64_t n) { (void)user; (void)ctx; (void)n; }
+static void mid_none(void *user, void *ctx) { (void)user; (void)ctx; }
+static void mid_datagram(void *user, const uint8_t *p, size_t n) { (void)user; (void)p; (void)n; }
+static int mid_pick(void *user, opq_item *item, size_t max) {
+    (void)max;
+    for (int i = 0; i < mid.used; ++i) {
+        pipe_stream *p = &mid.s[i];
+        if (p->from == *(int *)user || !p->open || (p->sent == p->have && (!p->fin || p->fin_sent)))
+            continue;
+        item->sid = p->sid;
+        item->count = 1;
+        item->vec[0].data = p->out + p->sent;
+        item->vec[0].size = p->have - p->sent;
+        item->fin = p->fin;
+        item->context = p;
+        return 1;
+    }
+    return 0;
+}
+static void mid_sent(void *user, const opq_item *item, op_ssize taken, int blocked) {
+    (void)user;
+    (void)blocked;
+    pipe_stream *p = item->context;
+    if (taken >= 0) {
+        p->sent += (size_t)taken;
+        p->fin_sent = item->fin && p->sent == p->have;
+    }
+}
+static const opq_session_ops mid_ops = {mid_opened, mid_data, mid_acked, mid_none, mid_none,
+                                        mid_datagram, mid_pick, mid_sent};
+static void *mid_run(void *arg) {
+    (void)arg;
+    while (!mid.stop) {
+        struct pollfd p[2] = {{mid.fd[0], POLLIN, 0}, {mid.fd[1], POLLIN, 0}};
+        poll(p, 2, 1);
+        for (int k = 0; k < 2; ++k) {
+            if (!mid.q[k] || opq_step(mid.q[k]))
+                continue;
+            if (opq_ready(mid.q[k]) && !mid.attached[k])
+                mid.attached[k] = !opq_session_attach(mid.q[k], &mid_ops, &side[k]);
+        }
+        for (int i = 0; i < mid.used; ++i) {
+            pipe_stream *s = &mid.s[i];
+            if (!s->open && s->have)
+                s->open = !opq_open_stream(mid.q[!s->from], s, &s->sid);
+        }
+    }
+    return NULL;
+}
+static void between(int mode, const uint8_t *expected, unsigned flags, int code, const char *what) {
+    struct sockaddr_in at[2], a, b;
+    memset(&A, 0, sizeof(A));
+    memset(&B, 0, sizeof(B));
+    mid.mode = mode;
+    mid.used = 0;
+    mid.stop = 0;
+    mid.saw_hello = mid.saw_caller = false;
+    EQ(fastp2p_identity_public((const uint8_t *)SEED_A, mid.caller), 0);
+    A.e.fd = udp(&a);
+    B.e.fd = udp(&b);
+    for (int k = 0; k < 2; ++k) {
+        mid.fd[k] = udp(&at[k]);
+        mid.attached[k] = false;
+        mid.q[k] = opq_new(mid.fd[k], (struct sockaddr *)(k ? &b : &a), sizeof(a), !k, NULL);
+        CHECK(mid.q[k]);
+    }
+    pthread_create(&mid.thread, NULL, mid_run, NULL);
+    ends_up(&at[0], &at[1]);
+    CHECK(memcmp(A.e.exported, B.e.exported, 32)); /* really two connections */
+    fastp2p_listener *w = serve("test.main", 0);
+    refused(w, call(expected, flags, mode == SKIP_KEY ? 1000 : 0), code, what);
+    fastp2p_listener_release(w);
+    stop_end(&A.e);
+    stop_end(&B.e);
+    mid.stop = 1;
+    pthread_join(mid.thread, NULL);
+    /* Nor does the one in the middle learn the greeting, or who is calling. */
+    if (flags || expected || mode != NO_KEY)
+        CHECK(!mid.saw_hello);
+    CHECK(!mid.saw_caller);
+    for (int k = 0; k < 2; ++k) {
+        opq_free(mid.q[k]);
+        close(mid.fd[k]);
+    }
+}
+/* A caller written by hand, which breaks the rules a real one keeps. */
+static void rogue(int mode, const char *what) {
+    struct sockaddr_in at, b;
+    memset(&B, 0, sizeof(B));
+    mid.mode = mode;
+    mid.used = 1;
+    mid.stop = 0;
+    mid.closed = 0;
+    B.e.fd = udp(&b);
+    mid.fd[1] = udp(&at);
+    mid.fd[0] = -1;
+    mid.q[0] = NULL;
+    mid.attached[1] = false;
+    CHECK(mid.q[1] = opq_new(mid.fd[1], (struct sockaddr *)&b, sizeof(b), 0, NULL));
+    pipe_stream *p = &mid.s[0]; /* from 0, so it goes to B */
+    memset(p, 0, sizeof(*p));
+    memcpy(p->out, "FS\1\1\0\0\0", 8);
+    p->have = 8;
+    uint8_t call[43] = "\1\11test.main";
+    EQ(fastp2p_identity_public((const uint8_t *)SEED_A, mid.caller), 0);
+    memset(mid.nonce, 'n', 32);
+    fp_key_commit(mid.caller, mid.nonce, mid.commit);
+    memcpy(call + 11, mid.commit, 32);
+    mid_put(p, 6, call, sizeof(call));
+    pthread_create(&mid.thread, NULL, mid_run, NULL);
+    end_up(&B.e, 1, &at);
+    fastp2p_listener *w = serve_keyed(), *other = serve("test.else", 0);
+    fastp2p_session *s = NULL;
+    if (mode == ROGUE_HONEST) {
+        EQ(fastp2p_listener_next(w, 5000, &s), 0);
+        EQ(info(s).key_status, FASTP2P_KEY_PROVEN);
+        CHECK(!memcmp(info(s).peer_key, mid.caller, 32));
+        fastp2p_session_release(s);
+        printf("keys: %s: proven\n", what);
+    } else {
+        for (int i = 0; i < 500 && !mid.closed; ++i)
+            usleep(10000);
+        EQ(mid.closed, FASTP2P_EKEY);
+        EQ(fastp2p_listener_next(w, 50, &s), FASTP2P_ETIMEDOUT);
+        EQ(fastp2p_listener_next(other, 50, &s), FASTP2P_ETIMEDOUT);
+        printf("keys: %s: refused by the host\n", what);
+    }
+    fastp2p_listener_release(w);
+    fastp2p_listener_release(other);
+    stop_end(&B.e);
+    mid.stop = 1;
+    pthread_join(mid.thread, NULL);
+    opq_free(mid.q[1]);
+    close(mid.fd[1]);
+}
+static void middle(void) {
+    uint8_t pub_b[32];
+    EQ(fastp2p_identity_public((const uint8_t *)SEED_B, pub_b), 0);
+    seed_a = SEED_A;
+    seed_b = SEED_B;
+    between(HONEST, pub_b, 0, FASTP2P_EKEY, "certificate replaced, messages relayed");
+    between(HONEST, NULL, 0, FASTP2P_EKEY, "the same on first contact");
+    between(CHANGE_KEY, NULL, 0, FASTP2P_EKEY, "public key replaced");
+    between(REPLAY, pub_b, 0, FASTP2P_EKEY, "old proof replayed");
+    between(CHANGE_COMMIT, pub_b, 0, FASTP2P_EKEY, "commitment changed");
+    between(NO_KEY, pub_b, 0, FASTP2P_EUNSUPPORTED, "key said to be missing");
+    between(NO_KEY, NULL, FASTP2P_CONNECT_REQUIRE_KEY, FASTP2P_EUNSUPPORTED, "the same on first contact");
+    between(NO_KEY, NULL, 0, FASTP2P_EKEY, "the same without REQUIRE_KEY, host notices");
+    between(SKIP_KEY, pub_b, 0, FASTP2P_EUNREACH, "acceptance without a proof ignored");
+    rogue(ROGUE_HONEST, "handwritten caller, by the rules");
+    rogue(ROGUE_SIGNER, "caller claims a key it does not hold");
+    rogue(ROGUE_NONCE, "caller changes its nonce after the commitment");
+    rogue(ROGUE_REPLAY, "caller replays an old proof");
+    rogue(ROGUE_SKIP, "caller stops proving halfway");
+    rogue(ROGUE_SERVICE, "caller proves for one service, asks for another");
+    seed_a = seed_b = NULL;
+}
+
 int main(int argc, char **argv) {
     const char *only = argc > 1 ? argv[1] : "";
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -754,5 +1196,7 @@ int main(int argc, char **argv) {
     CASE("limits", limits());
     CASE("closing", closing());
     CASE("parallel", parallel());
+    CASE("keys", keys());
+    CASE("middle", middle());
     return 0;
 }

@@ -87,7 +87,7 @@ set(FASTP2P_CORE_SOURCES
   core/network/fp_network.c core/path/fp_path.c core/peer/fp_peer.c core/peer/fp_route_stats.c
   core/relay/fp_site.c core/relay/fp_site_auth.c core/relay/fp_enroll.c
   core/relay/fp_site_connection.c core/relay/fp_site_mesh.c core/relay/fp_node.c core/relay/fp_node_trace.c
-  src/client.c src/session.c src/tcp_nat.c src/stun.c src/tcp_level.c src/lookup.c src/wire.c
+  src/client.c src/session.c src/session_key.c src/tcp_nat.c src/stun.c src/tcp_level.c src/lookup.c src/wire.c
   src/config.c src/socks.c src/secure.c src/update.c src/ip_port.c src/sdwan.c src/firewall.c)
 if(WIN32)
   include(cmake/Wintun.cmake)
@@ -231,11 +231,11 @@ if(BUILD_TESTING AND NOT ANDROID)
   add_test(NAME ip-sdk COMMAND test-ip-sdk)
   if(UNIX)
     # Two real QUIC endpoints with a simulated path between them.
-    add_executable(test-session scripts/test-session.c src/session.c)
+    add_executable(test-session scripts/test-session.c src/session.c src/session_key.c)
     target_compile_definitions(test-session PRIVATE FASTP2P_STATIC)
     target_link_libraries(test-session PRIVATE fastp2p_quic Threads::Threads)
     target_include_directories(test-session PRIVATE include src common)
-    foreach(case handshake streams lossy datagrams tiny narrow sizes rate limits closing parallel)
+    foreach(case handshake streams lossy datagrams tiny narrow sizes rate limits closing parallel keys middle)
       add_test(NAME session-${case} COMMAND test-session ${case})
       set_tests_properties(session-${case} PROPERTIES TIMEOUT 60)
     endforeach()

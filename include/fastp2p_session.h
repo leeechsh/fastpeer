@@ -1,6 +1,5 @@
 /* FastP2P 引擎会话接口 v1，原型。只支持直连的 QUIC 线路。
- * 设备密钥互验尚未实现：key_status 恒为 UNAVAILABLE，REQUIRE_KEY 和 expected_key 返回
- * EUNSUPPORTED，对端身份只由网关担保。不要用于正式版本。
+ * 没有设置设备密钥时，对端身份只由网关担保，key_status 为 UNAVAILABLE。
  *
  * 与 fastp2p.h 并存，只新增符号，不改变 FASTP2P_ABI_VERSION 1 的任何现有函数。
  *
@@ -35,7 +34,7 @@ enum {
     FASTP2P_ECLOSED = -9,      /* 会话、通道、监听或引擎已经关闭 */
     FASTP2P_EDENIED = -10,     /* 网关或对端策略不允许 */
     FASTP2P_EUNSUPPORTED = -11,/* 对端或当前线路不支持 */
-    FASTP2P_EKEY = -12,        /* 对端公钥与期望值不同 */
+    FASTP2P_EKEY = -12,        /* 对端公钥与期望值不同，或不能证明持有私钥 */
     FASTP2P_EUNREACH = -13     /* 对端离线，或直连与中继都失败 */
 };
 
@@ -49,6 +48,12 @@ enum {
     FASTP2P_EMBED_PORT_MAPPING = 4u   /* 允许请求路由器端口映射 */
 };
 FASTP2P_API int fastp2p_client_set_embedded(fastp2p_client *, unsigned flags);
+
+/* 设备密钥，32 字节 Ed25519 种子。存储由宿主负责，引擎不写文件。启动前设置，[属主线程]。
+ * 沿用移动分支已有的名称和语义。设置后，每个会话都会与同样设置了密钥的对端互验。 */
+FASTP2P_API int fastp2p_client_set_enrollment_seed(fastp2p_client *, const uint8_t *seed, size_t size);
+FASTP2P_API int fastp2p_identity_generate(uint8_t seed[32]);
+FASTP2P_API int fastp2p_identity_public(const uint8_t seed[32], uint8_t public_key[32]);
 
 /* 在当前线程循环调用 step，直到停止。与宿主自行调用 step 二选一。 */
 FASTP2P_API int fastp2p_client_run(fastp2p_client *);
@@ -113,7 +118,8 @@ typedef struct {
 
 enum {
     FASTP2P_CONNECT_NO_RELAY = 1u,    /* 只用局域网或直连 */
-    FASTP2P_CONNECT_REQUIRE_KEY = 2u  /* 对端不能证明设备密钥时失败，不退回网关担保 */
+    FASTP2P_CONNECT_REQUIRE_KEY = 2u  /* 对端没有设备密钥时以 EUNSUPPORTED 失败，不退回网关担保。
+                                         本机没有设置密钥时 connect 返回 ESTATE。expected_key 隐含此项 */
 };
 typedef struct {
     size_t struct_size;
@@ -122,7 +128,8 @@ typedef struct {
     const uint8_t *expected_key; /* 32 字节，或 NULL 表示首次连接 */
     unsigned flags;
     unsigned timeout_ms;         /* 0 = 20000。只限建立链路，等待对方 accept 另有 60 秒 */
-    const void *hello;           /* 随请求送达，对方 accept 前可读。不要放密码 */
+    const void *hello;           /* 双方都有密钥时，互验通过后才发出。对方 accept 前可读。
+                                    首次连接尚未核对短码，不要放密码 */
     size_t hello_size;
 } fastp2p_connect_options;
 
@@ -130,6 +137,7 @@ typedef struct {
 FASTP2P_API int fastp2p_session_connect(fastp2p_client *, const fastp2p_connect_options *,
                                         fastp2p_session **out);
 
+/* 控制端没有证明设备密钥时以 EDENIED 拒绝。本机没有设置密钥时 listen 返回 ESTATE。 */
 enum { FASTP2P_LISTEN_REQUIRE_KEY = 1u };
 typedef struct {
     size_t struct_size;

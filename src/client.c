@@ -1029,7 +1029,7 @@ struct fastp2p_client {
     bool relay_resume, relay_snapshot_due, node_sync, node_mesh;
     uint8_t relay_mask;
     bool refresh_ticket;
-    EVP_PKEY *enroll_key;
+    EVP_PKEY *enroll_key, *host_enroll_key;
     uint8_t enroll_proof[FP_CLAIM_SIZE];
     uint64_t enroll_next, relay_provider, site_revision, site_expiry;
     fp_node_table node_permits;
@@ -18952,8 +18952,9 @@ static void relay_roles(fastp2p_client *c) {
 static bool enrollment_enabled(const fastp2p_client *c) {
     const char *path = getenv("FASTPEER_RELAY_IDENTITY");
     const char *role = getenv("FASTPEER_NODE_RELAY");
-    return !c->validate_only && (!role || strcmp(role, "serve")) &&
-           (c->config_path[0] || (path && *path)) &&
+    /* Embedded clients use the key for sessions. They have no use for relays. */
+    return !c->validate_only && !c->embedded && (!role || strcmp(role, "serve")) &&
+           (c->host_enroll_key || c->config_path[0] || (path && *path)) &&
            fastp2p_env_enabled("FASTPEER_AUTO_RELAY", 1);
 }
 
@@ -18964,8 +18965,12 @@ static void enroll_device(fastp2p_client *c, const uint8_t *challenge) {
         snprintf(local, sizeof(local), "%s.relay-id", c->config_path);
         path = local;
     }
-    if (!c->enroll_key)
-        c->enroll_key = fp_enroll_open(path);
+    if (!c->enroll_key) {
+        if (!c->host_enroll_key)
+            c->enroll_key = fp_enroll_open(path);
+        else if (EVP_PKEY_up_ref(c->host_enroll_key))
+            c->enroll_key = c->host_enroll_key;
+    }
     if (!fp_enroll_claim(c->enroll_key, challenge, c->node_id, c->enroll_proof)) {
         c->enroll_error = true;
         emit(c, FASTP2P_EVENT_ERROR, 0, FASTP2P_EIO, "relay device identity unavailable");
@@ -27735,7 +27740,7 @@ static bool service_sessions(fastp2p_client *c, tunnel *t, uint64_t now) {
     if (!t->sessions) {
         if (!mux_direct(t) || !opq_ready(t->quic))
             return false;
-        t->sessions = fp_link_new(c->hub, t->quic, t->peer, t->server);
+        t->sessions = fp_link_new(c->hub, t->quic, c->node, t->peer, t->server);
         if (!t->sessions)
             return false;
     }
@@ -35130,12 +35135,28 @@ void fastp2p_client_destroy(fastp2p_client *c) {
         return;
     fastp2p_client_stop(c);
     fp_hub_free(c->hub);
+    EVP_PKEY_free(c->host_enroll_key);
     sdwan_free_snapshot(c->sdwan);
     free(c->udp_rx_scratch);
     OPENSSL_cleanse(c, sizeof(*c));
     free(c);
 }
 fp_session_hub *fp_client_hub(fastp2p_client *c) { return c->hub; }
+int fastp2p_client_set_enrollment_seed(fastp2p_client *c, const uint8_t *seed, size_t len) {
+    static const uint8_t zero[32] = {0};
+    if (!c || !seed || len != sizeof(zero) || !CRYPTO_memcmp(seed, zero, len))
+        return FASTP2P_EINVAL;
+    if (c->running || c->in_callback)
+        return FASTP2P_ESTATE;
+    EVP_PKEY *key = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL, seed, len);
+    if (!key || fp_hub_set_key(c->hub, key)) {
+        EVP_PKEY_free(key);
+        return FASTP2P_EIO;
+    }
+    EVP_PKEY_free(c->host_enroll_key);
+    c->host_enroll_key = key;
+    return FASTP2P_OK;
+}
 int fastp2p_client_set_embedded(fastp2p_client *c, unsigned flags) {
     if (!c || (flags & ~(FASTP2P_EMBED_ALLOW_FORWARD | FASTP2P_EMBED_SERVE_RELAY | FASTP2P_EMBED_PORT_MAPPING)))
         return FASTP2P_EINVAL;
