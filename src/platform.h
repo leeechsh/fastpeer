@@ -128,7 +128,16 @@ int op_connect(op_socket fd, const struct sockaddr *address, op_socklen length);
 #if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
 #define FP_SCOPED_UNDERLAY 1
 #endif
+/* What the policy asks for, whatever the fallback below says. */
+int op_underlay_scoped(void);
+/* Whether public peers are reached through the physical interface now. */
 int op_underlay_physical_enabled(void);
+/* Take the system's routes in spite of the policy, for the whole process: some systems let
+ * only privileged processes leave by the physical interface while a proxy TUN is up. */
+int op_underlay_fallback(void);
+void op_underlay_set_fallback(int on);
+/* Whether the physical interface, not the system's route, would carry traffic to `peer`. */
+int op_underlay_scopes(const struct sockaddr *peer, op_socklen len);
 uint64_t op_underlay_path_id(int family);
 int op_pin_public_peer(op_socket fd, const struct sockaddr *peer, op_socklen len);
 int op_underlay_connect(op_socket fd, const struct sockaddr *peer, op_socklen len);

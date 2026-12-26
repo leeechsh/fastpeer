@@ -2,6 +2,7 @@
 #define __APPLE_USE_RFC_3542
 #endif
 #include "underlay_internal.h"
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #if defined(__linux__)
@@ -119,13 +120,14 @@ void fastp2p_android_set_underlay_network(int ipv6, uint64_t network, unsigned i
 #ifdef FP_SCOPED_UNDERLAY
 static op_once policy_once = OP_ONCE_INIT;
 static int use_system;
+static atomic_int fallback;
 static void read_policy(void) {
     const char *value = getenv("FASTP2P_UNDERLAY");
     use_system = value && !strcmp(value, "system");
 }
 #endif
 
-int op_underlay_physical_enabled(void) {
+int op_underlay_scoped(void) {
 #ifdef FP_SCOPED_UNDERLAY
     op_once_run(&policy_once, read_policy);
 #ifdef __ANDROID__
@@ -135,6 +137,26 @@ int op_underlay_physical_enabled(void) {
 #else
     return 0;
 #endif
+}
+
+int op_underlay_fallback(void) {
+#ifdef FP_SCOPED_UNDERLAY
+    return atomic_load_explicit(&fallback, memory_order_relaxed);
+#else
+    return 0;
+#endif
+}
+
+void op_underlay_set_fallback(int on) {
+#ifdef FP_SCOPED_UNDERLAY
+    atomic_store_explicit(&fallback, on != 0, memory_order_relaxed);
+#else
+    (void)on;
+#endif
+}
+
+int op_underlay_physical_enabled(void) {
+    return op_underlay_scoped() && !op_underlay_fallback();
 }
 
 #ifdef FP_SCOPED_UNDERLAY
@@ -175,8 +197,18 @@ static int public_peer(const struct sockaddr *sa, op_socklen len) {
 }
 #endif
 
+int op_underlay_scopes(const struct sockaddr *peer, op_socklen len) {
+#ifdef FP_SCOPED_UNDERLAY
+    return op_underlay_scoped() && public_peer(peer, len);
+#else
+    (void)peer; (void)len;
+    return 0;
+#endif
+}
+
+/* The interface of the policy, also during a fallback: another one is worth a new try. */
 uint64_t op_underlay_path_id(int family) {
-    if (!op_underlay_physical_enabled()) return 0;
+    if (!op_underlay_scoped()) return 0;
 #ifdef __ANDROID__
     int slot = family == AF_INET6;
     return networks[slot].index ? networks[slot].generation : 0;

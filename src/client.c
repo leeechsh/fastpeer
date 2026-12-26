@@ -360,6 +360,7 @@ typedef struct {
     int retries;
     int shared;
     int measured_shared;
+    int route_tried;
     int dep_phase, dep_attempt, dep_server_idx, addr_dep, udp_addr_only, ladder_done;
     uint16_t dep_port;
     op_addr dep_addr;
@@ -847,6 +848,7 @@ struct fastp2p_client {
     uint64_t physical_default[OP_FAM_COUNT];
     uint64_t physical_check_at;
     int physical_changed;
+    int route_changed;
 #endif
     int restart_remeasure;
     int tcp_nat_reprepare;
@@ -2297,7 +2299,7 @@ static const char *source_text(const fastp2p_client *c, int family) {
 #ifdef FP_SCOPED_UNDERLAY
     /* Let the scoped physical route select its source, even across a handoff.
      * The WSS source can belong to a proxy TUN. Keep the requested port. */
-    if (op_underlay_physical_enabled())
+    if (op_underlay_scoped())
         return family == OP_FAM_V6 ? "::" : "0.0.0.0";
 #endif
     if (family == OP_FAM_V6)
@@ -29537,7 +29539,7 @@ static void service_gateway(fastp2p_client *c) {
                 op_addr_copy(&c->control_local, &local);
                 /* The control socket can use a different source than the peer path. */
                 int index = op_family_index(op_addr_family(&local));
-                if (!op_underlay_physical_enabled() && index >= 0)
+                if (!op_underlay_scoped() && index >= 0)
                     address_text_out(c->local_ip[index], ip, index);
             }
         }
@@ -29671,6 +29673,10 @@ static void nat_discovery_finish(fastp2p_client *c, int family) {
         n->measured_at = 1;
     nat_discovery_close(n);
     n->shared = 0;
+    if (n->route_tried) { /* The other route answered: everything else was measured by the old one. */
+        n->route_tried = 0;
+        c->route_changed = 1;
+    }
     if (family == OP_FAM_V4 && c->nat_override)
         n->type = c->nat_override;
     if (family == OP_FAM_V4 && n->measured_shared && n->type != NAT_UNKNOWN)
@@ -29681,6 +29687,7 @@ static int nat_discovery_open(fastp2p_client *c, int family) {
     nat_discovery *n = &c->nat[family];
     nat_discovery_close(n);
     n->shared = 0;
+    n->route_tried = 0;
     n->phase = 0;
     n->retries = 0;
     n->dep_phase = 0;
@@ -29709,6 +29716,35 @@ static int nat_discovery_open(fastp2p_client *c, int family) {
     op_addr peer = c->gateway_addr[family];
     op_addr_set_port(&peer, 27180);
     (void)udp_probe_packet(n->fd, &peer);
+    return 1;
+}
+/* Nothing came back by the route in use. Some systems drop what an unprivileged process sends by
+ * the physical interface while a proxy TUN is up, and the system's own route works; after the
+ * proxy goes it can be the other way round. Measure once more by the other route and stay with
+ * it if it answers. Not under a live direct path, which the change would move, nor with a TUN of
+ * our own, whose routes must not carry its transport. */
+static int nat_discovery_other_route(fastp2p_client *c, int family) {
+    nat_discovery *n = &c->nat[family];
+    const op_addr *gateway = &c->gateway_addr[family];
+    if (family != OP_FAM_V4 || n->phase != 1 || !op_underlay_scopes(&gateway->u.sa, gateway->len))
+        return 0;
+    int now_system = op_underlay_fallback();
+    if (n->route_tried) {
+        n->route_tried = 0;
+        op_underlay_set_fallback(!now_system);
+        return 0;
+    }
+    if (fp_sdwan_active(c->sdwan))
+        return 0;
+    for (int i = 0; i < NT; ++i)
+        if (c->tunnels[i].state != T_FREE && !c->tunnels[i].lan)
+            return 0;
+    op_underlay_set_fallback(!now_system);
+    if (!nat_discovery_open(c, family)) {
+        op_underlay_set_fallback(now_system);
+        return 0;
+    }
+    n->route_tried = 1;
     return 1;
 }
 static int host_under(const char *host, const char *domain) {
@@ -30125,6 +30161,8 @@ static void tick_nat_family(fastp2p_client *c, int family, uint64_t now) {
             nat_discovery_finish(c, family);
             return;
         }
+        if (nat_discovery_other_route(c, family))
+            return;
         n->type = NAT_UNKNOWN;
         if (family == OP_FAM_V4 || !(c->gateway_families & FAM_V4))
             emit(c, FASTP2P_EVENT_ERROR, 0, FASTP2P_EIO,
@@ -31611,6 +31649,9 @@ static void watch_network_path(fastp2p_client *c, uint64_t now) {
     }
     if (c->physical_changed)
         why = "the physical network interface changed";
+    else if (c->route_changed)
+        why = op_underlay_fallback() ? "the physical interface does not reach the gateway, the system route does"
+                                     : "the physical interface reaches the gateway again";
 #endif
     if (c->restart_remeasure)
         why = "gateway requested restart";
@@ -31631,8 +31672,10 @@ static void watch_network_path(fastp2p_client *c, uint64_t now) {
         emit(c, FASTP2P_EVENT_TUNNEL, 0, 0, note);
     }
 #ifdef FP_SCOPED_UNDERLAY
-    if (c->physical_changed && !punch_in_flight(c))
+    if (c->physical_changed && !punch_in_flight(c)) {
+        op_underlay_set_fallback(0);
         refresh_families(c);
+    }
 #endif
     if (nat_remeasure(c)) {
         c->path_recheck_at = now + 2 * NS;
@@ -31661,7 +31704,7 @@ static void watch_network_path(fastp2p_client *c, uint64_t now) {
     }
     c->restart_remeasure = 0;
 #ifdef FP_SCOPED_UNDERLAY
-    c->physical_changed = 0;
+    c->physical_changed = c->route_changed = 0;
 #endif
     c->path_remeasure_at = now + NAT_PATH_SETTLE;
     c->path_recheck_at = now + NAT_PATH_RECHECK;
@@ -34449,7 +34492,7 @@ int fp_client_start(fastp2p_client *c, int retry_gateway_dns) {
     c->nat_settled = 0;
     c->path_local[0] = c->path_public[0] = 0;
 #ifdef FP_SCOPED_UNDERLAY
-    c->physical_changed = 0;
+    c->physical_changed = c->route_changed = 0;
     c->physical_check_at = 0;
 #endif
     c->path_recheck_at = mono() + NAT_PATH_RECHECK;
