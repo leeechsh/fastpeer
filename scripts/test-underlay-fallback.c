@@ -105,8 +105,13 @@ int main(void) {
     }
     op_underlay_set_fallback(0);
 
-    /* A direct path in use isn't moved, one over the local network doesn't mind. */
+    /* A direct path in use isn't moved. One being made isn't in the way (somebody connects at
+     * once), nor is one over the local network. */
     answers_system = 1;
+    c->tunnels[0].state = T_PROBE;
+    discover(c);
+    assert(n->type == NAT_CONE && op_underlay_fallback());
+    op_underlay_set_fallback(0);
     c->tunnels[0].state = T_ACTIVE;
     by_system = 0;
     discover(c);
@@ -123,6 +128,17 @@ int main(void) {
     c->tunnels[0].state = T_FREE;
     discover(c);
     assert(n->type == NAT_UNKNOWN && by_physical == 3 && !by_system && !op_underlay_fallback());
+    free(c);
+
+    /* A route that never answered is given up sooner than one that did. */
+    c = client();
+    answers_physical = 0, answers_system = 1;
+    uint64_t start = mono();
+    assert(nat_discovery_open(c, OP_FAM_V4) && c->nat[OP_FAM_V4].deadline - start < 3 * NS / 2);
+    discover(c);
+    assert(c->nat[OP_FAM_V4].type == NAT_CONE && by_physical == 3 && by_system == 2); /* one of them opened above */
+    assert(op_underlay_fallback() && c->route_answered);
+    op_underlay_set_fallback(0);
     free(c);
     puts("underlay fallback verified");
 }

@@ -849,6 +849,7 @@ struct fastp2p_client {
     uint64_t physical_check_at;
     int physical_changed;
     int route_changed;
+    int route_answered; /* the route in use has carried a reply of the gateway's */
 #endif
     int restart_remeasure;
     int tcp_nat_reprepare;
@@ -29683,6 +29684,29 @@ static void nat_discovery_finish(fastp2p_client *c, int family) {
         emit(c, FASTP2P_EVENT_TUNNEL, 0, 0,
              "UDP NAT mapping measured from the peer port");
 }
+/* Whether the system's route may stand in for the physical interface. */
+static int route_choice(const fastp2p_client *c, int family) {
+    const op_addr *gateway = &c->gateway_addr[family];
+    return family == OP_FAM_V4 && op_underlay_scopes(&gateway->u.sa, gateway->len) &&
+           !fp_sdwan_active(c->sdwan);
+}
+/* A route that never answered isn't waited for as long as one that did: whoever starts the
+ * client may want a session at once. */
+static int route_unproven(const fastp2p_client *c, int family) {
+#ifdef FP_SCOPED_UNDERLAY
+    return !c->route_answered && route_choice(c, family);
+#else
+    (void)c; (void)family;
+    return 0;
+#endif
+}
+static uint64_t nat_discovery_patience(const fastp2p_client *c, int family) {
+    return route_unproven(c, family) ? NS : 2 * NS;
+}
+static int setting_up(const tunnel *t) {
+    return t->state != T_FREE && t->state != T_ACTIVE && t->state != T_DIRECT &&
+           t->state != T_QUIC && t->state != T_HANDSHAKE;
+}
 static int nat_discovery_open(fastp2p_client *c, int family) {
     nat_discovery *n = &c->nat[family];
     nat_discovery_close(n);
@@ -29712,7 +29736,7 @@ static int nat_discovery_open(fastp2p_client *c, int family) {
         return 0;
     n->local_port = socket_port(n->fd);
     n->phase = 1;
-    n->deadline = mono() + 2 * NS;
+    n->deadline = mono() + nat_discovery_patience(c, family);
     op_addr peer = c->gateway_addr[family];
     op_addr_set_port(&peer, 27180);
     (void)udp_probe_packet(n->fd, &peer);
@@ -29721,12 +29745,12 @@ static int nat_discovery_open(fastp2p_client *c, int family) {
 /* Nothing came back by the route in use. Some systems drop what an unprivileged process sends by
  * the physical interface while a proxy TUN is up, and the system's own route works; after the
  * proxy goes it can be the other way round. Measure once more by the other route and stay with
- * it if it answers. Not under a live direct path, which the change would move, nor with a TUN of
+ * it if it answers. Not under a live direct path, which the change would move (one
+ * still being made has no chance by a route that carries nothing), nor with a TUN of
  * our own, whose routes must not carry its transport. */
 static int nat_discovery_other_route(fastp2p_client *c, int family) {
     nat_discovery *n = &c->nat[family];
-    const op_addr *gateway = &c->gateway_addr[family];
-    if (family != OP_FAM_V4 || n->phase != 1 || !op_underlay_scopes(&gateway->u.sa, gateway->len))
+    if (n->phase != 1 || !op_underlay_scopes(&c->gateway_addr[family].u.sa, c->gateway_addr[family].len))
         return 0;
     int now_system = op_underlay_fallback();
     if (n->route_tried) {
@@ -29734,10 +29758,10 @@ static int nat_discovery_other_route(fastp2p_client *c, int family) {
         op_underlay_set_fallback(!now_system);
         return 0;
     }
-    if (fp_sdwan_active(c->sdwan))
+    if (!route_choice(c, family))
         return 0;
     for (int i = 0; i < NT; ++i)
-        if (c->tunnels[i].state != T_FREE && !c->tunnels[i].lan)
+        if (c->tunnels[i].state != T_FREE && !setting_up(&c->tunnels[i]) && !c->tunnels[i].lan)
             return 0;
     op_underlay_set_fallback(!now_system);
     if (!nat_discovery_open(c, family)) {
@@ -29962,6 +29986,10 @@ static int nat_discovery_reply(fastp2p_client *c, int family, const uint8_t *dat
     const char *text = op_string(j, "IP");
     int accepted = port > 0 && port <= 65535 && address_of_family(text, family);
     if (accepted) {
+#ifdef FP_SCOPED_UNDERLAY
+        if (family == OP_FAM_V4)
+            c->route_answered = 1;
+#endif
         if (family == OP_FAM_V4)
             record_observed_udp_ttl(c, n->phase == 3 && n->fd2 >= 0 ? n->fd2 : n->fd,
                                     op_integer(j, "obsTtl"));
@@ -30129,7 +30157,7 @@ static void tick_nat_family(fastp2p_client *c, int family, uint64_t now) {
         return;
     }
     if (now > n->deadline) {
-        if (n->retries < 2) {
+        if (n->retries < (n->phase == 1 && route_unproven(c, family) ? 1 : 2)) {
             ++n->retries;
             if (!n->shared) {
                 nat_discovery_close(n);
@@ -30141,7 +30169,7 @@ static void tick_nat_family(fastp2p_client *c, int family, uint64_t now) {
             n->phase = 1;
             if (n->fd >= 0) {
                 n->local_port = socket_port(n->fd);
-                n->deadline = now + 2 * NS;
+                n->deadline = now + nat_discovery_patience(c, family);
                 op_addr peer = c->gateway_addr[family];
                 op_addr_set_port(&peer, 27180);
                 udp_probe_packet(n->fd, &peer);
@@ -31674,8 +31702,13 @@ static void watch_network_path(fastp2p_client *c, uint64_t now) {
 #ifdef FP_SCOPED_UNDERLAY
     if (c->physical_changed && !punch_in_flight(c)) {
         op_underlay_set_fallback(0);
+        c->route_answered = 0;
         refresh_families(c);
     }
+    if (c->route_changed) /* Made with ports and addresses of the route that carries nothing. */
+        for (int i = 0; i < NT; ++i)
+            if (setting_up(&c->tunnels[i]) && !c->tunnels[i].lan)
+                close_tunnel(c, i, "the route to the internet changed");
 #endif
     if (nat_remeasure(c)) {
         c->path_recheck_at = now + 2 * NS;
@@ -34492,7 +34525,7 @@ int fp_client_start(fastp2p_client *c, int retry_gateway_dns) {
     c->nat_settled = 0;
     c->path_local[0] = c->path_public[0] = 0;
 #ifdef FP_SCOPED_UNDERLAY
-    c->physical_changed = c->route_changed = 0;
+    c->physical_changed = c->route_changed = c->route_answered = 0;
     c->physical_check_at = 0;
 #endif
     c->path_recheck_at = mono() + NAT_PATH_RECHECK;
