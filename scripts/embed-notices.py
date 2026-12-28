@@ -7,6 +7,7 @@ from pathlib import Path
 p = argparse.ArgumentParser()
 p.add_argument('--prefix', default='')
 p.add_argument('--wintun-license', type=Path)
+p.add_argument('--engine', type=Path, required=True)
 p.add_argument('--output', required=True)
 args = p.parse_args()
 root = Path(__file__).resolve().parents[1]
@@ -15,7 +16,7 @@ if (root/'THIRD_PARTY.md').is_file():
     files.append(('Third-party notices', root/'THIRD_PARTY.md'))
 if args.prefix:
     sources = Path(args.prefix).parent.parent/'sources'
-    for name, item in json.loads((root/'deps.lock.json').read_text()).items():
+    for name, item in json.loads((args.engine/'deps.lock.json').read_text()).items():
         file = item.get('license', 'LICENSE.txt' if name == 'openssl' else 'COPYING')
         files.append((name + ' ' + item['version'], sources/(name+'-'+item['version'])/file))
 if args.wintun_license:

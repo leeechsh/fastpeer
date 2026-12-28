@@ -1,0 +1,3 @@
+[submodule "fastwire"]
+	path = fastwire
+	url = https://github.com/leeechsh/FastWire.git

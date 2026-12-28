@@ -42,14 +42,14 @@ done
 [[ -x $compiler ]] || { echo "no compiler in $toolchain" >&2; exit 1; }
 binutils=${compiler%-gcc}
 
-python3 "$repository/scripts/build-deps.py" "linux-$arch-musl" \
+python3 "$repository/fastwire/scripts/build-deps.py" "linux-$arch-musl" \
   --work "$work" --musl-toolchain "$toolchain" --jobs "$jobs"
 
 build=$work/build/$arch
 prefix=$work/prefix/linux-$arch-musl
 cmake -S "$repository" -B "$build" -G Ninja \
   -DCMAKE_BUILD_TYPE=MinSizeRel -DBUILD_TESTING=OFF \
-  -DCMAKE_TOOLCHAIN_FILE="$repository/cmake/linux-musl.cmake" \
+  -DCMAKE_TOOLCHAIN_FILE="$repository/fastwire/cmake/linux-musl.cmake" \
   -DFASTP2P_TARGET_ARCH="$arch" \
   -DCMAKE_C_COMPILER="$compiler" \
   -DCMAKE_AR="${binutils}-ar" \

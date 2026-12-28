@@ -1,6 +1,6 @@
 # FastPeer 移动 SDK
 
-移动端和桌面端共用同一套引擎，沿用 fastp2p ABI 1。移动端可以使用中继，不提供节点中继。每个实例由 VPN 宿主的单一线程持有，页面只发控制命令。手机自带的系统 VPN 状态由宿主提供。SDK 不加载桌面更新器。Android 使用 VpnService 的 TUN 副本，iOS 使用 [IPv4 回调](ip-io.zh-CN.md)，不读取系统私有 fd。
+移动端和桌面端共用同一套引擎，沿用 fastp2p ABI 1。移动端可以使用中继，不提供节点中继。每个实例由 VPN 宿主的单一线程持有，页面只发控制命令。手机自带的系统 VPN 状态由宿主提供。SDK 不加载桌面更新器。Android 使用 VpnService 的 TUN 副本，iOS 使用 [IPv4 回调](https://github.com/leeechsh/FastWire/blob/main/docs/ip-io.zh-CN.md)，不读取系统私有 fd。
 
 ## 构建
 
@@ -9,7 +9,7 @@
 ~~~sh
 d="$PWD/build/ios"
 for target in ios-arm64 ios-simulator-arm64; do
-    python3 scripts/build-deps.py "$target" --work "$d/$target"
+    python3 fastwire/scripts/build-deps.py "$target" --work "$d/$target"
 done
 scripts/build-ios-sdk.sh "$d"
 ~~~

@@ -18,13 +18,15 @@ jobs:
       musl_arches: ${{ steps.packaging.outputs.musl_arches }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          submodules: true
       - name: Packaging inputs and paths
         id: packaging
         run: |
           python3 -m py_compile scripts/*.py
           python3 scripts/test-installer.py
           python3 scripts/test-release-assets.py
-          python3 scripts/embed-bootstrap.py --input common/bootstrap.json --output "$RUNNER_TEMP/bootstrap.h"
+          python3 fastwire/scripts/embed-bootstrap.py --input common/bootstrap.json --output "$RUNNER_TEMP/bootstrap.h"
           python3 scripts/check-packaging-inputs.py
       - uses: actions/setup-go@v5
         with:
@@ -62,6 +64,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
+        with:
+          submodules: true
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
@@ -69,15 +73,15 @@ jobs:
         id: dependencies
         with:
           path: ~/fastp2p-dev/cross
-          key: c-deps-${{ matrix.target }}-${{ hashFiles('deps.lock.json', 'scripts/build-deps.py') }}
+          key: c-deps-${{ matrix.target }}-${{ hashFiles('fastwire/deps.lock.json', 'fastwire/scripts/build-deps.py') }}
           restore-keys: c-deps-${{ matrix.target }}-
       - name: Build pinned dependencies
-        run: python3 scripts/build-deps.py ${{ matrix.target }}
+        run: python3 fastwire/scripts/build-deps.py ${{ matrix.target }}
       - uses: actions/cache/save@v4
         if: steps.dependencies.outputs.cache-hit != 'true'
         with:
           path: ~/fastp2p-dev/cross
-          key: c-deps-${{ matrix.target }}-${{ hashFiles('deps.lock.json', 'scripts/build-deps.py') }}
+          key: c-deps-${{ matrix.target }}-${{ hashFiles('fastwire/deps.lock.json', 'fastwire/scripts/build-deps.py') }}
       - name: Build the core
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=MinSizeRel -DCMAKE_OSX_ARCHITECTURES=${{ matrix.arch }} -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DFASTP2P_DEPS_ROOT="$HOME/fastp2p-dev/cross/prefix/${{ matrix.target }}" -DCMAKE_INSTALL_PREFIX="$PWD/dist/${{ matrix.target }}"
@@ -125,6 +129,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
+        with:
+          submodules: true
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
@@ -135,15 +141,15 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ~/fastp2p-dev/cross
-          key: c-deps-windows-openssl-${{ hashFiles('deps.lock.json', 'scripts/build-deps.py') }}
+          key: c-deps-windows-openssl-${{ hashFiles('fastwire/deps.lock.json', 'fastwire/scripts/build-deps.py') }}
           restore-keys: |
             c-deps-windows-
             c-deps-cross-
       - name: Build the Windows core
         run: |
           # The relay and control connections load device credentials from PEM files.
-          python3 scripts/build-deps.py windows-x86_64 --windows-curl-openssl
-          cmake -S . -B build/windows -G Ninja -DCMAKE_BUILD_TYPE=MinSizeRel -DCMAKE_TOOLCHAIN_FILE="$PWD/cmake/windows-x86_64.cmake" -DFASTP2P_DEPS_ROOT="$HOME/fastp2p-dev/cross/prefix/windows-x86_64"
+          python3 fastwire/scripts/build-deps.py windows-x86_64 --windows-curl-openssl
+          cmake -S . -B build/windows -G Ninja -DCMAKE_BUILD_TYPE=MinSizeRel -DCMAKE_TOOLCHAIN_FILE="$PWD/fastwire/cmake/windows-x86_64.cmake" -DFASTP2P_DEPS_ROOT="$HOME/fastp2p-dev/cross/prefix/windows-x86_64"
           cmake --build build/windows --parallel 4
           x86_64-w64-mingw32-strip --strip-all build/windows/fastp2p.exe
           x86_64-w64-mingw32-strip --strip-unneeded build/windows/fastp2p.dll
@@ -178,6 +184,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
+        with:
+          submodules: true
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
@@ -234,79 +242,6 @@ jobs:
           foreach ($bad in @('fastpeer-v0.1', 'fastpeer-v01.1.1', 'fastpeer-v0.1.1-rc1', 'development')) {
             if (Get-TagKey $bad) { throw "accepted $bad" }
           }
-      - name: Public peer socket routing on Windows
-        shell: pwsh
-        run: |
-          & build/windows/test-underlay.exe
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $env:FASTP2P_UNDERLAY = 'system'
-          & build/windows/test-underlay.exe
-          exit $LASTEXITCODE
-      - name: Windows startup, pipes and logs
-        shell: pwsh
-        run: |
-          if (Test-Path 'tests/windows_startup.py') {
-            python tests/windows_startup.py --client build/windows/fastp2p.exe
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          }
-      - name: Windows native unit tests (API, platform, wire, secure, socks)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          foreach ($t in @('test-api','test-platform','test-wire','test-secure','test-socks')) {
-            if (Test-Path "build/windows/$t.exe") {
-              Write-Host "::group::$t"
-              & "build/windows/$t.exe"
-              if ($LASTEXITCODE) { Write-Host "::error::$t failed with $LASTEXITCODE"; exit $LASTEXITCODE }
-              Write-Host "::endgroup::"
-            }
-          }
-      - name: Windows native unit tests (update, QUIC buffer)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          foreach ($t in @('test-update-windows','test-quic-buffer')) {
-            if (Test-Path "build/windows/$t.exe") {
-              Write-Host "::group::$t"
-              & "build/windows/$t.exe"
-              if ($LASTEXITCODE) { Write-Host "::error::$t failed with $LASTEXITCODE"; exit $LASTEXITCODE }
-              Write-Host "::endgroup::"
-            }
-          }
-      - name: Windows service and SD-WAN unit tests
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          foreach ($t in @('test-service-windows','test-sdwan-windows')) {
-            if (Test-Path "build/windows/$t.exe") {
-              Write-Host "::group::$t"
-              & "build/windows/$t.exe"
-              if ($LASTEXITCODE) { Write-Host "::error::$t failed with $LASTEXITCODE"; exit $LASTEXITCODE }
-              Write-Host "::endgroup::"
-            }
-          }
-      - name: Windows CLI identity
-        shell: pwsh
-        run: |
-          if (Test-Path 'tests/identity_cli.py') {
-            python tests/identity_cli.py --client build/windows/fastp2p.exe
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          }
-      - name: Windows TLS rejection
-        shell: pwsh
-        run: |
-          if (Test-Path 'tests/tls_negative.py') {
-            $env:OPENSSL_EXE = 'C:\Program Files\Git\usr\bin\openssl.exe'
-            python tests/tls_negative.py --client build/windows/fastp2p.exe
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          }
-      - name: Windows QUIC interop
-        shell: pwsh
-        run: |
-          if ((Test-Path 'tests/quic_native.py') -and (Test-Path 'build/windows/quic-interop.exe')) {
-            python tests/quic_native.py --binary build/windows/quic-interop.exe
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          }
   linux:
     needs: preflight
     runs-on: ubuntu-24.04
@@ -321,14 +256,16 @@ jobs:
           apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=20 -o Acquire::ForceIPv4=true update -qq
           apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=20 -o Acquire::ForceIPv4=true install -y git curl wget python3 ca-certificates build-essential cmake ninja-build pkg-config openssl iproute2 iptables libwebsockets-dev libjson-c-dev libssl-dev libsqlite3-dev zstd
       - uses: actions/checkout@v5
+        with:
+          submodules: true
       - uses: actions/cache@v4
         with:
           path: ~/fastp2p-dev/cross
-          key: gateway-client-deps-debian12-${{ hashFiles('deps.lock.json', 'scripts/build-deps.py') }}
+          key: gateway-client-deps-debian12-${{ hashFiles('fastwire/deps.lock.json', 'fastwire/scripts/build-deps.py') }}
       - name: Linux dependencies
         # The configure step resolves libcrypto and friends under FASTP2P_DEPS_ROOT, which
         # an empty cache does not provide - the monorepo cache always had them.
-        run: python3 scripts/build-deps.py linux-x86_64
+        run: python3 fastwire/scripts/build-deps.py linux-x86_64
       - name: Native build
         run: |
           cmake -S . -B build/client-release -G Ninja -DCMAKE_BUILD_TYPE=MinSizeRel -DFASTP2P_DEPS_ROOT="$HOME/fastp2p-dev/cross/prefix/linux-x86_64"
@@ -354,6 +291,8 @@ jobs:
         arch: ${{ fromJSON(needs.preflight.outputs.musl_arches) }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          submodules: true
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
@@ -368,7 +307,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ~/fastp2p-dev/musl
-          key: musl-deps-${{ matrix.arch }}-${{ hashFiles('deps.lock.json', 'scripts/build-deps.py') }}
+          key: musl-deps-${{ matrix.arch }}-${{ hashFiles('fastwire/deps.lock.json', 'fastwire/scripts/build-deps.py') }}
       - name: Build static core
         run: FASTP2P_MUSL_OUT="$PWD/build/musl" bash scripts/build-musl.sh ${{ matrix.arch }}
       - uses: actions/setup-go@v5
@@ -399,6 +338,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
+          submodules: true
           fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:

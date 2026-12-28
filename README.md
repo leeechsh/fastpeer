@@ -71,7 +71,7 @@ The gateway handles sign-in, network configuration, authorization, and connectio
 
 A private site may be ready first. Clients can switch between sites as availability changes. A switch can briefly interrupt traffic or drop packets. Providing relay service requires both local opt-in and gateway approval. Installing FastPeer alone never enables forwarding for others.
 
-[Relay selection (Chinese)](docs/node-relay.zh-CN.md) applies to authorized IPv4 traffic between mesh hosts, including traffic from the 0.4.0 no-TUN mode. Centralized networks, shared subnets, and legacy forwarding or proxy rules have no guarantee of relay fallback.
+[Relay selection (Chinese)](https://github.com/leeechsh/FastWire/blob/main/docs/node-relay.zh-CN.md) applies to authorized IPv4 traffic between mesh hosts, including traffic from the 0.4.0 no-TUN mode. Centralized networks, shared subnets, and legacy forwarding or proxy rules have no guarantee of relay fallback.
 
 ### Version compatibility
 
@@ -149,6 +149,7 @@ The core executable retains the name `fastp2p`. Logs are at `/tmp/fastpeer/fastp
 
 FastPeer uses a C networking core based on [FastP2P](https://github.com/windows0041/fastp2p), which draws on [OpenP2P](https://github.com/openp2p-cn/openp2p) and [EasyTier](https://github.com/EasyTier/EasyTier). The UI uses Go and NSGo. FastPeer is distributed under the [MIT License](LICENSE).
 
-- [C SDK header](include/fastp2p.h) · [Device network service interface](include/fastp2p_service.h) · [Minimal embedding example](examples/embed.c) · [UI and local control interface](ui/README.md)
-- Hosts that manage their own packet I/O can use the [raw IPv4 callbacks and network status API (Chinese)](docs/ip-io.zh-CN.md).
+- The network engine lives in [FastWire](https://github.com/leeechsh/FastWire), a submodule at `fastwire/`. Clone with `--recurse-submodules`, or run `git submodule update --init`.
+- [C SDK header](https://github.com/leeechsh/FastWire/blob/main/include/fastp2p.h) · [Device network service interface](https://github.com/leeechsh/FastWire/blob/main/include/fastp2p_service.h) · [Minimal embedding example](https://github.com/leeechsh/FastWire/blob/main/examples/embed.c) · [UI and local control interface](ui/README.md)
+- Hosts that manage their own packet I/O can use the [raw IPv4 callbacks and network status API (Chinese)](https://github.com/leeechsh/FastWire/blob/main/docs/ip-io.zh-CN.md).
 - The [build, test, and packaging workflow](.github/workflows/build.yml) uses a `fastpeer-vX.Y.Z` release tag matching `ui/VERSION` and `ui/nsgo.yaml`.

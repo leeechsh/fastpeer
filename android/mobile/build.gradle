@@ -47,7 +47,7 @@ def nativeNotices = tasks.register('copyNativeNotices', Sync) {
     into noticeOutput
     from('../../LICENSE') { into 'licenses'; rename { 'fastp2p-LICENSE' } }
     from('../../THIRD_PARTY.md') { into 'licenses' }
-    def versions = new groovy.json.JsonSlurper().parse(file('../../deps.lock.json'))
+    def versions = new groovy.json.JsonSlurper().parse(file('../../fastwire/deps.lock.json'))
     versions.each { name, entry ->
         def license = entry.license ?: (name == 'openssl' ? 'LICENSE.txt' : 'COPYING')
         from(new File(new File(depsBase).parentFile, "sources/${name}-${entry.version}/${license}")) {

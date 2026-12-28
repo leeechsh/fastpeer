@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 d=$(cd "$1" && pwd)
 mkdir -p "$d/headers"
-cp include/fastp2p.h common/bootstrap.h "$d/headers/"
+cp fastwire/include/fastp2p.h fastwire/common/bootstrap.h "$d/headers/"
 echo 'module FastPeerCore { header "fastp2p.h" header "bootstrap.h" export * }' > "$d/headers/module.modulemap"
 args=()
 for sdk in iphoneos iphonesimulator; do
@@ -27,7 +27,7 @@ for sdk in iphoneos iphonesimulator; do
     sdkroot=$(xcrun --sdk "$sdk" --show-sdk-path)
     # A static archive alone does not catch missing or extension-unavailable APIs.
     xcrun --sdk "$sdk" clang -target "$target" -isysroot "$sdkroot" -fapplication-extension \
-        -Iinclude scripts/test-ip-sdk.c "$b/libFastPeerCore.a" -framework Security \
+        -Ifastwire/include fastwire/tests/test_ip_sdk.c "$b/libFastPeerCore.a" -framework Security \
         -framework CoreFoundation -framework SystemConfiguration -o "$b/link-check"
     xcrun --sdk "$sdk" swiftc -module-cache-path "$d/modules" -sdk "$sdkroot" -target "$target" -application-extension \
         -emit-library -module-name FastPeerAdapter -I "$d/headers" ios/*.swift \

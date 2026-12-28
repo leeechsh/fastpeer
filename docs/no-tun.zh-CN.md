@@ -169,7 +169,7 @@ curl --proxy socks5h://127.0.0.1:1080 http://NUC35108:8080/
 
 ## 开发与验证
 
-[app_access.c](../src/app_access.c) 复用原生 SOCKS5 握手、地址解析、监听、非阻塞 I/O 和缓冲逻辑。[app_packet.c](../src/app_packet.c) 处理网络字节序和 IPv4、TCP、UDP、ICMP 校验和。TCP 监听和应用套接字沿用核心的事件等待机制，依据缓冲余量监听可读与可写事件。应用侧通过 [IPv4 回调](ip-io.zh-CN.md) 接入统一的数据路径，复用现有身份、加密、授权、队列和直连、节点中继、私有站点选路策略。应用会话不保存底层隧道编号。未修改网关协议或公开 SDK ABI。
+[app_access.c](https://github.com/leeechsh/FastWire/blob/main/src/app_access.c) 复用原生 SOCKS5 握手、地址解析、监听、非阻塞 I/O 和缓冲逻辑。[app_packet.c](https://github.com/leeechsh/FastWire/blob/main/src/app_packet.c) 处理网络字节序和 IPv4、TCP、UDP、ICMP 校验和。TCP 监听和应用套接字沿用核心的事件等待机制，依据缓冲余量监听可读与可写事件。应用侧通过 [IPv4 回调](https://github.com/leeechsh/FastWire/blob/main/docs/ip-io.zh-CN.md) 接入统一的数据路径，复用现有身份、加密、授权、队列和直连、节点中继、私有站点选路策略。应用会话不保存底层隧道编号。未修改网关协议或公开 SDK ABI。
 
 ```sh
 ctest --test-dir build -R '^app-(access|cli)$' --output-on-failure
@@ -177,4 +177,4 @@ ctest --test-dir build -R '^app-(access|cli)$' --output-on-failure
 
 `app-cli` 使用临时配置和本地套接字测试启动、冲突处理和拒绝未知目标。`app-access` 使用真实回环套接字和模拟的远端 TCP/UDP 报文，覆盖 ICMP 校验与应答、网关 UDP 授权撤销、空数据报、入站节点授权、SYN-ACK 重传、拒绝错误确认、回环服务拒接、连接期间节点变更、握手分段、提前到达的数据、整批丢包、零窗口、快速重传、序号回绕、乱序与重叠报文、延迟确认、半关闭、UDP 多客户端隔离和身份变化。
 
-在自建网关源码目录按 [回环测试说明](ip-io.zh-CN.md) 设置 `FASTPEER_MESH_TEST`，使用 `FASTPEER_TEST_IP_IO=app` 运行 `TestAutoNativeMesh`。发送端通过真实本地 UDP 转发端口访问临时加密站点，接收端模拟原生网卡。TCP 换路用真实本地连接、受控路径验证时效和模拟远端 TCP 应答，核对实际发送队列计数及序列号。生产网络、系统 TUN 对端和持续大流量须单独验收。
+在自建网关源码目录按 [回环测试说明](https://github.com/leeechsh/FastWire/blob/main/docs/ip-io.zh-CN.md) 设置 `FASTPEER_MESH_TEST`，使用 `FASTPEER_TEST_IP_IO=app` 运行 `TestAutoNativeMesh`。发送端通过真实本地 UDP 转发端口访问临时加密站点，接收端模拟原生网卡。TCP 换路用真实本地连接、受控路径验证时效和模拟远端 TCP 应答，核对实际发送队列计数及序列号。生产网络、系统 TUN 对端和持续大流量须单独验收。
