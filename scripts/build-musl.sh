@@ -47,6 +47,8 @@ python3 "$repository/fastwire/scripts/build-deps.py" "linux-$arch-musl" \
 
 build=$work/build/$arch
 prefix=$work/prefix/linux-$arch-musl
+# CI caches $work. An old build tree there may name files that have since moved.
+rm -rf "$build"
 cmake -S "$repository" -B "$build" -G Ninja \
   -DCMAKE_BUILD_TYPE=MinSizeRel -DBUILD_TESTING=OFF \
   -DCMAKE_TOOLCHAIN_FILE="$repository/fastwire/cmake/linux-musl.cmake" \
