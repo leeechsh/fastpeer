@@ -68,7 +68,7 @@ The gateway handles sign-in, network configuration, authorization, and connectio
 | Direct | Device ↔ peer | The peer is reachable on the LAN or the clients establish a UDP/QUIC or TCP tunnel |
 | Relay site | Device ↔ standalone WSS site ↔ peer | The network allows it and there is no direct path yet |
 
-Two devices share one encrypted connection, made when something needs it. Everything between them uses it: mesh traffic, forwards and proxies. After two idle minutes it closes, and the next packet opens it again. With a relay allowed, traffic starts over whichever path is ready first and moves to the direct path once that is verified; a TCP stream survives the change. FastPeer devices do not forward traffic for others.
+Two devices share one encrypted connection, which computers keep open all the time. Everything between them uses it: mesh traffic, forwards and proxies. Phones open it when a packet needs it and close it after two idle minutes. With a relay allowed, traffic starts over whichever path is ready first and moves to the direct path once that is verified; a TCP stream survives the change. FastPeer devices do not forward traffic for others.
 
 [Mesh](https://github.com/leeechsh/FastWire/blob/main/docs/mesh.zh-CN.md), [forwards](https://github.com/leeechsh/FastWire/blob/main/docs/forward.zh-CN.md) and [relay sites](https://github.com/leeechsh/FastWire/blob/main/docs/site-relay.zh-CN.md) are described in the engine's documentation (Chinese).
 
@@ -78,6 +78,7 @@ Two devices share one encrypted connection, made when something needs it. Everyt
 | --- | --- |
 | 0.3.0 | Multiple sites, relay nodes, and shared QUIC connections. Providers on this version support up to four pairs |
 | [0.3.1](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.3.1/ui/releases/0.3.1.md) | Rechecks mappings on the UDP punch socket when DNS returns a Fake-IP or the network has multiple public addresses. Pairs on demand and can release a pair after 45 idle seconds if another path is available. With gateway 1.10.0 or later, providers can accept up to 64 configured pairs, subject to CPU and bandwidth |
+| [0.6.0](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.6.0/ui/releases/0.6.0.md) | New network engine. **Does not connect to 0.5.4 or older clients: update all your devices.** Computers stay connected, paths change without breaking connections, and faster forwards. Devices no longer relay for others; relay sites do. Needs gateway and sites 1.34.0 or later; 1.34.1 if old and new clients share an account |
 | [0.5.1](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.5.1/ui/releases/0.5.1.md) | The built-in gateway takes accounts only, not tokens; a token typed into 0.5.0 is dropped after updating. Gateways of your own are not affected. |
 | [0.5.0](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.5.0/ui/releases/0.5.0.md) | Sign in with a Microsoft account; devices of one account form a network. Devices that joined the built-in gateway with a token must sign in after updating. Gateways of your own are not affected. |
 | [0.4.8](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.4.8/ui/releases/0.4.8.md) | QUIC v2 only, so QUIC tunnels to 0.4.7 or older fall back to TCP or a relay. Faster encryption, better symmetric NAT prediction, DNS off the event loop. |
@@ -90,7 +91,7 @@ Two devices share one encrypted connection, made when something needs it. Everyt
 | [0.4.1](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.4.1/ui/releases/0.4.1.md) | Report application and device names to the gateway |
 | [0.4.0](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.4.0/ui/releases/0.4.0.md) | Switch between TUN and no-TUN modes. Apps can reach peers through SOCKS5 or local TCP and UDP forwards |
 
-**The source on `main` does not connect to 0.5.4 or older clients.** Upgrade both ends together, after the gateway and its relay sites are on 1.34.0 or later. Settings, sign-in and device identity are kept.
+**0.6.0 does not connect to 0.5.4 or older clients.** Upgrade both ends together, after the gateway is on 1.34.1 and its relay sites are on 1.34.0 or later. Settings, sign-in and device identity are kept.
 
 Check the [release page](https://github.com/leeechsh/fastpeer/releases/latest) for the version the installer serves. If a test build shares the same version number, install the official package manually. To build a release yourself, check out its tag. The source on `main` can differ from a release.
 

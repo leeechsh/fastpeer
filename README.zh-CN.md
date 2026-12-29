@@ -68,7 +68,7 @@ curl --proxy socks5h://127.0.0.1:1080 http://10.10.10.40:8080/
 | 直连 | 本机 ↔ 对端 | 局域网可达，或经 UDP/QUIC、TCP 建链成功 |
 | 中继站点 | 本机 ↔ 独立 WSS 站点 ↔ 对端 | 组网允许使用中继，直连尚未建立 |
 
-两台设备之间只有一条加密连接，需要时才建立，组网流量、转发和代理都走这条连接。空闲两分钟后自动断开，下一个数据包会重新建立。允许中继时，哪条路径先就绪就先用哪条，直连验证通过后切到直连，已有的 TCP 流不会中断。FastPeer 设备不再为其他设备转发流量。
+两台设备之间只有一条加密连接，电脑会一直保持，组网流量、转发和代理都走这条连接。手机有流量时才建立，空闲两分钟后断开。允许中继时，哪条路径先就绪就先用哪条，直连验证通过后切到直连，已有的 TCP 流不会中断。FastPeer 设备不再为其他设备转发流量。
 
 实现细节见引擎文档：[组网](https://github.com/leeechsh/FastWire/blob/main/docs/mesh.zh-CN.md)、[转发](https://github.com/leeechsh/FastWire/blob/main/docs/forward.zh-CN.md)、[中继站点](https://github.com/leeechsh/FastWire/blob/main/docs/site-relay.zh-CN.md)。
 
@@ -78,6 +78,7 @@ curl --proxy socks5h://127.0.0.1:1080 http://10.10.10.40:8080/
 | --- | --- |
 | 0.3.0 | 支持多站点切换、节点中继和共享 QUIC 通道。旧版提供者最多支持 4 组配对 |
 | [0.3.1](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.3.1/ui/releases/0.3.1.md) | 遇到 Fake-IP 或多个公网出口时，用打洞所用的 UDP 套接字复核映射。节点中继按需配对，有其他可用路径时可在空闲 45 秒后释放配对。配合网关 1.10.0 及以上版本可调至最多 64 组，实际负载取决于带宽和 CPU |
+| [0.6.0](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.6.0/ui/releases/0.6.0.md) | 换用新的网络引擎，**不能与 0.5.4 及更早版本互连，所有设备都要更新**。电脑一直保持连接，换路时连接不断，端口转发更快。设备不再为其他设备中继，改由中继站点负责。网关和站点需要 1.34.0 或更高版本，新旧客户端混用同一账号时网关需要 1.34.1 |
 | [0.5.1](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.5.1/ui/releases/0.5.1.md) | 自带网关只能用账号登录，不再接受 Token，0.5.0 里手动填写的 Token 更新后也会清除。自建网关不受影响。 |
 | [0.5.0](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.5.0/ui/releases/0.5.0.md) | 改用 Microsoft 账号登录，同一账号的设备自动组网。用 Token 接入自带网关的设备更新后需要重新登录，自建网关不受影响。 |
 | [0.4.8](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.4.8/ui/releases/0.4.8.md) | QUIC 只用 v2，与 0.4.7 及更早版本的 QUIC 隧道会回退到 TCP 或中继。加解密更快，改进对称 NAT 预测，DNS 解析不再阻塞主循环。 |
@@ -90,7 +91,7 @@ curl --proxy socks5h://127.0.0.1:1080 http://10.10.10.40:8080/
 | [0.4.1](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.4.1/ui/releases/0.4.1.md) | 向网关上报应用类型和设备名称 |
 | [0.4.0](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.4.0/ui/releases/0.4.0.md) | 可切换 TUN 和无 TUN 模式，应用可通过 SOCKS5 或本地端口转发访问对端 |
 
-**`main` 上的源码不能与 0.5.4 及更早的客户端互通。** 请先将网关和中继站点升级到 1.34.0 或更高版本，再同时升级两端。配置、登录和设备身份都会保留。
+**0.6.0 不能与 0.5.4 及更早的客户端互通。** 请先将网关升级到 1.34.1、中继站点升级到 1.34.0 或更高版本，再同时升级两端。配置、登录和设备身份都会保留。
 
 安装版本以[正式发布页](https://github.com/leeechsh/fastpeer/releases/latest)为准。测试版与正式版可能使用相同版本号，已安装同版本测试包的设备需手动安装正式包。自行编译时请检出相应标签，`main` 的代码可能与发布版本不同。
 
