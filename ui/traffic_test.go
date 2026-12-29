@@ -74,3 +74,25 @@ func TestPeerStates(t *testing.T) {
 		t.Error(linkText(p))
 	}
 }
+
+func TestKeptAndTooOld(t *testing.T) {
+	yes, no := true, false
+	for _, tc := range []struct {
+		p            control.Peer
+		want, detail string
+	}{
+		{control.Peer{Link: "none", GatewayOnline: &yes, Kept: true}, "连接中", ""},
+		{control.Peer{Link: "none", GatewayOnline: &yes, Kept: true, Failure: "offline"}, "连接中", ""},
+		{control.Peer{Link: "none", GatewayOnline: &yes, Kept: true, Failure: "version"}, "对方需要更新", "版本太旧"},
+		{control.Peer{Link: "pending", GatewayOnline: &yes, Failure: "version"}, "对方需要更新", "版本太旧"},
+		{control.Peer{Link: "none", GatewayOnline: &no, Kept: true, Failure: "version"}, "离线", ""},
+	} {
+		tc.p.Traffic = &control.Traffic{}
+		if got := peerPathText(tc.p); got != tc.want {
+			t.Errorf("%+v: %q", tc.p, got)
+		}
+		if got := trafficDetails(tc.p); !strings.Contains(got, tc.detail) || strings.Contains(got, "有流量时") {
+			t.Errorf("%+v: %q", tc.p, got)
+		}
+	}
+}

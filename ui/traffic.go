@@ -26,6 +26,9 @@ func peerOffline(p control.Peer) bool {
 	return p.GatewayOnline != nil && !*p.GatewayOnline && !connected(p)
 }
 
+// Engines before 2026-12-28 cannot connect to this one.
+func tooOld(p control.Peer) bool { return !connected(p) && !peerOffline(p) && p.Failure == "version" }
+
 // pingable: members of the mesh are connected to for the test.
 func pingable(s control.Status, p control.Peer) bool {
 	return s.CanPing && p.Traffic != nil && !peerOffline(p)
@@ -63,10 +66,14 @@ func peerPathParts(p control.Peer) (string, string) {
 		return "站点中继", p.SiteHost
 	case peerOffline(p):
 		return "离线", ""
+	case tooOld(p):
+		return "对方需要更新", ""
 	case p.Link == "pending":
 		return "连接中", ""
 	case p.TimedOut:
 		return "未连通", ""
+	case p.Kept && p.GatewayOnline != nil:
+		return "连接中", "" // between two attempts
 	case p.GatewayOnline == nil && p.Traffic != nil:
 		return "状态未知", ""
 	}
@@ -141,9 +148,12 @@ func peerDetails(p control.Peer) []detail {
 		}
 		rows = append(rows, detail{Key: "直连", Value: "定期尝试", line: "定期尝试直连"})
 	case "none":
-		if p.GatewayOnline != nil && *p.GatewayOnline {
+		if p.GatewayOnline != nil && *p.GatewayOnline && !p.Kept {
 			add("有流量时自动连接", "")
 		}
+	}
+	if tooOld(p) {
+		add("对方的 FastPeer 版本太旧，更新后才能连接", "")
 	}
 	if t.SiteState == "disabled" && !peerOffline(p) {
 		add("中继", "未启用")

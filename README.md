@@ -107,7 +107,9 @@ fastpeer ping --all
 `fastpeer ping` connects to the peer first if needed, which can take a few seconds. It works for members of the mesh.
 
 - **Signed in** means the control connection is up. Check the individual peer to see whether a data path is available.
+- Computers stay connected to every online peer, so a path that was hard to punch is not given up. While nothing is sent this costs a few small packets a minute. Phones connect when a packet needs it, to save power.
 - **At rest** (待用) means the peer is online and there is no connection because nothing needs one. It connects with the first packet.
+- **对方需要更新** means the peer runs a version that cannot connect to this one. Update it.
 - **Not connected** (未连通) after a test means there was no direct path, and no relay that both devices may use. Check their relay permissions on the gateway.
 
 Closing the tray or terminal UI leaves the service running. The background service menu lets you stop and start it without losing settings or identity. On Windows and Linux, regular users can view status and measure latency. Changing settings requires operator privileges.

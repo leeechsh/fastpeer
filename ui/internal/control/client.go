@@ -33,6 +33,8 @@ type Peer struct {
 	SiteHost       string   `json:"siteHost,omitempty"`      // the relay in use, for operators
 	GatewayOnline  *bool    `json:"gatewayOnline,omitempty"` // nil: not known
 	Traffic        *Traffic `json:"traffic,omitempty"`
+	Kept           bool     `json:"kept,omitempty"`    // connected all the time, not on demand
+	Failure        string   `json:"failure,omitempty"` // why there is no connection
 	Name, IP, Link string
 	RTTUs          int64 `json:"rttUs,omitempty"`
 	TimedOut       bool  `json:"-"` // of a latency test
