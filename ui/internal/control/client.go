@@ -17,33 +17,25 @@ import (
 
 type TrafficBytes struct{ Tx, Rx uint64 }
 
-// Traffic is optional for older daemons and non-mesh peers. Link still
-// describes the native tunnel used by the manual latency probe.
+// Traffic is what the mesh exchanged with a member. Other peers have none.
 type Traffic struct {
-	NodeTransport                       string `json:"nodeTransport,omitempty"`
-	SiteState                           string `json:"siteState,omitempty"`
-	NodeState                           string `json:"nodeState,omitempty"`
-	Preferred, LastTx, Previous, Reason string
-	Switches, IdleMs                    uint64
-	FallbackMs, ReturnMs                *uint64
-	Site, Node, Direct, Relay           TrafficBytes
+	SiteState            string `json:"siteState,omitempty"` // "disabled": this network wants no relay
+	LastTx, Previous     string
+	Switches, IdleMs     uint64
+	FallbackMs, ReturnMs *uint64
+	Site, Direct         TrafficBytes
 }
 
+// Peer has one connection, made when something needs it. Link is what it uses
+// now: "direct", "relay", "pending", or "none" at rest.
 type Peer struct {
-	DirectProtocol    string   `json:"directProtocol,omitempty"`
-	NodeName          string   `json:"nodeName,omitempty"`
-	SiteHost          string   `json:"siteHost,omitempty"`
-	SiteRTTMs         uint64   `json:"siteRttMs,omitempty"`
-	GatewayOnline     *bool    `json:"gatewayOnline,omitempty"` // nil for older cores or unknown presence
-	Traffic           *Traffic `json:"traffic,omitempty"`
-	Name, IP, Link    string
-	RTTUs             int64 `json:"rttUs,omitempty"`
-	Testing, TimedOut bool
-}
-
-// NodeProvider reports live sessions and process-wide forwarding totals.
-type NodeProvider struct {
-	Waiting, Paired, Packets, Bytes, Probes uint64
+	DirectProtocol string   `json:"directProtocol,omitempty"`
+	SiteHost       string   `json:"siteHost,omitempty"`      // the relay in use, for operators
+	GatewayOnline  *bool    `json:"gatewayOnline,omitempty"` // nil: not known
+	Traffic        *Traffic `json:"traffic,omitempty"`
+	Name, IP, Link string
+	RTTUs          int64 `json:"rttUs,omitempty"`
+	TimedOut       bool  `json:"-"` // of a latency test
 }
 
 type Forward struct {
@@ -59,14 +51,13 @@ type Forward struct {
 }
 
 type Status struct {
-	MeshForward                          bool          `json:"meshForward,omitempty"`
-	ForwardRevision                      string        `json:"forwardRevision,omitempty"`
-	Forwards                             []Forward     `json:"forwards,omitempty"`
-	Mode                                 string        `json:"mode,omitempty"`
-	SocksPort                            int           `json:"socksPort,omitempty"`
-	SocksListening                       bool          `json:"socksListening,omitempty"`
-	NodeProvider                         *NodeProvider `json:"nodeProvider,omitempty"`
-	LocalIP                              string        `json:"localIP,omitempty"`
+	MeshForward                          bool      `json:"meshForward,omitempty"`
+	ForwardRevision                      string    `json:"forwardRevision,omitempty"`
+	Forwards                             []Forward `json:"forwards,omitempty"`
+	Mode                                 string    `json:"mode,omitempty"`
+	SocksPort                            int       `json:"socksPort,omitempty"`
+	SocksListening                       bool      `json:"socksListening,omitempty"`
+	LocalIP                              string    `json:"localIP,omitempty"`
 	CanPing                              bool
 	State, Host, Node, Error, ReleaseTag string
 	Port                                 int
@@ -187,7 +178,6 @@ func (c Client) stream(ctx context.Context, req Request, consume func(Status) bo
 			msg.Status.Forwards, msg.Status.ForwardRevision, msg.Status.MeshForward = nil, "", false
 			for i := range msg.Status.Peers {
 				msg.Status.Peers[i].SiteHost = ""
-				msg.Status.Peers[i].SiteRTTMs = 0
 			}
 			msg.Status.ReadOnly = true
 			msg.Status.Host, msg.Status.Port, msg.Status.Configured, msg.Status.SocksPort = "", 0, false, 0

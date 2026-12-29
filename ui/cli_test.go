@@ -55,14 +55,15 @@ func fakeControl(t *testing.T, readOnly bool) *[]control.Request {
 				case "ping":
 					for i := range state.Peers {
 						if r.All || state.Peers[i].Name == r.Peer {
-							state.Peers[i].RTTUs = 4250
+							state.Peers[i].Link, state.Peers[i].RTTUs = "relay", 4250 // it connects
 						}
 					}
 				case "connect":
 					state.CanPing = true
 					state.State, state.Wanted, state.Node = "online", true, "lab-node"
 					state.LocalIP = "10.1.1.1"
-					state.Peers = []control.Peer{{Name: "peer-a", IP: "10.1.1.2", Link: "direct"}}
+					online := true
+					state.Peers = []control.Peer{{Name: "peer-a", IP: "10.1.1.2", Link: "none", GatewayOnline: &online, Traffic: &control.Traffic{}}}
 				}
 				reply["status"] = state
 				mu.Unlock()
@@ -117,7 +118,7 @@ func TestCLI(t *testing.T) {
 		t.Fatalf("asked the service: %+v", (*got)[before:])
 	}
 	code, out, _ = run(t, "", "connect", "--wait", "3")
-	if code != 0 || !strings.Contains(out, "已登录网关 · lab-node") || !strings.Contains(out, "peer-a  10.1.1.2  ·  直连") {
+	if code != 0 || !strings.Contains(out, "已登录网关 · lab-node") || !strings.Contains(out, "peer-a  10.1.1.2  ·  待用") {
 		t.Fatalf("%d %q", code, out)
 	}
 	if code, out, _ = run(t, "", "status"); code != 0 || !strings.Contains(out, "网关：gw.example.test:27183") ||
@@ -207,7 +208,7 @@ func TestPingCLI(t *testing.T) {
 	}
 	for _, target := range []string{"peer-a", "10.1.1.2", "--all"} {
 		code, out, err := run(t, "", "ping", target)
-		if code != 0 || !strings.Contains(out, "4.25 ms") {
+		if code != 0 || !strings.Contains(out, "站点中继 · 4.25 ms") {
 			t.Fatalf("%s: %q %q", target, out, err)
 		}
 		req := (*got)[len(*got)-2]
@@ -248,23 +249,22 @@ func TestModeReadOnly(t *testing.T) {
 }
 
 func TestMeshForwardDisplay(t *testing.T) {
-	online := false
-	peers := []control.Peer{{Name: "remote", IP: "10.0.0.2", Link: "direct", GatewayOnline: &online, Traffic: &control.Traffic{Preferred: "node"}}}
+	offline := false
+	peers := []control.Peer{{Name: "remote", IP: "10.0.0.2", Link: "relay", GatewayOnline: &offline, Traffic: &control.Traffic{}}}
 	f := control.Forward{Name: "db", Bind: "127.0.0.1", Listen: 15432, Port: 5432, Peer: "10.0.0.2", Protocol: "tcp", Via: "mesh", State: "listening"}
-	if forwardRoute(f) != "127.0.0.1:15432 → 10.0.0.2:5432" || !strings.Contains(forwardLabel(f, peers), "首选节点中继") {
-		t.Fatal("underlying direct tunnel must not override mesh selection")
+	if forwardRoute(f) != "127.0.0.1:15432 → 10.0.0.2:5432" || forwardLabel(f, peers) != "db · 监听中 · 站点中继 · TCP / Mesh" {
+		t.Fatal(forwardLabel(f, peers))
 	}
-	f.Peer = "remote"
-	peers[0].Traffic.Preferred = "site"
-	if !strings.Contains(forwardLabel(f, peers), "首选私有站点") {
-		t.Fatal("missing site path")
-	}
-	peers[0].Traffic.Preferred = "none"
-	if !strings.Contains(forwardLabel(f, peers), "对端离线") {
+	f.Peer, peers[0].Link = "remote", "none"
+	if !strings.Contains(forwardLabel(f, peers), "离线") {
 		t.Fatal("missing offline peer")
 	}
-	f.State = "paused"
-	if strings.Contains(forwardLabel(f, peers), "离线") || !strings.Contains(forwardLabel(f, peers), "已暂停") {
+	f.Via = "tcp"
+	if got := forwardLabel(f, peers); got != "db · 监听中，使用时连接 · TCP" {
+		t.Fatal(got)
+	}
+	f.Via, f.State = "mesh", "paused"
+	if got := forwardLabel(f, peers); strings.Contains(got, "离线") || !strings.Contains(got, "已暂停") {
 		t.Fatal("paused rule reported as active")
 	}
 }

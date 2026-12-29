@@ -88,7 +88,7 @@ func TestViewerMenu(t *testing.T) {
 		if !bufio.NewScanner(c).Scan() {
 			return
 		}
-		c.Write([]byte(`{"ok":true,"status":{"state":"online","node":"viewer","mode":"tun","localIP":"10.20.30.40","readOnly":true,"peers":[{"name":"peer","link":"direct","traffic":{"preferred":"direct","nodeState":"standby"}}]}}` + "\n"))
+		c.Write([]byte(`{"ok":true,"status":{"state":"online","node":"viewer","mode":"tun","localIP":"10.20.30.40","readOnly":true,"peers":[{"name":"peer","link":"direct","directProtocol":"quic","traffic":{}}]}}` + "\n"))
 		<-stop
 	}()
 	app := nsgotest.StartApp(t, trayApp, desktopEnv)
@@ -123,7 +123,7 @@ func TestViewerMenu(t *testing.T) {
 	app.WaitUntil(3*time.Second, func() bool { return len(app.Surfaces()) > 1 })
 	details := app.Surface("index:1")
 	details.Find("text:节点详情")
-	details.Find("label:节点中继 · 已验证待命")
+	details.Find("label:直连协议 · QUIC / UDP")
 	app.ClickTray("index:0", core.MouseButtonRight)
 	app.ChoosePopup("查看状态…")
 	app.WaitUntil(3*time.Second, func() bool { return len(app.Surfaces()) > 2 })
@@ -343,7 +343,7 @@ func TestTrayLivePanel(t *testing.T) {
 		}
 	}
 	online := true
-	p := control.Peer{Name: "alpha", IP: "10.1.0.2", Link: "direct", RTTUs: 7250, GatewayOnline: &online, Traffic: &control.Traffic{Preferred: "direct"}}
+	p := control.Peer{Name: "alpha", IP: "10.1.0.2", Link: "direct", RTTUs: 7250, GatewayOnline: &online, Traffic: &control.Traffic{}}
 	s := control.Status{State: "online", Wanted: true, Node: "local", Configured: true, Mode: "tun", LocalIP: "10.1.0.1", CanPing: true, Peers: []control.Peer{p}}
 	publish(s, "7.25 ms")
 	panel.Find(`text:"直连"`)
@@ -351,24 +351,20 @@ func TestTrayLivePanel(t *testing.T) {
 	panel.Find("text:本机组网 IP：10.1.0.1")
 	s.Peers[0].RTTUs = 11950
 	publish(s, "11.95 ms")
-	s.Peers[0].Traffic.Preferred = "node"
-	s.Peers[0].NodeName = "relay-b"
-	publish(s, "relay-b")
-	panel.Find("text:节点中继")
-	s.Peers[0].Traffic.Preferred = "site"
-	s.Peers[0].SiteHost = "site.example"
-	publish(s, "site.example")
+	s.Peers[0].Link, s.Peers[0].SiteHost = "relay", "site.example"
+	publish(s, "11.95 ms · site.example")
 	panel.Find("text:站点中继")
-	online = false
-	s.Peers[0].Traffic.Preferred = "none"
 	s.Peers[0].Link = "none"
+	publish(s, "待用")
+	panel.Find("id:tray-ping-all")
+	online = false
 	s.ReadOnly = true
 	s.Peers = append(s.Peers, control.Peer{Name: "bravo", Link: "pending"})
 	publish(s, "离线")
 	panel.Find(`text:"2"`)
 	panel.Find("text:只读模式")
 	panel.Find("id:tray-peer-bravo")
-	if panel.Exists("id:tray-toggle") || panel.Exists("id:tray-ping-all") || panel.Exists("text:11.95 ms") {
+	if panel.Exists("id:tray-toggle") || panel.Exists("id:tray-ping-all") || panel.Exists("text:11.95 ms · site.example") {
 		t.Fatal("stale action or previous route")
 	}
 	s.Peers = nil

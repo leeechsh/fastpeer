@@ -120,18 +120,15 @@ type routeStyle struct {
 }
 
 func peerStyle(p control.Peer) routeStyle {
-	if !peerOffline(p) {
-		switch peerRoute(p) {
-		case "direct":
-			return routeStyle{lucide.ArrowRightLeft(), "bg-emerald-50 dark:bg-emerald-950", "text-emerald-700 dark:text-emerald-300"}
-		case "site":
-			return routeStyle{lucide.Cloud(), "bg-violet-50 dark:bg-violet-950", "text-violet-700 dark:text-violet-300"}
-		case "relay", "node":
-			return routeStyle{lucide.Waypoints(), "bg-blue-50 dark:bg-blue-950", "text-blue-700 dark:text-blue-300"}
-		}
-		if peerConnecting(p) {
-			return routeStyle{lucide.Clock3(), "bg-amber-50 dark:bg-amber-950", "text-amber-700 dark:text-amber-300"}
-		}
+	switch {
+	case p.Link == "direct":
+		return routeStyle{lucide.ArrowRightLeft(), "bg-emerald-50 dark:bg-emerald-950", "text-emerald-700 dark:text-emerald-300"}
+	case p.Link == "relay":
+		return routeStyle{lucide.Cloud(), "bg-violet-50 dark:bg-violet-950", "text-violet-700 dark:text-violet-300"}
+	case p.Link == "pending" && !peerOffline(p):
+		return routeStyle{lucide.Clock3(), "bg-amber-50 dark:bg-amber-950", "text-amber-700 dark:text-amber-300"}
+	case p.GatewayOnline != nil && *p.GatewayOnline: // at rest
+		return routeStyle{lucide.Link2(), "bg-slate-100 dark:bg-slate-800", "text-slate-600 dark:text-slate-300"}
 	}
 	return routeStyle{lucide.Link2Off(), "bg-slate-100 dark:bg-slate-800", "text-slate-500 dark:text-slate-400"}
 }

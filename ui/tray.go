@@ -39,10 +39,6 @@ func purge(cx *core.Scope, m *model) {
 	})
 }
 
-func trayPingable(s control.Status, p control.Peer) bool {
-	return s.CanPing && p.Link == "direct" && peerRoute(p) == "direct" && !peerOffline(p)
-}
-
 func trayApp(cx *core.Scope) {
 	desktop.SetShutdownMode(cx, desktop.ShutdownOnExplicit)
 	restartWhenReplaced(cx)
@@ -101,23 +97,17 @@ func trayApp(cx *core.Scope) {
 		var peers []desktop.MenuItem
 		for _, p := range s.Peers {
 			item := desktop.MenuItem{Label: linkText(p), Disabled: true}
-			if t := p.Traffic; t != nil && (t.Preferred == "site" || t.Preferred == "node" || t.Preferred == "relay") {
-				item.Disabled = false
-				item.OnSelect = details
-			} else if trayPingable(s, p) {
-				item.Disabled = busy || p.Testing
+			if pingable(s, p) {
+				item.Disabled = busy
 				item.OnSelect = func() { m.ping(p.Name) }
 			}
 			peers = append(peers, item)
 		}
-		if len(peers) > 0 || s.NodeProvider != nil {
-			if len(peers) > 0 {
-				peers = append(peers, desktop.MenuItem{Separator: true})
-			}
-			peers = append(peers, desktop.MenuItem{Label: "查看节点详情…", OnSelect: details})
+		if len(peers) > 0 {
+			peers = append(peers, desktop.MenuItem{Separator: true}, desktop.MenuItem{Label: "查看节点详情…", OnSelect: details})
 		}
 		if canPingAll(s) {
-			peers = append(peers, desktop.MenuItem{Label: "测试全部直连节点延迟", Disabled: busy, OnSelect: func() { m.ping("") }})
+			peers = append(peers, desktop.MenuItem{Label: "测试全部节点延迟", Disabled: busy, OnSelect: func() { m.ping("") }})
 		}
 		nodes := desktop.MenuItem{Label: "节点", Items: peers, Disabled: len(peers) == 0}
 		if s.ReadOnly {

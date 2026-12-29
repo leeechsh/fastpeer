@@ -1,6 +1,6 @@
 # FastPeer 移动 SDK
 
-移动端和桌面端共用同一套引擎，沿用 fastp2p ABI 1。移动端可以使用中继，不提供节点中继。每个实例由 VPN 宿主的单一线程持有，页面只发控制命令。手机自带的系统 VPN 状态由宿主提供。SDK 不加载桌面更新器。Android 使用 VpnService 的 TUN 副本，iOS 使用 [IPv4 回调](https://github.com/leeechsh/FastWire/blob/main/docs/ip-io.zh-CN.md)，不读取系统私有 fd。
+移动端和桌面端共用同一套引擎，沿用 fastp2p ABI 1。每个实例由 VPN 宿主的单一线程持有，页面只发控制命令。手机自带的系统 VPN 状态由宿主提供。SDK 不加载桌面更新器。Android 使用 VpnService 的 TUN 副本，iOS 使用 [IPv4 回调](https://github.com/leeechsh/FastWire/blob/main/docs/ip-io.zh-CN.md)，不读取系统私有 fd。
 
 ## 构建
 
@@ -55,12 +55,12 @@ done
 - 创建实例后，在 start 前调用 fastp2p_client_set_enrollment_seed。传入 32 字节随机 Ed25519 种子，调用后清理原始缓冲区。注入成功后只使用该密钥，核心不会再尝试读写 .relay-id。更换账号时销毁旧实例并加载对应身份。
 - Android 在已有的 Keystore 加密记录中按配置来源隔离。该来源摘要包含网关身份和凭据，凭据轮换会切换身份，可能需要重新审批。iOS 的 EnrollmentIdentity 使用宿主提供的稳定网关和账户标识，使用共享访问组、本机专属且首次解锁后可用的 Keychain 条目。读取错误时终止启动。
 - fastp2p_client_snapshot 返回 schema 1 的 UTF-8 JSON。先查询长度或预分配，遇到 ELIMIT 按 needed 扩容重试。仅在 owner 上按需调用。连接代次和系统 VPN 状态由宿主补充。快照含内网元数据，仅供应用内使用。
-- gatewayOnline 表示网关登录。relayEnrollment 表示中继准入证明进度，unknown 表示没有证据，不能当作已审批。networkReady、ipReady、tunActive 分别代表拓扑、IP 适配器及核心持有的 TUN。routes 排除本地及跳过的路由。安装路由前宿主还应检查授权和冲突。peers 提供路径、流量及有样本时的 RTT。fastp2p_client_probe_peer 只探测已有直连。
+- gatewayOnline 表示网关登录。relayEnrollment 表示中继准入证明进度，unknown 表示没有证据，不能当作已审批。networkReady、ipReady、tunActive 分别代表拓扑、IP 适配器及核心持有的 TUN。routes 排除本地及跳过的路由。安装路由前宿主还应检查授权和冲突。peers 提供路径、流量及有样本时的 RTT。fastp2p_client_probe_peer 会在需要时先连接该成员，结果见之后的快照。
 - SDK 测试只链接公开库。网关隔离测试 TestAutoNativeMesh 配合 FASTPEER_TEST_IP_IO=host 和 FASTPEER_TEST_HOST_SEED=1 可验证内存密钥、票据续期、撤销恢复和双向传输，同时检查没有落盘身份文件。
 
 ## 移动生命周期和资源限制
 
-Android、iOS 的库默认仅消费中继服务。每实例保留 64 个隧道槽，拓扑上限仍为 32 个对端，直接通道与备用通道共用槽位。桌面构建保留原有的 192 个槽位。主机可用 CMake 选项 FASTP2P_MOBILE_PROFILE=ON 构建同一容量的公共库。
+每个实例最多 32 个对端，每个对端只有一条按需建立的连接，空闲两分钟后断开。主机可用 CMake 选项 FASTP2P_MOBILE_PROFILE=ON 构建同一容量的公共库。
 
 1. 创建实例并注入密钥。在 start 前用 fastp2p_client_set_mobile_state 初始化非零路径代次。初始离线也可调用 start，此时不打开网络。只有初始化成功后，才可向回调线程发布实例指针。
 2. 所有状态变更串行交付给 owner。切换出口或地址时增大代次，旧代次返回 ESTATE。相同代次的电源状态按交付顺序更新。重复事件不触发重连。ONLINE 丢失或 SUSPENDED 会停用传输、清空待发数据并释放连接，恢复后重新探测和登录。普通版会撤下旧路由，重新获得拓扑后重建 VPN。切换时已有 TCP 会话可能断开，上层需要重试。

@@ -219,7 +219,7 @@ def main():
                 cli('delete','renamed')
                 assert closed(p) and not status()['forwards']
                 cli('add','mesh-cli','--via','mesh','--peer','uiTestBravo','--listen',str(p),'--port','22')
-                assert 'Mesh 自动选路' in cli('list') and not closed(p)
+                assert 'TCP / Mesh' in cli('list') and not closed(p)
                 cli('edit','mesh-cli','--port','2222')
                 assert 'uiTestBravo:2222' in cli('list')
                 cli('delete','mesh-cli')
@@ -272,7 +272,7 @@ def main():
                 except OSError:return
         threading.Thread(target=echo_one,daemon=True).start()
         src=free_port();peer=d/'bravo';base['network']['Node']='uiTestBravo'
-        peer.write_text(json.dumps(base));peer.chmod(0o600);start([(a.peer_core or core).resolve(),'run','--config',peer])
+        peer.write_text(json.dumps(base));peer.chmod(0o600);bravo=start([(a.peer_core or core).resolve(),'run','--config',peer])
         stop(service);base['network']['Node']='uiTestAlpha'
         base['apps']=[dict(AppName='ui-echo',Protocol='tcp',BindIP='127.0.0.1',SrcPort=src,PeerNode='uiTestBravo',
                       DstHost='127.0.0.1',DstPort=echo.getsockname()[1],UnderlayProtocol='tcp')]
@@ -334,14 +334,12 @@ def main():
         wait(lambda:any(p['name']=='uiTestBravo' and p['link']=='direct' for p in status()['peers']),'direct peer')
         def measured():
             return any(p['name']=='uiTestBravo' and p.get('rttUs',0)>0 for p in status()['peers'])
-        wait(measured,'periodic heartbeat RTT',10)
+        wait(measured,'round trip time',10)
         assert not req('ping',peer='unknown')['ok']
         assert not req('ping')['ok']
-        for target in (dict(peer='uiTestBravo'),dict(all=True)):
-            time.sleep(.55)
-            assert req('ping',**target)['ok']
-            wait(measured,'manual heartbeat RTT',3)
-            assert transfer()
+        # Only members of a mesh are connected to for a test.
+        assert not req('ping',peer='uiTestBravo')['ok'] and not req('ping',all=True)['ok']
+        assert transfer()
         assert req('disconnect')['ok']
         wait(lambda:status()['state']=='stopped' and not status()['peers'],'disconnect')
         assert service.poll() is None
@@ -365,4 +363,32 @@ def main():
         assert req('disconnect')['ok'];wait(lambda:status()['state']=='stopped','second disconnect')
         stop(service);service=start(args);wait(lambda:status()['state']=='stopped','restarted disconnected')
         print('PASS watch, gateway login, peer discovery, echo, authentication rejection, two mode cycles with TCP forwarding',flush=True)
+        if a.peer_core:return  # Meshes of old and new clients do not mix.
+        # A mesh without TUN: members rest until something needs them.
+        stop(service);stop(bravo);stop(gw)
+        (d/'gw/overlay.json').write_text(json.dumps(dict(home=dict(revision=1,subnet='10.78.0.0/24',mode='mesh',devices=[
+            dict(node='uiTestAlpha',address='10.78.0.1'),dict(node='uiTestBravo',address='10.78.0.2')]))))
+        gw=start([gateway,'serve','-config',gwfile]);time.sleep(.4);assert gw.poll() is None
+        port=echo.getsockname()[1]
+        start([core,'run','--config',peer,'--no-tun','--socks5',str(free_port()),'--allow-tcp',f'uiTestAlpha:{port}'])
+        service=start(args);wait(lambda:status()['state']=='stopped','start for the mesh')
+        assert req('setMode',mode='no-tun',socksPort=free_port())['ok'] and req('connect')['ok']
+        def member():return next((p for p in status()['peers'] if p['name']=='uiTestBravo' and 'traffic' in p),{})
+        def said(*words):
+            env=dict(os.environ,FASTP2P_UI_SOCKET=str(path))
+            return subprocess.run([a.cli.resolve(),*words],env=env,cwd=d,text=True,capture_output=True,timeout=20).stdout
+        wait(lambda:member().get('gatewayOnline') and status()['ipReady'],'mesh member')
+        # Forwards that are only configured do not connect either.
+        while status()['forwards']:forward('delete',1)
+        time.sleep(2);assert member()['link']=='none' and 'rttUs' not in member(),member()
+        if a.cli:
+            assert '待用' in said('status'),said('status')
+            out=said('ping','uiTestBravo');assert '直连' in out and ' ms' in out,out
+        else:assert req('ping',all=True)['ok']
+        wait(lambda:member()['link']=='direct' and member().get('rttUs',0)>0,'connection for a ping',10)
+        src=free_port()
+        forward('add',rule=dict(sample,name='over-mesh',listen=src,port=port,via='mesh',host=''))
+        wait(transfer,'echo over the mesh',10)
+        assert member()['traffic']['direct']['tx']>0
+        print('PASS mesh at rest, connection for a ping, forward over the mesh',flush=True)
 if __name__=='__main__':main()

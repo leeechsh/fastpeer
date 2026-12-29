@@ -47,7 +47,7 @@ func trayStatus(m *model, settings, details func()) core.Node {
 			}},
 			core.View{Class: "flex-1"},
 			core.Show{When: func() bool { return canPingAll(state()) }, Then: func(*core.Scope) core.Node {
-				return panelAction("tray-ping-all", lucide.Activity(), func() string { return "测试直连延迟" }, func() { m.ping("") }, m.busy.Get, "px-2 h-8 "+panelHover, panelBlue)
+				return panelAction("tray-ping-all", lucide.Activity(), func() string { return "测试延迟" }, func() { m.ping("") }, m.busy.Get, "px-2 h-8 "+panelHover, panelBlue)
 			}},
 		}},
 		core.Show{When: func() bool { return len(state().Peers) > 0 }, Then: func(*core.Scope) core.Node {
@@ -148,10 +148,10 @@ func trayPeer(m *model, peer func() control.Peer, details func()) core.Node {
 	detail := func() string { _, v := peerPathParts(peer()); return v }
 	return core.View{TestID: "tray-peer-" + peer().Name, Role: core.RoleButton,
 		LabelFunc: func() string { return linkText(peer()) },
-		Disabled:  func() bool { return m.busy.Get() || peer().Testing },
+		Disabled:  func() bool { return m.busy.Get() },
 		OnPress: func(core.PressEvent) {
 			p := peer()
-			if trayPingable(m.state.Get(), p) {
+			if pingable(m.state.Get(), p) {
 				m.ping(p.Name)
 			} else {
 				details()

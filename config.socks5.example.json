@@ -11,8 +11,7 @@
       "Name": "proxy-via-my-exit",
       "BindIP": "127.0.0.1",
       "SrcPort": 1080,
-      "PeerNode": "c-socks5-exit",
-      "UnderlayProtocol": "quic"
+      "PeerNode": "c-socks5-exit"
     }
   ]
 }

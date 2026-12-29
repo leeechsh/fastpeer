@@ -67,7 +67,7 @@ func TestViewerFallback(t *testing.T) {
 						enc.Encode(map[string]any{"ok": true, "status": Status{
 							State: state, Host: "private.invalid", Port: 27183, Configured: true,
 							MeshForward: true, ForwardRevision: "private", Forwards: []Forward{{Name: "shell"}},
-							Peers: []Peer{{Name: "visible", SiteHost: "relay.example", SiteRTTMs: 8}},
+							Peers: []Peer{{Name: "visible", SiteHost: "relay.example"}},
 						}})
 						if req.Op != "watch" {
 							break
@@ -120,7 +120,7 @@ func TestViewerFallback(t *testing.T) {
 	}
 	for _, s := range seen {
 		for _, p := range s.Peers {
-			if p.SiteHost != "" || p.SiteRTTMs != 0 {
+			if p.SiteHost != "" {
 				t.Fatal("site endpoint leaked to viewer")
 			}
 		}

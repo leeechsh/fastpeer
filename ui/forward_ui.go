@@ -48,20 +48,14 @@ func forwardPanel(cx *core.Scope, m *model) core.Node {
 				revision string
 			}
 			mesh := func() bool { return m.state.Get().MeshForward && m.state.Get().Mode == "no-tun" }
-			addLabel := func() string {
-				if m.state.Get().MeshForward {
-					return "高级 · 添加传统转发"
-				}
-				return "添加转发"
-			}
 			return core.View{Class: stackLoose, Children: []core.Node{
 				core.Show{When: mesh, Then: func(*core.Scope) core.Node {
 					return buttonRow(
 						button("forward-mesh", primary, lucide.Plus(), label("添加 Mesh 转发"), func() { start(0, true) }),
-						button("forward-add", secondary, nil, addLabel, func() { start(0, false) }),
+						button("forward-add", secondary, nil, label("添加转发"), func() { start(0, false) }),
 					)
 				}, Else: func(*core.Scope) core.Node {
-					return buttonRow(button("forward-add", secondary, lucide.Plus(), addLabel, func() { start(0, false) }))
+					return buttonRow(button("forward-add", secondary, lucide.Plus(), label("添加转发"), func() { start(0, false) }))
 				}},
 				when(func() bool { return len(m.state.Get().Forwards) == 0 }, func() core.Node {
 					return card(text("暂无规则。可将本机端口转发到对端的 SSH 或其他服务。", "text-center "+noteText))
@@ -85,12 +79,7 @@ func forwardPanel(cx *core.Scope, m *model) core.Node {
 							core.View{Class: "flex-row items-center gap-2", LabelFunc: func() string { return forwardLabel(current().rule, m.state.Get().Peers) }, Children: []core.Node{
 								core.Text{ContentFunc: func() string { return current().rule.Name }, Class: "flex-1 " + titleText, MaxLines: 1},
 								badge(func() string { return strings.ToUpper(current().rule.Protocol) }, toneSlate),
-								badge(func() string {
-									if r := current().rule; r.Via != "mesh" {
-										return "隧道 " + forwardVia(r)
-									}
-									return forwardVia(current().rule)
-								}, toneBlue),
+								when(func() bool { return current().rule.Via == "mesh" }, func() core.Node { return badge(label("Mesh"), toneBlue) }),
 							}},
 							liveText(func() string { return forwardRoute(current().rule) }, bodyText),
 							core.View{Class: "flex-row items-center gap-2", Children: []core.Node{
@@ -142,7 +131,7 @@ func forwardPanel(cx *core.Scope, m *model) core.Node {
 func forwardEditor(cx *core.Scope, m *model, req control.Request, closeForm func()) core.Node {
 	r := *req.Rule
 	mesh := r.Via == "mesh"
-	legacy := func(node core.Node) core.Node {
+	direct := func(node core.Node) core.Node {
 		return core.Show{When: func() bool { return !mesh }, Then: func(*core.Scope) core.Node { return node }}
 	}
 	peerLabel := "目标节点名"
@@ -158,7 +147,7 @@ func forwardEditor(cx *core.Scope, m *model, req control.Request, closeForm func
 	name, peer := core.NewSignal(cx, r.Name), core.NewSignal(cx, r.Peer)
 	bind, host := core.NewSignal(cx, r.Bind), core.NewSignal(cx, r.Host)
 	local, port := core.NewSignal(cx, number(r.Listen)), core.NewSignal(cx, number(r.Port))
-	proto, via := core.NewSignal(cx, r.Protocol), core.NewSignal(cx, r.Via)
+	proto := core.NewSignal(cx, r.Protocol)
 	choose := core.NewSignal(cx, false)
 	field := func(key, title, example string, s *core.Signal[string], limit int) core.Node {
 		class := stackField
@@ -175,7 +164,7 @@ func forwardEditor(cx *core.Scope, m *model, req control.Request, closeForm func
 			m.notice.Set("规则已在其他窗口修改，请取消后重新编辑")
 			return
 		}
-		f := control.Forward{Name: strings.TrimSpace(name.Get()), Peer: strings.TrimSpace(peer.Get()), Bind: bind.Get(), Host: strings.TrimSpace(host.Get()), Protocol: proto.Get(), Via: via.Get()}
+		f := control.Forward{Name: strings.TrimSpace(name.Get()), Peer: strings.TrimSpace(peer.Get()), Bind: bind.Get(), Host: strings.TrimSpace(host.Get()), Protocol: proto.Get(), Via: r.Via}
 		f.Listen, _ = strconv.Atoi(strings.TrimSpace(local.Get()))
 		f.Port, _ = strconv.Atoi(strings.TrimSpace(port.Get()))
 		if f.Name == "" || f.Peer == "" || (!mesh && f.Host == "") {
@@ -194,7 +183,7 @@ func forwardEditor(cx *core.Scope, m *model, req control.Request, closeForm func
 		title, warning = fmt.Sprintf("编辑 #%d", req.Index), "修改转发路径会关闭本规则上的连接。"
 	}
 	if mesh {
-		warning = strings.TrimSpace(warning + " 仅监听 127.0.0.1，自动复用组网直连或中继。请确认可通过组网地址访问目标服务。")
+		warning = strings.TrimSpace(warning + " 仅监听 127.0.0.1，经组网地址访问。请确认可通过组网地址访问目标服务。")
 	}
 	return card(
 		cardTitle(lucide.Cable(), label(title)),
@@ -202,7 +191,7 @@ func forwardEditor(cx *core.Scope, m *model, req control.Request, closeForm func
 		field("name", "规则名", "autodl-ssh", name, 63),
 		core.View{Class: "flex-row gap-3 items-end", Children: []core.Node{
 			field("listen", "本机端口", "2222", local, 5),
-			legacy(segments("forward-bind", "监听地址", bind, [2]string{"127.0.0.1", "127.0.0.1"}, [2]string{"::1", "::1"})),
+			direct(segments("forward-bind", "监听地址", bind, [2]string{"127.0.0.1", "127.0.0.1"}, [2]string{"::1", "::1"})),
 		}},
 		field("peer", peerLabel, "输入节点名或从列表选择", peer, 31),
 		when(func() bool { return len(m.state.Get().Peers) > 0 }, func() core.Node {
@@ -228,11 +217,10 @@ func forwardEditor(cx *core.Scope, m *model, req control.Request, closeForm func
 				}),
 			}}
 		}),
-		legacy(field("host", "目标主机（从对端访问）", "127.0.0.1", host, 253)),
+		direct(field("host", "目标主机（从对端访问）", "127.0.0.1", host, 253)),
 		field("port", "目标端口", "22", port, 5),
 		core.View{Class: "flex-row gap-4", Children: []core.Node{
 			segments("forward-protocol", "业务协议", proto, [2]string{"tcp", "TCP"}, [2]string{"udp", "UDP"}),
-			legacy(segments("forward-via", "隧道协议", via, [2]string{"tcp", "TCP"}, [2]string{"quic", "QUIC"})),
 		}},
 		buttonRow(
 			button("forward-save", primary, nil, label("保存规则"), save),

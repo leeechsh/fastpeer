@@ -246,7 +246,7 @@ static const char *app_bind(json_object *a) {
 }
 
 /* Only local loopback -> mesh /32. Never pass these records to config_sync
- * or create a legacy app tunnel. The IP adapter resolves peers on demand. */
+ * or make a forward of them. The IP adapter resolves peers on demand. */
 static int mesh_rule(json_object *a, fastp2p_access_rule *rule) {
     const char *peer = str(a, "PeerNode"), *proto = str(a, "Protocol");
     json_object *dst = get(a, "DstPort");
@@ -394,7 +394,7 @@ static const char *edit_forward(json_object *apps, json_object *q, fastp2p_clien
             json_object_get_int64(remote) < 1 || json_object_get_int64(remote) > 65535)
             return "本机端口应为 1024–65535，目标端口应为 1–65535";
         if ((strcmp(via, "mesh") == 0) != mesh)
-            return "请新建规则以变更 Mesh 或传统转发类型";
+            return "请新建规则以变更转发类型";
         struct in_addr literal;
         int numeric = mesh && inet_pton(AF_INET, peer, &literal) == 1;
         if ((!numeric && (strlen(peer) < (mesh ? 1u : 8u) || strlen(peer) > 31 ||
@@ -407,7 +407,7 @@ static const char *edit_forward(json_object *apps, json_object *q, fastp2p_clien
             return "目标主机地址无效";
         if ((strcmp(proto, "tcp") && strcmp(proto, "udp")) ||
             (!mesh && strcmp(via, "tcp") && strcmp(via, "quic") && (add || strcmp(via, str(a, "UnderlayProtocol")))))
-            return "业务协议应为 TCP 或 UDP，传统隧道协议应为 TCP 或 QUIC";
+            return "业务协议应为 TCP 或 UDP";
         for (size_t i = 0; i < app_count(others); ++i)
             if (!strcmp(name, str(json_object_array_get_idx(others, i), "AppName")))
                 return "规则名已存在";
@@ -749,17 +749,8 @@ static void add_report(json_object *to, const fastp2p_client *c, unsigned parts)
 static const char *ping(fastp2p_client *c, const char *peer) {
     switch (fastp2p_client_ping(c, peer)) {
     case FASTP2P_OK: return NULL;
-    case FASTP2P_ESTATE: return "没有可测试的直连隧道";
-    default: return "部分延迟测试发送失败";
-    }
-}
-
-static const char *node_maintenance(fastp2p_client *c, const char *peer, const char *action) {
-    switch (fastp2p_client_relay_maintenance(c, peer, action)) {
-    case FASTP2P_OK: return NULL;
-    case FASTP2P_ESTATE: return "节点未就绪";
-    case FASTP2P_ELIMIT: return "节点中继忙或已有维护任务";
-    default: return "无可用的目标节点中继通道";
+    case FASTP2P_ESTATE: return "节点不在线，或不在组网中";
+    default: return "延迟测试失败";
     }
 }
 
@@ -862,16 +853,7 @@ static void request(session *s, fastp2p_client *c) {
         err = "只读模式，当前账户不能修改连接或配置";
     else if (!strcmp(cmd, "forward"))
         err = change_forward(c, q);
-    else if (!strcmp(cmd, "nodeMaintenance") && c) {
-        err = node_maintenance(c, str(q, "peer"), str(q, "action"));
-        next_sample = 0;
-    } else if (!strcmp(cmd, "nodeTrace") && c) {
-        json_object *reply = json_object_new_object();
-        json_object_object_add(reply, "ok", json_object_new_boolean(1));
-        add_report(reply, c, FASTP2P_REPORT_RELAY_EVENTS);
-        queue(s, json_object_to_json_string_ext(reply, JSON_C_TO_STRING_PLAIN));
-        json_object_put(reply);
-    } else if (!strcmp(cmd, "setMode"))
+    else if (!strcmp(cmd, "setMode"))
         err = set_mode(q, c != NULL);
     else if (!strcmp(cmd, "configure"))
         err = c ? "请先断开连接，再修改配置" : configure(q);

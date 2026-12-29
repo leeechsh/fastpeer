@@ -19,32 +19,23 @@ fastpeer forward edit 名称 [选项]
 fastpeer forward enable|disable|delete 名称
 
 选项  --host 目标主机 (默认 127.0.0.1)    --bind 127.0.0.1|::1
-      --protocol tcp|udp (默认 tcp)    --via mesh|tcp|quic (默认 tcp)
-Mesh 仅在无 TUN 模式监听 127.0.0.1，目标为节点名或组网 IPv4，自动选路，无需 --host。
+      --protocol tcp|udp (默认 tcp)    --via mesh
+加 --via mesh 时，仅在无 TUN 模式监听 127.0.0.1，目标为节点名或组网 IPv4，无需 --host。
       --name 新名称    --listen 本机端口    --peer 节点名    --port 目标端口
 编辑时未指定的字段保持不变。重名时可以使用列表中的编号，例如 '#2'。
 修改目标、停用或删除会关闭该规则现有连接。其他规则继续运行。
 `
 
 func newForward() control.Forward {
-	return control.Forward{Bind: "127.0.0.1", Host: "127.0.0.1", Protocol: "tcp", Via: "tcp"}
+	return control.Forward{Bind: "127.0.0.1", Host: "127.0.0.1", Protocol: "tcp", Via: "quic"}
 }
 
-// The listener is local. Only report the mesh scheduler's preference, never
-// infer reachability from a tunnel that might belong to a different app.
-func meshPreference(target string, peers []control.Peer) string {
+// The listener is local. What it leads to shows in the peer's own path.
+func meshPath(target string, peers []control.Peer) string {
 	for _, p := range peers {
-		if target != p.Name && target != p.IP {
-			continue
-		}
-		if peerOffline(p) {
-			return " · 对端离线"
-		}
-		if p.Traffic != nil && p.Traffic.Preferred != "" {
-			if p.Traffic.Preferred == "none" {
-				return " · 暂无路径"
-			}
-			return " · 首选" + pathLabel(p.Traffic.Preferred)
+		if target == p.Name || target == p.IP {
+			label, _ := peerPathParts(p)
+			return " · " + label
 		}
 	}
 	return ""
@@ -56,23 +47,20 @@ func forwardState(f control.Forward, peers []control.Peer) string {
 		case "paused":
 			return "已暂停，需无 TUN 模式"
 		case "listening":
-			return "监听中" + meshPreference(f.Peer, peers)
+			return "监听中" + meshPath(f.Peer, peers)
 		case "unavailable":
 			return "监听失败，请检查端口"
 		}
 	}
-	return map[string]string{"stopped": "未监听", "listening": "监听中，等待隧道", "direct": "直连", "relay": "中继", "disabled": "已停用"}[f.State]
-}
-
-func forwardVia(f control.Forward) string {
-	if f.Via == "mesh" {
-		return "Mesh 自动选路"
-	}
-	return strings.ToUpper(f.Via)
+	return map[string]string{"stopped": "未监听", "listening": "监听中，使用时连接", "direct": "直连", "relay": "站点中继", "disabled": "已停用"}[f.State]
 }
 
 func forwardLabel(f control.Forward, peers []control.Peer) string {
-	return fmt.Sprintf("%s · %s · %s / %s", f.Name, forwardState(f, peers), strings.ToUpper(f.Protocol), forwardVia(f))
+	kind := strings.ToUpper(f.Protocol)
+	if f.Via == "mesh" {
+		kind += " / Mesh"
+	}
+	return fmt.Sprintf("%s · %s · %s", f.Name, forwardState(f, peers), kind)
 }
 
 func forwardRoute(f control.Forward) string {
@@ -169,7 +157,7 @@ func forwardCLI(ctx context.Context, c control.Client, args []string, out, errs 
 		fs.StringVar(&rule.Host, "host", rule.Host, "目标主机")
 		fs.IntVar(&rule.Port, "port", rule.Port, "目标端口")
 		fs.StringVar(&rule.Protocol, "protocol", rule.Protocol, "业务协议")
-		fs.StringVar(&rule.Via, "via", rule.Via, "隧道协议")
+		fs.StringVar(&rule.Via, "via", rule.Via, "mesh 表示经组网地址访问")
 		if fs.Parse(args[1:]) != nil || fs.NArg() != 0 || fs.NFlag() == 0 {
 			return usage()
 		}
@@ -177,7 +165,7 @@ func forwardCLI(ctx context.Context, c control.Client, args []string, out, errs 
 			return usage()
 		}
 		if action == "edit" && (rule.Via == "mesh") != (s.Forwards[req.Index-1].Via == "mesh") {
-			return fail(errors.New("请新建规则以变更 Mesh 或传统转发类型"))
+			return fail(errors.New("请新建规则以变更转发类型"))
 		}
 		if rule.Via == "mesh" {
 			if !s.MeshForward {

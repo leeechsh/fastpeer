@@ -66,12 +66,11 @@ The gateway handles sign-in, network configuration, authorization, and connectio
 | Path | Where packets travel | When clients use it |
 | --- | --- | --- |
 | Direct | Device ↔ peer | The peer is reachable on the LAN or the clients establish a UDP/QUIC or TCP tunnel |
-| Relay node | Device ↔ authorized FastPeer device ↔ peer | Direct connectivity is unavailable and both ends have paired through the node and verified the path |
-| Private site | Device ↔ standalone WSS site ↔ peer | Both ends have verified a common site and higher-priority paths are unavailable |
+| Relay site | Device ↔ standalone WSS site ↔ peer | The network allows it and there is no direct path yet |
 
-A private site may be ready first. Clients can switch between sites as availability changes. A switch can briefly interrupt traffic or drop packets. Providing relay service requires both local opt-in and gateway approval. Installing FastPeer alone never enables forwarding for others.
+Two devices share one encrypted connection, made when something needs it. Everything between them uses it: mesh traffic, forwards and proxies. After two idle minutes it closes, and the next packet opens it again. With a relay allowed, traffic starts over whichever path is ready first and moves to the direct path once that is verified; a TCP stream survives the change. FastPeer devices do not forward traffic for others.
 
-[Relay selection (Chinese)](https://github.com/leeechsh/FastWire/blob/main/docs/node-relay.zh-CN.md) applies to authorized IPv4 traffic between mesh hosts, including traffic from the 0.4.0 no-TUN mode. Centralized networks, shared subnets, and legacy forwarding or proxy rules have no guarantee of relay fallback.
+[Mesh](https://github.com/leeechsh/FastWire/blob/main/docs/mesh.zh-CN.md), [forwards](https://github.com/leeechsh/FastWire/blob/main/docs/forward.zh-CN.md) and [relay sites](https://github.com/leeechsh/FastWire/blob/main/docs/site-relay.zh-CN.md) are described in the engine's documentation (Chinese).
 
 ### Version compatibility
 
@@ -91,11 +90,13 @@ A private site may be ready first. Clients can switch between sites as availabil
 | [0.4.1](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.4.1/ui/releases/0.4.1.md) | Report application and device names to the gateway |
 | [0.4.0](https://github.com/leeechsh/fastpeer/blob/fastpeer-v0.4.0/ui/releases/0.4.0.md) | Switch between TUN and no-TUN modes. Apps can reach peers through SOCKS5 or local TCP and UDP forwards |
 
+**The source on `main` does not connect to 0.5.4 or older clients.** Upgrade both ends together, after the gateway and its relay sites are on 1.34.0 or later. Settings, sign-in and device identity are kept.
+
 Check the [release page](https://github.com/leeechsh/fastpeer/releases/latest) for the version the installer serves. If a test build shares the same version number, install the official package manually. To build a release yourself, check out its tag. The source on `main` can differ from a release.
 
 ## Everyday use
 
-Click a direct peer in the macOS or Windows tray, or use the latency action in the Linux terminal UI. You can also test all direct peers at once. The reading measures the round trip of a tunnel heartbeat. On Linux, use the following commands.
+Click a peer in the macOS or Windows tray, or use the latency action in the Linux terminal UI. You can also test all online peers at once. The reading is the round trip of the connection, direct or relayed. On Linux, use the following commands.
 
 ```bash
 fastpeer status
@@ -103,11 +104,11 @@ fastpeer ping 10.10.10.40
 fastpeer ping --all
 ```
 
-`fastpeer ping` measures established direct tunnels only. To test a relayed path, use system `ping` in TUN mode or connect to a service through the proxy or forwarded port in no-TUN mode.
+`fastpeer ping` connects to the peer first if needed, which can take a few seconds. It works for members of the mesh.
 
 - **Signed in** means the control connection is up. Check the individual peer to see whether a data path is available.
-- **Direct with a site on standby** means the client prefers the direct path and has verified a backup. Path details show recent sends and traffic counters.
-- **Waiting for relay authorization** means you should check enrollment, group membership, and relay permissions on both devices. Clients can keep trying to connect directly.
+- **At rest** (待用) means the peer is online and there is no connection because nothing needs one. It connects with the first packet.
+- **Not connected** (未连通) after a test means there was no direct path, and no relay that both devices may use. Check their relay permissions on the gateway.
 
 Closing the tray or terminal UI leaves the service running. The background service menu lets you stop and start it without losing settings or identity. On Windows and Linux, regular users can view status and measure latency. Changing settings requires operator privileges.
 

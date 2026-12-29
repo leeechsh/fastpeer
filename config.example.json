@@ -10,24 +10,22 @@
   "socks5": [],
   "apps": [
     {
-      "AppName": "ssh-over-tcp-punch",
+      "AppName": "ssh",
       "Protocol": "tcp",
       "BindIP": "127.0.0.1",
       "SrcPort": 23322,
       "PeerNode": "peer-node-b",
       "DstHost": "127.0.0.1",
-      "DstPort": 22,
-      "UnderlayProtocol": "tcp"
+      "DstPort": 22
     },
     {
-      "AppName": "udp-over-quic",
+      "AppName": "udp-service",
       "Protocol": "udp",
       "BindIP": "127.0.0.1",
       "SrcPort": 24401,
       "PeerNode": "peer-node-b",
       "DstHost": "127.0.0.1",
-      "DstPort": 24401,
-      "UnderlayProtocol": "quic"
+      "DstPort": 24401
     }
   ]
 }

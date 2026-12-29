@@ -9,17 +9,20 @@ import (
 	"github.com/leeechsh/fastpeer/ui/internal/control"
 )
 
+// Long enough to connect to a peer first.
+const pingTime = 10 * time.Second
+
 func canPingAll(s control.Status) bool {
 	for _, p := range s.Peers {
-		if s.CanPing && p.Link == "direct" {
+		if pingable(s, p) {
 			return true
 		}
 	}
 	return false
 }
 
-// An empty target selects all currently direct peers. Keep the initial set
-// so a disconnect during the test cannot silently remove a failed result.
+// An empty target selects every member that is online. Keep the initial set,
+// so that a disconnect during the test cannot silently remove a failed result.
 func pingPeers(ctx context.Context, c control.Client, target string) ([]control.Peer, error) {
 	s, err := c.Get(ctx)
 	if err != nil {
@@ -30,54 +33,47 @@ func pingPeers(ctx context.Context, c control.Client, target string) ([]control.
 	}
 	var peers []control.Peer
 	for _, p := range s.Peers {
-		if target == "" && p.Link != "direct" {
-			continue
+		if target == "" && pingable(s, p) || target != "" && (target == p.Name || target == p.IP) {
+			peers = append(peers, p)
 		}
-		if target != "" && target != p.Name && target != p.IP {
-			continue
-		}
-		peers = append(peers, p)
 	}
 	if len(peers) == 0 {
-		return nil, errors.New("未找到可测试的直连节点")
+		return nil, errors.New("未找到可测试的节点")
 	}
 	req := control.Request{Op: "ping", All: target == ""}
 	if !req.All {
 		if len(peers) != 1 {
 			return nil, errors.New("匹配到多个节点，请指定唯一的节点名")
 		}
-		if peers[0].Link != "direct" {
-			return nil, errors.New("仅支持已直连的节点")
+		if !pingable(s, peers[0]) {
+			return nil, errors.New("节点不在线，或不在组网中")
 		}
 		req.Peer = peers[0].Name
 	}
 	if err := c.Do(ctx, req); err != nil {
 		return nil, err
 	}
-	_, err = waitFor(ctx, c, 3*time.Second, func(current control.Status) bool {
+	_, err = waitFor(ctx, c, pingTime, func(current control.Status) bool {
 		byName := make(map[string]control.Peer, len(current.Peers))
 		for _, p := range current.Peers {
 			byName[p.Name] = p
 		}
-		pending := false
+		done := true
 		for i, old := range peers {
 			p, ok := byName[old.Name]
 			if !ok {
 				p = control.Peer{Name: old.Name, IP: old.IP, Link: "none"}
 			}
 			peers[i] = p
-			pending = pending || p.Testing
+			done = done && connected(p) && p.RTTUs > 0
 		}
-		return !pending
+		return done
 	})
 	if err != nil {
 		return nil, err
 	}
 	for i, p := range peers {
-		if p.Testing || (p.Link == "direct" && p.RTTUs == 0) {
-			peers[i].Testing = false
-			peers[i].TimedOut = true
-		}
+		peers[i].TimedOut = !connected(p) || p.RTTUs == 0
 	}
 	return peers, nil
 }
@@ -87,7 +83,7 @@ func (m *model) ping(target string) {
 		return
 	}
 	m.busy.Set(true)
-	m.notice.Set("正在测试直连延迟…")
+	m.notice.Set("正在测试延迟…")
 	ctx := m.owner.Context()
 	go func() {
 		results, err := pingPeers(ctx, m.client, target)
@@ -98,12 +94,12 @@ func (m *model) ping(target string) {
 				return
 			}
 			if len(results) == 1 {
-				m.notice.Set("上次测速 · " + tunnelText(results[0]))
+				m.notice.Set("上次测速 · " + linkText(results[0]))
 				return
 			}
 			ok := 0
 			for _, p := range results {
-				if p.RTTUs > 0 {
+				if !p.TimedOut {
 					ok++
 				}
 			}

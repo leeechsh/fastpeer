@@ -202,23 +202,6 @@ func stateText(s control.Status, v service.State) string {
 func localIPText(s control.Status) string {
 	return "本机组网 IP：" + s.LocalIP
 }
-func tunnelText(p control.Peer) string {
-	return strings.TrimSpace(p.Name+"  "+p.IP) + "  ·  " + withLabel(tunnelPathParts(p))
-}
-func tunnelPathParts(p control.Peer) (string, string) {
-	v := map[string]string{"direct": "直连", "relay": "中继", "pending": "建链中", "none": "未建链"}[p.Link]
-	if p.Link == "direct" {
-		switch {
-		case p.Testing:
-			return v, "测试中…"
-		case p.TimedOut:
-			return v, "超时"
-		case p.RTTUs > 0:
-			return v, strconv.FormatFloat(float64(p.RTTUs)/1000, 'f', 2, 64) + " ms"
-		}
-	}
-	return v, ""
-}
 func action(s control.Status) (string, string) {
 	if s.Wanted {
 		return "断开连接", "disconnect"
@@ -504,31 +487,12 @@ func serviceCard(m *model) core.Node {
 func peerList(m *model) core.Node {
 	state := m.state.Get
 	return core.View{Class: stackLoose, Children: []core.Node{
-		when(func() bool { return state().NodeProvider != nil }, func() core.Node {
-			return card(cardTitle(lucide.Waypoints(), label("本机节点中继")),
-				core.View{Class: stackTight, Children: []core.Node{
-					factRow(func() detail {
-						p := state().NodeProvider
-						if p == nil {
-							return detail{}
-						}
-						return detail{Key: "配对", Value: fmt.Sprintf("已配对 %d · 等待 %d", p.Paired, p.Waiting)}
-					}),
-					factRow(func() detail {
-						p := state().NodeProvider
-						if p == nil {
-							return detail{}
-						}
-						return detail{Key: "累计转发", Value: fmt.Sprintf("%s · %d 个业务包 · 验证包 %d", byteText(p.Bytes), p.Packets, p.Probes)}
-					}),
-				}})
-		}),
 		core.View{Class: "flex-row items-center gap-2", Children: []core.Node{
 			text("节点详情", titleText),
 			badge(func() string { return strconv.Itoa(len(state().Peers)) }, toneSlate),
 			core.View{Class: "flex-1"},
 			when(func() bool { return canPingAll(state()) }, func() core.Node {
-				return button("ping-all", quiet, lucide.Activity(), label("测试全部直连节点延迟"), func() { m.ping("") })
+				return button("ping-all", quiet, lucide.Activity(), label("测试全部节点延迟"), func() { m.ping("") })
 			}),
 		}},
 		when(func() bool { return len(state().Peers) == 0 }, func() core.Node {
@@ -580,13 +544,8 @@ func peerCard(m *model, peer func() control.Peer) core.Node {
 					}),
 				}},
 			}},
-			when(func() bool { return m.state.Get().CanPing && peer().Link == "direct" && !peerOffline(peer()) }, func() core.Node {
-				return button("ping-"+peer().Name, secondary, nil, func() string {
-					if t := peer().Traffic; t != nil && t.Preferred != "direct" {
-						return "测直连延迟"
-					}
-					return "测延迟"
-				}, func() { m.ping(peer().Name) })
+			when(func() bool { return pingable(m.state.Get(), peer()) }, func() core.Node {
+				return button("ping-"+peer().Name, secondary, nil, label("测延迟"), func() { m.ping(peer().Name) })
 			}),
 		}},
 		list(false), list(true),

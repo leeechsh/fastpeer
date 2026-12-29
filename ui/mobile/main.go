@@ -13,15 +13,14 @@ import (
 
 type counters struct{ Tx, Rx uint64 }
 type traffic struct {
-	Preferred                 string
-	Direct, Relay, Site, Node counters
-	IdleMs                    *uint64
+	Direct, Site counters
+	IdleMs       *uint64
 }
 type peer struct {
-	Name, IP, Link    string
-	RttUs             uint64
-	TimedOut, Testing bool
-	Traffic           traffic
+	Name, IP, Link string
+	GatewayOnline  *bool
+	RttUs          uint64
+	Traffic        traffic
 }
 type status struct {
 	Session, RouteEpoch, Revision    uint64
@@ -67,35 +66,18 @@ func (s status) detail() string {
 	return "等待系统 VPN 和授权路由生效"
 }
 
+func (p peer) connected() bool { return p.Link == "direct" || p.Link == "relay" }
+func (p peer) offline() bool {
+	return p.GatewayOnline != nil && !*p.GatewayOnline && !p.connected()
+}
+
 func (p peer) path() string {
-	route := p.Traffic.Preferred
-	if route == "" || route == "none" {
-		route = p.Link
-	}
-	var title string
-	switch route {
-	case "direct":
-		title = "直连"
-	case "node":
-		title = "节点中继"
-	case "site":
-		title = "站点中继"
-	case "relay":
-		title = "中继"
-	case "pending":
-		title = "正在建链"
-	default:
-		return "尚未验证路径"
-	}
-	if route == "direct" {
-		switch {
-		case p.Testing:
-			title += " · 探测中"
-		case p.TimedOut:
-			title += " · 探测超时"
-		case p.RttUs > 0:
-			title += fmt.Sprintf(" · %.1f ms", float64(p.RttUs)/1000)
-		}
+	title := map[string]string{"direct": "直连", "relay": "站点中继", "pending": "连接中", "none": "待用"}[p.Link]
+	switch {
+	case p.offline():
+		return "离线"
+	case p.connected() && p.RttUs > 0:
+		title += fmt.Sprintf(" · %.1f ms", float64(p.RttUs)/1000)
 	}
 	return title
 }
@@ -112,7 +94,7 @@ func size(n uint64) string {
 
 func (p peer) stats() string {
 	var tx, rx uint64
-	for _, b := range []counters{p.Traffic.Direct, p.Traffic.Relay, p.Traffic.Site, p.Traffic.Node} {
+	for _, b := range []counters{p.Traffic.Direct, p.Traffic.Site} {
 		tx += b.Tx
 		rx += b.Rx
 	}
@@ -179,7 +161,7 @@ func screen(cx *core.Scope) core.Node {
 				}},
 				core.View{Class: "flex-row gap-3 items-center", Children: []core.Node{
 					button("copy-"+key, "px-3 h-10 bg-slate-100", func() string { return get().IP + "   复制" }, func() { copyIP(get().IP) }),
-					core.Show{When: func() bool { return get().Link == "direct" }, Then: func(_ *core.Scope) core.Node {
+					core.Show{When: func() bool { return !get().offline() }, Then: func(_ *core.Scope) core.Node {
 						return button("probe-"+key, "px-3 h-10 bg-teal-100", fixed("测延迟"), func() {
 							cx.PostHost("probe", map[string]any{"peer": get().Name, "session": model.Get().Session})
 						})
@@ -228,7 +210,7 @@ func screen(cx *core.Scope) core.Node {
 			}},
 			text("devices", "text-base font-semibold text-slate-700", func() string { return fmt.Sprintf("组网设备    %d", len(model.Get().Peers)) }),
 			core.Show{When: func() bool { return len(model.Get().Peers) == 0 }, Then: func(_ *core.Scope) core.Node {
-				return core.Text{Class: "text-sm text-slate-500", Content: "授权设备将在连接后显示。只有发起通信后，才能确认对端路径。"}
+				return core.Text{Class: "text-sm text-slate-500", Content: "授权设备将在连接后显示。有流量时才与对端建立连接。"}
 			}},
 			peers,
 		}},

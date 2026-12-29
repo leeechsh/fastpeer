@@ -66,7 +66,7 @@ fp="$HOME/.local/share/fastpeer/standalone/fastpeer"
 | `fastpeer start` | 启动后台，已启动时不重复拉起。控制接口就绪后返回 |
 | `fastpeer stop` / `fastpeer restart` | 停止或重启后台，保留身份、网络模式、端口和连接意愿 |
 | `fastpeer connect` / `fastpeer disconnect` | 登录或断开网关，后台进程继续运行。主动断开后重启不会自动登录 |
-| `fastpeer status` / `fastpeer ping --all` | 查看状态或测试已建立的直连隧道。登录网关不代表所有隧道可用 |
+| `fastpeer status` / `fastpeer ping --all` | 查看状态，或连接在线节点并测试延迟。登录网关不代表能连通所有节点 |
 | `fastpeer logs` / `fastpeer logs -f` | 查看最近日志或持续跟踪，Ctrl+C 退出跟踪 |
 | `fastpeer update --check` / `fastpeer update` | 检查正式版或校验整包并更新，更新时保持后台运行 |
 | `fastpeer update --rollback` | 恢复本地备份并重启，保留配置和身份 |
@@ -81,7 +81,7 @@ fp="$HOME/.local/share/fastpeer/standalone/fastpeer"
 
 - macOS、Windows 在托盘选择「切换到无 TUN…」并确认。也可以打开「连接设置」，填写 SOCKS5 端口后切换。Linux 在终端界面使用相同的设置项。
 - 代理默认监听 `127.0.0.1:1080`，允许修改到 1024–65535。将需要访问组网的应用指向该地址。**本机其他用户也能使用这个免密代理**。共享主机请先确认权限边界。
-- 选择「切回 TUN」恢复系统网卡模式。已断开时切换只保存选择，点击「连接」才启动。在线切换或换端口会重建网络会话，已有 TCP 和 UDP 流会中断。后台服务进程、网关配置和设备身份保留。一次模式内的直连、节点中继与私有站点选择仍由原路径调度器处理。
+- 选择「切回 TUN」恢复系统网卡模式。已断开时切换只保存选择，点击「连接」才启动。在线切换或换端口会重建网络会话，已有 TCP 和 UDP 流会中断。后台服务进程、网关配置和设备身份保留。两种模式使用相同的直连和中继站点选路。
 - 模式和最近的端口随本机连接意愿保存在配置旁的 `.ui-state` 文件中，重启后沿用，不随网关配置下发。端口预检失败时保留旧模式。若服务启动时 SOCKS5 端口被占用，停止连接并显示错误，改端口或切回 TUN 后再连接。
 - 只读用户可查看模式。已安装服务仍按原服务账户运行。配套新版后台可通过「连接设置 → 管理端口转发 → 添加 Mesh 转发」或 [fastpeer forward](../ui/README.md#端口转发) 管理 TCP、UDP 规则。独立前台进程使用下方命令。
 
@@ -169,7 +169,7 @@ curl --proxy socks5h://127.0.0.1:1080 http://NUC35108:8080/
 
 ## 开发与验证
 
-[app_access.c](https://github.com/leeechsh/FastWire/blob/main/src/app_access.c) 复用原生 SOCKS5 握手、地址解析、监听、非阻塞 I/O 和缓冲逻辑。[app_packet.c](https://github.com/leeechsh/FastWire/blob/main/src/app_packet.c) 处理网络字节序和 IPv4、TCP、UDP、ICMP 校验和。TCP 监听和应用套接字沿用核心的事件等待机制，依据缓冲余量监听可读与可写事件。应用侧通过 [IPv4 回调](https://github.com/leeechsh/FastWire/blob/main/docs/ip-io.zh-CN.md) 接入统一的数据路径，复用现有身份、加密、授权、队列和直连、节点中继、私有站点选路策略。应用会话不保存底层隧道编号。未修改网关协议或公开 SDK ABI。
+[app_access.c](https://github.com/leeechsh/FastWire/blob/main/src/app_access.c) 复用原生 SOCKS5 握手、地址解析、监听、非阻塞 I/O 和缓冲逻辑。[app_packet.c](https://github.com/leeechsh/FastWire/blob/main/src/app_packet.c) 处理网络字节序和 IPv4、TCP、UDP、ICMP 校验和。TCP 监听和应用套接字沿用核心的事件等待机制，依据缓冲余量监听可读与可写事件。应用侧通过 [IPv4 回调](https://github.com/leeechsh/FastWire/blob/main/docs/ip-io.zh-CN.md) 接入统一的数据路径，复用现有身份、加密、授权、队列和选路策略。应用会话不保存底层隧道编号。未修改网关协议或公开 SDK ABI。
 
 ```sh
 ctest --test-dir build -R '^app-(access|cli)$' --output-on-failure
@@ -177,4 +177,4 @@ ctest --test-dir build -R '^app-(access|cli)$' --output-on-failure
 
 `app-cli` 使用临时配置和本地套接字测试启动、冲突处理和拒绝未知目标。`app-access` 使用真实回环套接字和模拟的远端 TCP/UDP 报文，覆盖 ICMP 校验与应答、网关 UDP 授权撤销、空数据报、入站节点授权、SYN-ACK 重传、拒绝错误确认、回环服务拒接、连接期间节点变更、握手分段、提前到达的数据、整批丢包、零窗口、快速重传、序号回绕、乱序与重叠报文、延迟确认、半关闭、UDP 多客户端隔离和身份变化。
 
-在自建网关源码目录按 [回环测试说明](https://github.com/leeechsh/FastWire/blob/main/docs/ip-io.zh-CN.md) 设置 `FASTPEER_MESH_TEST`，使用 `FASTPEER_TEST_IP_IO=app` 运行 `TestAutoNativeMesh`。发送端通过真实本地 UDP 转发端口访问临时加密站点，接收端模拟原生网卡。TCP 换路用真实本地连接、受控路径验证时效和模拟远端 TCP 应答，核对实际发送队列计数及序列号。生产网络、系统 TUN 对端和持续大流量须单独验收。
+本机控制接口的测试 `ui/scripts/test_control.py --gateway` 会用临时网关检查真实组网：空闲时不建立连接，测延迟时自动连接，端口转发经组网到达对端。引擎自己的端到端测试覆盖换路、丢包和中继。生产网络、系统 TUN 对端和持续大流量须单独验收。

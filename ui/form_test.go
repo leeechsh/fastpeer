@@ -106,17 +106,17 @@ func TestFormActions(t *testing.T) {
 	app.Press("id:toggle")
 	take("connect")
 	mu.Lock()
-	json.NewEncoder(subscriber).Encode(map[string]any{"ok": true, "status": control.Status{State: "online", Wanted: true, Configured: true, Host: "localhost", Port: 27183, CanPing: true, Peers: []control.Peer{{Name: "sample-peer", Link: "direct", RTTUs: 4250}}}})
+	json.NewEncoder(subscriber).Encode(map[string]any{"ok": true, "status": control.Status{State: "online", Wanted: true, Configured: true, Host: "localhost", Port: 27183, CanPing: true, Peers: []control.Peer{{Name: "sample-peer", Link: "direct", RTTUs: 4250, Traffic: &control.Traffic{}}}}})
 	mu.Unlock()
 	app.WaitUntil(time.Second, func() bool {
 		return app.Exists("text:已登录网关") && app.Exists("text:断开连接") && app.Exists("id:ping-all") && app.Exists("id:ping-sample-peer") && app.Exists("label:sample-peer  ·  直连 · 4.25 ms")
 	})
 	app.WaitUntil(time.Second, func() bool { return app.Exists("text:操作已提交") })
-	// Same peer, same ready tunnel, new preferred and observed data path.
+	// The same peer over another path.
 	mu.Lock()
 	err = json.NewEncoder(subscriber).Encode(map[string]any{"ok": true, "status": control.Status{
 		State: "online", Wanted: true, Configured: true, CanPing: true, Peers: []control.Peer{
-			{Name: "sample-peer", Link: "direct", RTTUs: 4250, Traffic: &control.Traffic{Preferred: "site", LastTx: "node"}},
+			{Name: "sample-peer", Link: "relay", RTTUs: 9500, Traffic: &control.Traffic{LastTx: "site"}},
 		},
 	}})
 	mu.Unlock()
@@ -124,7 +124,7 @@ func TestFormActions(t *testing.T) {
 		t.Fatal(err)
 	}
 	app.WaitUntil(time.Second, func() bool {
-		return app.Exists("label:sample-peer  ·  站点中继") && app.Exists("label:最近发送 · 节点中继") &&
+		return app.Exists("label:sample-peer  ·  站点中继 · 9.50 ms") && app.Exists("label:最近发送 · 中继站点") &&
 			!app.Exists("label:sample-peer  ·  直连 · 4.25 ms")
 	})
 	app.Press("id:toggle")
@@ -169,18 +169,17 @@ func TestFormActions(t *testing.T) {
 	app.Type("id:forward-port", "22")
 	app.Press("id:forward-save")
 	add := take("forward")
-	if add.Action != "add" || add.Revision != "first" || add.Rule == nil || add.Rule.Host != "127.0.0.1" || add.Rule.Listen != 2222 || add.Rule.Port != 22 || add.Rule.Peer != "sample-peer" || add.Rule.Via != "tcp" {
+	if add.Action != "add" || add.Revision != "first" || add.Rule == nil || add.Rule.Host != "127.0.0.1" || add.Rule.Listen != 2222 || add.Rule.Port != 22 || add.Rule.Peer != "sample-peer" || add.Rule.Via != "quic" {
 		t.Fatal("incorrect forward form")
 	}
 	s.ForwardRevision = "second"
 	s.Forwards = []control.Forward{*add.Rule}
-	s.Forwards[0].State = "direct"
+	s.Forwards[0].State, s.Forwards[0].Via = "direct", "tcp" // an old rule keeps its setting
 	publish(s)
 	app.WaitUntil(time.Second, func() bool { return app.Exists("id:forward-edit-1") })
 	app.Press("id:forward-edit-1")
-	app.Press("id:forward-via-quic")
 	app.Press("id:forward-save")
-	if r := take("forward"); r.Action != "edit" || r.Index != 1 || r.Rule.Via != "quic" || r.Revision != "second" {
+	if r := take("forward"); r.Action != "edit" || r.Index != 1 || r.Rule.Via != "tcp" || r.Revision != "second" {
 		t.Fatal("incorrect edit")
 	}
 	app.WaitUntil(time.Second, func() bool { return app.Exists("id:forward-toggle-1") })
@@ -203,9 +202,9 @@ func TestFormActions(t *testing.T) {
 	publish(s)
 	app.WaitUntil(time.Second, func() bool { return app.Exists("id:forward-mesh") })
 	app.Press("id:forward-mesh")
-	for _, field := range []string{"host", "bind-::1", "via-quic"} {
+	for _, field := range []string{"host", "bind-::1"} {
 		if app.Exists("id:forward-" + field) {
-			t.Fatal("legacy field in mesh form", field)
+			t.Fatal("other field in mesh form", field)
 		}
 	}
 	app.Type("id:forward-name", "mesh")
@@ -230,7 +229,7 @@ func TestFormActions(t *testing.T) {
 		t.Fatal(err)
 	}
 	app.WaitUntil(time.Second, func() bool {
-		return app.Exists("text:"+readOnlyNotice) && app.Exists("label:visible-peer  ·  中继") &&
+		return app.Exists("text:"+readOnlyNotice) && app.Exists("label:visible-peer  ·  站点中继") &&
 			app.Exists("text:本机组网 IP：10.20.30.40")
 	})
 	for _, id := range []string{"server", "token", "save", "toggle", "service", "uninstall", "no-tun", "tun", "socks-port", "forwards"} {
