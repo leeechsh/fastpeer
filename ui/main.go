@@ -355,7 +355,12 @@ func tokenSettings(cx *core.Scope, m *model, useAccount func()) core.Node {
 }
 
 func screen(cx *core.Scope, m *model) core.Node {
-	cx.OnKeyWith("mod+q", core.KeyOptions{When: core.KeyAlways}, cx.Quit)
+	if inTerminal {
+		// A text field keeps its q.
+		cx.OnKeyWith("q", core.KeyOptions{When: core.KeyNotEditing}, cx.Quit)
+	} else {
+		cx.OnKeyWith("mod+q", core.KeyOptions{When: core.KeyAlways}, cx.Quit)
+	}
 	forwards := core.NewSignal(cx, false)
 	return core.Show{When: forwards.Get, Then: func(scope *core.Scope) core.Node {
 		return forwardScreen(scope, m, func() { forwards.Set(false) })
@@ -369,7 +374,7 @@ func connectionScreen(cx *core.Scope, m *model, openForwards func()) core.Node {
 	missing := func() bool { return svc().Checked && !svc().Installed }
 	footer := "退出界面不会断开连接。"
 	if inTerminal {
-		footer += "Tab 切换，Enter 确认，Ctrl+Q 退出。"
+		footer += "Tab 切换，Enter 确认，q 退出。"
 	}
 	return page(m,
 		statusCard(cx, m),

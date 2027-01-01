@@ -164,6 +164,32 @@ func TestTerminalLoginLeavesTheScreen(t *testing.T) {
 	}
 }
 
+// The terminal interface quits with q alone, which a text field still takes.
+func TestTerminalQuitKey(t *testing.T) {
+	if !inTerminal {
+		t.Skip("the terminal interface only")
+	}
+	fakeService(t, service.State{Checked: true, Installed: true}, nil)
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		return screen(cx, initialModel(cx, control.Status{State: "stopped"}))
+	}, nsgotest.Size(480, 640), nsgotest.Environment(core.Environment{OS: core.OSLinux}))
+	app.Press("id:use-token")
+	app.Focus("id:server")
+	app.Key("q")
+	if app.Quits != 0 || app.Find("id:server").Text != "q" {
+		t.Fatal("the text field did not take q")
+	}
+	app.Key("ctrl+q")
+	if app.Quits != 0 {
+		t.Fatal("Ctrl+Q still quits")
+	}
+	app.Focus("id:save")
+	app.Key("q")
+	if app.Quits != 1 {
+		t.Fatalf("q quit %d times", app.Quits)
+	}
+}
+
 func TestLoginGateway(t *testing.T) {
 	t.Setenv("FASTPEER_LOGIN_GATEWAY", "")
 	if h, p, err := loginGateway("https://login.example.com", ""); h != "login.example.com" || p != 27183 || err != nil {
